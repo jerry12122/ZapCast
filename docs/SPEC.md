@@ -1,6 +1,6 @@
 # ZapCast（瞬投）— 區網投屏應用規格
 
-> 版本：v1.3（2026-12-18，追加 §13 Android / Android TV；v1.2 追加 §12.10–12.14；產品名定為 ZapCast，中文名瞬投）
+> 版本：v1.3（2026-12-18，追加 §12.15 裝置命名與 AirPlay 開關、§13 Android / Android TV；v1.2 追加 §12.10–12.14；產品名定為 ZapCast，中文名瞬投）
 > 定位：區網內 AirPlay 式投屏，極限效能，只投屏不控制。取代微軟無線顯示（Miracast）的慢與抖。
 > 參考對象：TailRemote（效能上限）、Screego（房間模型，已簡化）、UxPlay（AirPlay 接收）、Mirlow（音訊同步策略）。
 
@@ -283,6 +283,11 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 - Publisher 端：TailRemote（原生 host，控制導向）、Sunshine/Moonlight（控制導向）、Screego（瀏覽器分享，房間模型）。
 - 本產品差異化：同應用雙角色（Publisher/Viewer 一體、mDNS 互發現）、自家極限協議與 AirPlay 共用搶佔 session、只投屏不控制的極限效能。零件皆有前例，產品形態無直接競品。
 
+### 12.15 裝置命名與 AirPlay 開關（v1.3）
+- 預設裝置名稱帶「ZapCast」字樣，例如「客廳電視 ZapCast」（Windows 為「電腦名稱 ZapCast」）。電視本身也有 AirPlay 時，iPhone 的 AirPlay 清單會同時出現兩台，名稱帶 ZapCast 才分得清；同名時 iOS 會自動加「(2)」，更難辨認。
+- 電腦投屏不受影響：Publisher 只找 `_zapcast._tcp`，看不到電視內建的 AirPlay。
+- Viewer 設定提供「接收 AirPlay」開關（預設開）。關掉後只收自家協議，不啟動 UxPlay、不廣播 AirPlay 服務；給本身已有 AirPlay 的電視或不想讓 iPhone 看到的場合。Windows alpha 即提供。
+
 ---
 
 ## 13. Android / Android TV（v1.3，2026-12-18 追加，下一期）
@@ -305,7 +310,7 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 
 ### 13.3 範圍與順序
 1. **Android TV Viewer 優先**：電視盒接上就是接收器，正好取代 Miracast。第一步只收自家協議。
-2. **AirPlay 延後**：UxPlay 依賴 GStreamer，搬到 Android 成本高，先不做；Android TV 上的 AirPlay 另行評估。
+2. **AirPlay 延後**：UxPlay 依賴 GStreamer，搬到 Android 成本高，先不做；Android TV 上的 AirPlay 另行評估。真的做到那步時，沿用 §12.15 的「接收 AirPlay」開關，電視內建 AirPlay 的機型預設關閉。
 3. **手機 Publisher**：MediaProjection + MediaCodec 推流到 Windows / TV Viewer。
 4. **驗收**：沿用 §10 的延遲與穩定度標準，另加遙控器能完成所有 Viewer 操作（待機、設定、PIN、信任清單）。
 
