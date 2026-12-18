@@ -1,0 +1,15 @@
+[package]
+name = "zapcast-core"
+description = "ZapCast protocol and pure logic: messages, packets, session manager, ABR, clock and audio sync, pairing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+hex = "0.4"

@@ -1,0 +1,171 @@
+//! Signaling messages (§4.3) and protocol version compatibility (§12.8).
+use serde::{Deserialize, Serialize};
+
+pub const PROTO_MAJOR: u16 = 1;
+pub const PROTO_MINOR: u16 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    Hevc,
+    H264,
+}
+
+impl VideoCodec {
+    pub fn cap_name(self) -> &'static str {
+        match self {
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::H264 => "h264",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Message {
+    /// Publisher -> Viewer, first message. Capability negotiation.
+    Hello {
+        proto_major: u16,
+        proto_minor: u16,
+        device_id: String,
+        name: String,
+        caps: Vec<String>,
+    },
+    /// Viewer -> Publisher reply to hello.
+    Welcome {
+        proto_major: u16,
+        proto_minor: u16,
+        name: String,
+        caps: Vec<String>,
+        /// Present when the viewer requires PIN pairing and this publisher is not trusted yet.
+        pair_nonce: Option<String>,
+        /// Present when the publisher is already trusted: all later messages must carry a MAC.
+        auth_nonce: Option<String>,
+    },
+    /// Publisher -> Viewer: proof that the user typed the right PIN.
+    Pair { nonce: String, proof: String },
+    PairResult { ok: bool },
+    /// Publisher -> Viewer: start casting.
+    Start {
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        audio: bool,
+        /// UDP port the publisher sends from (informational).
+        source_label: String,
+    },
+    /// Viewer -> Publisher: accepted, send media to this UDP port.
+    StartOk { udp_port: u16, session_id: u32 },
+    /// Viewer -> Publisher: user rejected or pairing missing.
+    Rejected { reason: String },
+    /// Publisher -> Viewer: stream parameters changed (resolution, fps, codec) without ending the session (§12.4).
+    Reconfigure { codec: VideoCodec, width: u32, height: u32, fps: u32 },
+    Stop,
+    /// Viewer -> Publisher: another source took over (§5.1).
+    Preempted { by: String },
+    /// Publisher -> Viewer: the window being cast was closed (§12.4).
+    SourceEnded,
+    KeyframeRequest,
+    Ping { t1: u64 },
+    Pong { t1: u64, t2: u64, t3: u64 },
+    /// Viewer -> Publisher, about once per second (§12.10).
+    Stats { loss_pct: f32, recv_kbps: u32, fps: f32 },
+    Error { code: ErrorCode, message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorCode {
+    VersionIncompatible,
+    CodecUnsupported,
+    AuthFailed,
+    Busy,
+    Internal,
+}
+
+/// Wire envelope: one JSON object per line. `mac` is set once a pairing key is in use (§4.3, §12.13).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub msg: Message,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mac: Option<String>,
+}
+
+impl Envelope {
+    pub fn plain(msg: Message) -> Self {
+        Envelope { msg, mac: None }
+    }
+    pub fn to_line(&self) -> String {
+        let mut s = serde_json::to_string(self).expect("serialize envelope");
+        s.push('\n');
+        s
+    }
+    pub fn from_line(line: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line.trim_end())
+    }
+    /// Canonical bytes covered by the MAC.
+    pub fn mac_input(msg: &Message) -> Vec<u8> {
+        serde_json::to_vec(msg).expect("serialize message")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compat {
+    /// Same version.
+    Full,
+    /// Same major, different minor: negotiate down via capabilities.
+    Degraded,
+    /// Different major: tell the user to update, don't try to connect.
+    Incompatible,
+}
+
+pub fn compat(ours: (u16, u16), theirs: (u16, u16)) -> Compat {
+    if ours.0 != theirs.0 {
+        Compat::Incompatible
+    } else if ours.1 != theirs.1 {
+        Compat::Degraded
+    } else {
+        Compat::Full
+    }
+}
+
+/// Pick the codec both sides support, HEVC first (§4.2, §12.6).
+pub fn negotiate_codec(publisher_caps: &[String], viewer_caps: &[String]) -> Option<VideoCodec> {
+    [VideoCodec::Hevc, VideoCodec::H264].into_iter().find(|c| {
+        let n = c.cap_name();
+        publisher_caps.iter().any(|x| x == n) && viewer_caps.iter().any(|x| x == n)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_roundtrip_uses_kebab_tags() {
+        let e = Envelope::plain(Message::KeyframeRequest);
+        let line = e.to_line();
+        assert_eq!(line, "{\"msg\":{\"type\":\"keyframe-request\"}}\n");
+        assert_eq!(Envelope::from_line(&line).unwrap(), e);
+        let s = Envelope { msg: Message::Stats { loss_pct: 1.5, recv_kbps: 15000, fps: 60.0 }, mac: Some("ab".into()) };
+        assert_eq!(Envelope::from_line(&s.to_line()).unwrap(), s);
+    }
+
+    #[test]
+    fn version_compat() {
+        assert_eq!(compat((1, 0), (1, 0)), Compat::Full);
+        assert_eq!(compat((1, 0), (1, 3)), Compat::Degraded);
+        assert_eq!(compat((1, 0), (2, 0)), Compat::Incompatible);
+    }
+
+    #[test]
+    fn codec_negotiation_prefers_hevc() {
+        let all = vec!["hevc".to_string(), "h264".to_string(), "opus".to_string()];
+        let h264 = vec!["h264".to_string()];
+        assert_eq!(negotiate_codec(&all, &all), Some(VideoCodec::Hevc));
+        assert_eq!(negotiate_codec(&all, &h264), Some(VideoCodec::H264));
+        assert_eq!(negotiate_codec(&h264, &["hevc".to_string()]), None);
+    }
+}
