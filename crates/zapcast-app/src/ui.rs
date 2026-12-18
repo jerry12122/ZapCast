@@ -117,6 +117,7 @@ impl ZapApp {
             manual_addr: String::new(),
             send_audio: true,
             cast: None,
+            web_share: None,
             cast_ip: String::new(),
             cast_source: (String::new(), SourceArt::Screen),
             cast_started: None,
