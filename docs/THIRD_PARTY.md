@@ -7,5 +7,7 @@
 | OpenH264（FFmpeg 內含） | BSD-2-Clause | 沒有硬體編碼時的軟體 H.264 |
 | UxPlay | GPL-3.0 | **不隨附**。使用者自行安裝，ZapCast 只以獨立子程序啟動，不連結其程式碼（規格 §8） |
 | egui / eframe、mdns-sd、cpal、windows-capture 等 Rust crate | MIT / Apache-2.0 | 靜態連結 |
+| screencapturekit、ashpd、pipewire、x11rb、libpulse-binding 等擷取用 Rust crate | MIT / Apache-2.0 | 靜態連結 |
+| PipeWire、PulseAudio 用戶端程式庫（Linux 系統內建） | MIT / LGPL-2.1+ | 動態連結系統提供的版本，不隨附 |
 
 FFmpeg 原始碼：https://github.com/FFmpeg/FFmpeg ，建置腳本：https://github.com/BtbN/FFmpeg-Builds
