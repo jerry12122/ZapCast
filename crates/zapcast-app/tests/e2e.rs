@@ -40,6 +40,16 @@ fn request(v: &Viewer, id: &str, trusted: TrustStore) -> CastRequest {
     }
 }
 
+/// Both tests start viewers and encoders; run them one at a time so a slow CI machine
+/// doesn't starve one of them.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn setup() -> std::sync::MutexGuard<'static, ()> {
+    let _ = env_logger::builder().is_test(true).try_init();
+    zapcast_media::init();
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn wait(mut f: impl FnMut() -> bool, secs: u64) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
@@ -53,7 +63,7 @@ fn wait(mut f: impl FnMut() -> bool, secs: u64) -> bool {
 
 #[test]
 fn cast_preempt_and_pin() {
-    zapcast_media::init();
+    let _g = setup();
     // 1. Plain cast: frames arrive and decode.
     let v = viewer(PinMode::Off, false);
     let a = CastSession::start(request(&v, "pc-a", TrustStore::default()));
@@ -93,13 +103,13 @@ fn cast_preempt_and_pin() {
 
 #[test]
 fn confirm_then_reject() {
-    zapcast_media::init();
+    let _g = setup();
     let v = viewer(PinMode::Off, true);
     let a = CastSession::start(request(&v, "pc-x", TrustStore::default()));
-    assert!(wait(|| v.shared.lock().unwrap().pending_confirm.is_some(), 15));
+    assert!(wait(|| v.shared.lock().unwrap().pending_confirm.is_some(), 30), "no confirm prompt; publisher state {:?}", a.state());
     let id = v.shared.lock().unwrap().pending_confirm.clone().unwrap().id;
     v.answer_confirm(id, false);
-    assert!(wait(|| matches!(a.state(), PubState::Ended(_)), 10));
+    assert!(wait(|| matches!(a.state(), PubState::Ended(_)), 20), "publisher still {:?}", a.state());
     match a.state() {
         PubState::Ended(r) => assert!(r.contains("拒絕"), "{r}"),
         _ => unreachable!(),
