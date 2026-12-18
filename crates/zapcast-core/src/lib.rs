@@ -6,7 +6,7 @@ pub mod abr;
 pub mod audio_sync;
 pub mod clock;
 pub mod codec;
-/// Numeric MSI / exe version for a SemVer release (see the file's comment).
+/// MSI / exe version: plain SemVer major.minor.patch (see the file's comment).
 pub mod installer_version;
 pub mod keyframe;
 pub mod layout;
