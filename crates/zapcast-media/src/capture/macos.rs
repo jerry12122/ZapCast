@@ -16,6 +16,25 @@ pub(crate) const MACOS_PERMISSION_HINT: &str = "ZapCast 需要「螢幕與系統
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayPixelsWide(display: u32) -> usize;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *mut std::ffi::c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *mut std::ffi::c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *mut std::ffi::c_void);
+}
+
+/// Pixels per point on a display (2 on Retina), from its current display mode.
+fn pixel_scale(display: u32) -> f64 {
+    unsafe {
+        let points = CGDisplayPixelsWide(display);
+        let mode = CGDisplayCopyDisplayMode(display);
+        if mode.is_null() || points == 0 {
+            return 1.0;
+        }
+        let pixels = CGDisplayModeGetPixelWidth(mode);
+        CGDisplayModeRelease(mode);
+        (pixels as f64 / points as f64).max(1.0)
+    }
 }
 
 /// Whether ZapCast may record the screen. With `ask`, macOS shows its prompt the
@@ -67,26 +86,26 @@ impl CaptureBackend for ScreenCaptureKit {
     fn start(&self, kind: &SourceKind, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
         anyhow::ensure!(screen_access(true), "{MACOS_PERMISSION_HINT}");
         let content = SCShareableContent::get().map_err(err)?;
-        let filter = match kind {
+        // Capture at the source's real pixel size (Retina screens are 2x their points).
+        let (filter, w, h) = match kind {
             SourceKind::Monitor { index } => {
                 let displays = content.displays();
                 let d = displays.get(*index).or(displays.first()).ok_or_else(|| anyhow::anyhow!("找不到螢幕"))?;
-                SCContentFilter::create().with_display(d).with_excluding_windows(&[]).build().map_err(err)?
+                let scale = pixel_scale(d.display_id());
+                let f = SCContentFilter::create().with_display(d).with_excluding_windows(&[]).build().map_err(err)?;
+                (f, d.width() as f64 * scale, d.height() as f64 * scale)
             }
             SourceKind::Window { id, .. } => {
-                let w = content.windows().into_iter().find(|w| w.window_id() as u64 == *id).ok_or_else(|| anyhow::anyhow!("window is gone"))?;
-                SCContentFilter::create().with_window(&w).build().map_err(err)?
+                let win = content.windows().into_iter().find(|w| w.window_id() as u64 == *id).ok_or_else(|| anyhow::anyhow!("window is gone"))?;
+                let scale = pixel_scale(unsafe { CGMainDisplayID() });
+                let size = win.frame().size;
+                let f = SCContentFilter::create().with_window(&win).build().map_err(err)?;
+                (f, size.width * scale, size.height * scale)
             }
             SourceKind::SystemPicker => anyhow::bail!("macOS lists its sources; there is no system picker"),
             SourceKind::TestPattern => unreachable!(),
         };
-        // Capture at the source's real pixel size (Retina screens are 2x their points).
-        let rect = filter.content_rect();
-        let scale = match filter.point_pixel_scale() {
-            s if s > 0.0 => s as f64,
-            _ => 1.0,
-        };
-        let (w, h) = ((rect.size.width * scale).round().max(2.0) as u32, (rect.size.height * scale).round().max(2.0) as u32);
+        let (w, h) = (w.round().max(2.0) as u32, h.round().max(2.0) as u32);
         let fps = opts.max_fps.clamp(1, 120);
         let config = SCStreamConfiguration::new()
             .with_width(w & !1)
