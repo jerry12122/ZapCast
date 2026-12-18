@@ -7,6 +7,7 @@ pub mod settings_page;
 pub mod theme;
 pub mod i18n;
 pub mod ui;
+pub mod uxplay_setup;
 pub mod viewer;
 pub mod views;
 

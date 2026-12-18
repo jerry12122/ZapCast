@@ -159,3 +159,10 @@ iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配�
 顯示延遲、碼率、fps	Show latency, bitrate and fps	显示延迟、码率、fps
 顯示滑鼠游標	Show the mouse pointer	显示鼠标指针
 按開始後由系統選擇螢幕或視窗	The system asks which screen or window when you start	按开始后由系统选择屏幕或窗口
+會執行：{cmd}	Runs: {cmd}	将执行：{cmd}
+正在安裝 UxPlay…	Installing UxPlay…	正在安装 UxPlay…
+自動安裝 UxPlay	Install UxPlay automatically	自动安装 UxPlay
+Windows 版 UxPlay 要自己編譯，並需要 Apple 的 Bonjour 和 GStreamer。照 UxPlay 說明文件的 Windows 章節做完後，把 uxplay.exe 放在 ZapCast 同一個資料夾。	UxPlay for Windows has to be built by hand and needs Apple's Bonjour and GStreamer. Follow the Windows section of the UxPlay guide, then put uxplay.exe in the ZapCast folder.	Windows 版 UxPlay 需要自行编译，并需要 Apple 的 Bonjour 和 GStreamer。按 UxPlay 说明文档的 Windows 章节完成后，把 uxplay.exe 放在 ZapCast 所在文件夹。
+UxPlay 安裝完成	UxPlay installed	UxPlay 安装完成
+安裝失敗：{err}	Install failed: {err}	安装失败：{err}
+打開 UxPlay 說明文件	Open the UxPlay guide	打开 UxPlay 说明文档

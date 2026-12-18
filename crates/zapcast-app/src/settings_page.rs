@@ -14,6 +14,8 @@ pub struct Env {
     pub auto_nics: Vec<String>,
     /// UxPlay binary found on this computer.
     pub uxplay: Option<String>,
+    /// Progress of the one-click UxPlay install, shared with its background thread.
+    pub uxplay_install: std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -154,7 +156,7 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
     });
     if s.airplay_enabled {
         if env.uxplay.is_none() {
-            theme::info_bar(ui, p.warn, t("找不到 UxPlay，接收 AirPlay 需要另外安裝。請把 uxplay 放在 ZapCast 同一個資料夾，或加到 PATH。"), None);
+            uxplay_guide(ui, env);
             ui.add_space(4.0);
         }
         ui.label(egui::RichText::new(t("電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。")).size(12.5).color(p.muted));
@@ -162,6 +164,46 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
     theme::group(ui, t("顯示"), |g| {
         g.row(t("待機時保持螢幕開啟"), t("接收端待機時不讓螢幕關閉或進入睡眠"), |ui| out.changed |= theme::toggle(ui, &mut s.keep_awake_standby).changed());
     });
+}
+
+/// UxPlay is missing: one-click install where a package manager has it, steps otherwise.
+fn uxplay_guide(ui: &mut Ui, env: &Env) {
+    use crate::i18n::tf;
+    use crate::uxplay_setup::{command_text, install_command, start_install, InstallState, GUIDE_URL};
+    let p = pal(ui.ctx());
+    let state = env.uxplay_install.lock().unwrap().clone();
+    let cmd = install_command();
+    let action = match (&cmd, &state) {
+        (Some(_), InstallState::Running) | (None, _) => None,
+        (Some(_), _) => Some(t("自動安裝 UxPlay")),
+    };
+    if theme::info_bar(ui, p.warn, t("找不到 UxPlay，接收 AirPlay 需要另外安裝。請把 uxplay 放在 ZapCast 同一個資料夾，或加到 PATH。"), action) {
+        if let Some(c) = cmd.clone() {
+            start_install(c, env.uxplay_install.clone(), ui.ctx().clone());
+        }
+    }
+    ui.add_space(4.0);
+    let note = |ui: &mut Ui, text: String, color: egui::Color32| {
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(color)).wrap());
+    };
+    match &cmd {
+        Some(c) => note(ui, tf("會執行：{cmd}", &[("cmd", &command_text(c))]), p.muted),
+        None => note(ui, t("Windows 版 UxPlay 要自己編譯，並需要 Apple 的 Bonjour 和 GStreamer。照 UxPlay 說明文件的 Windows 章節做完後，把 uxplay.exe 放在 ZapCast 同一個資料夾。").to_string(), p.muted),
+    }
+    match &state {
+        InstallState::Running => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                note(ui, t("正在安裝 UxPlay…").to_string(), p.text);
+            });
+        }
+        InstallState::Done(Ok(())) => note(ui, t("UxPlay 安裝完成").to_string(), p.ok),
+        InstallState::Done(Err(e)) => note(ui, tf("安裝失敗：{err}", &[("err", e)]), p.danger),
+        InstallState::Idle => {}
+    }
+    if theme::link(ui, t("打開 UxPlay 說明文件")).clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(GUIDE_URL));
+    }
 }
 
 fn cast(ui: &mut Ui, s: &mut Settings, out: &mut Out) {
