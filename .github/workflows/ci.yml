@@ -50,6 +50,8 @@ jobs:
 
   windows:
     needs: ffmpeg-slim
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -104,15 +106,59 @@ jobs:
           # An MSI without the app inside would be tiny: make sure the files went in.
           if ((Get-Item $msi).Length -lt 3MB) { throw "MSI is missing the app files" }
       - uses: actions/upload-artifact@v4
+        id: upload
         with:
           name: zapcast-windows-x64
           path: |
             dist/*.zip
             dist/*.msi
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  licenses:
+    # SignPath's free programme needs OSI licences throughout; deny.toml lists the gaps.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+  # Code signing through SignPath (free OSS programme). Inactive until the
+  # repository variable SIGNPATH_ORGANIZATION_ID and the secret SIGNPATH_API_TOKEN
+  # exist; see docs/signing/SIGNPATH.md. Every build before this ran on
+  # GitHub-hosted runners, which SignPath checks for open-source projects.
+  sign:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
     needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Version without the leading v (must match the exe's ProductVersion)
+        id: ver
+        run: echo "v=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - name: Submit signing request (waits for manual approval in SignPath)
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: zapcast
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: windows-release
+          github-artifact-id: ${{ needs.windows.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 86400
+          output-artifact-directory: signed
+          parameters: |
+            version: ${{ toJSON(steps.ver.outputs.v) }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapcast-windows-x64-signed
+          path: signed/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && !failure() && !cancelled()
+    needs: [linux, windows, sign]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -120,7 +166,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: zapcast-windows-x64
+          # Signed files when the sign job ran, otherwise the unsigned build.
+          name: ${{ needs.sign.result == 'success' && 'zapcast-windows-x64-signed' || 'zapcast-windows-x64' }}
           path: dist
       - name: Publish prerelease
         env:

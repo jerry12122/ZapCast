@@ -7,7 +7,7 @@
 <p align="center">同一個區網裡，把畫面投到另一台電腦，或接收別人投過來的畫面。</p>
 
 <p align="center">
-  <img alt="授權" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue">
+  <a href="LICENSE-MIT"><img alt="授權" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>
   <a href="https://github.com/jerry12122/ZapCast/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jerry12122/ZapCast/actions/workflows/ci.yml/badge.svg?branch=develop"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-stable-orange">
   <img alt="平台" src="https://img.shields.io/badge/platform-Windows%2010%2B%20x64-lightgrey">
@@ -30,6 +30,7 @@ ZapCast 是一個桌面程式，可以「投出去」也可以「接收」。兩
 - [解除安裝](#解除安裝)
 - [從原始碼編譯](#從原始碼編譯)
 - [文件](#文件)
+- [Code signing policy](#code-signing-policy)
 - [隱私](#隱私)
 - [授權](#授權)
 
@@ -118,13 +119,18 @@ cargo run -p zapcast-app
 - [docs/ALPHA.md](docs/ALPHA.md)：這一版的狀態與限制
 - [docs/PACKAGING.md](docs/PACKAGING.md)：安裝包與多平台編譯
 - [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)：第三方元件
+- [docs/signing/SIGNPATH.md](docs/signing/SIGNPATH.md)：免費程式碼簽章的準備清單
+
+## Code signing policy
+
+Windows 版本的程式碼簽章政策、要簽的檔案、團隊角色與核准流程見 [docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md)。目前還在準備，發佈的檔案尚未簽章。
 
 ## 隱私
 
-ZapCast 不會把任何資料傳到網際網路，只在區網內和你選的裝置溝通，沒有帳號、沒有雲端、沒有使用統計。設定與記錄檔只存在本機的 `%APPDATA%\ZapCast`。
+ZapCast 不會把任何資料傳到網際網路，只在區網內和你選的裝置溝通，沒有帳號、沒有雲端、沒有使用統計。設定與記錄檔只存在本機的 `%APPDATA%\ZapCast`。詳細內容見 [docs/PRIVACY.md](docs/PRIVACY.md)。
 
 ## 授權
 
-ZapCast 以 MIT 或 Apache-2.0 授權，由你擇一（見 `Cargo.toml`）。
+ZapCast 以 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 授權，由你擇一。
 
 隨附的 FFmpeg DLL 是 LGPL 版本；UxPlay 是 GPL-3.0，不隨附。第三方元件見 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)。
