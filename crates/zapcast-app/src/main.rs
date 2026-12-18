@@ -1,1 +1,24 @@
-fn main(){}
+#![cfg_attr(windows, windows_subsystem = "windows")]
+use zapcast_app::settings::{config_dir, Settings};
+
+fn main() -> eframe::Result {
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if let Ok(f) = std::fs::File::create(dir.join("zapcast.log")) {
+        builder.target(env_logger::Target::Pipe(Box::new(f)));
+    }
+    builder.init();
+    log::info!("ZapCast {} starting", env!("CARGO_PKG_VERSION"));
+    let mut settings = Settings::load();
+    if settings.device_id.is_empty() {
+        settings = Settings { device_id: Settings::default().device_id, ..settings };
+    }
+    settings.save();
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default().with_title("ZapCast 瞬投").with_inner_size([960.0, 600.0]),
+        vsync: !settings.allow_tearing,
+        ..Default::default()
+    };
+    eframe::run_native("ZapCast", options, Box::new(move |cc| Ok(Box::new(zapcast_app::ui::ZapApp::new(cc, settings)))))
+}

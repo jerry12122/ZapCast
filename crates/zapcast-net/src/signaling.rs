@@ -94,6 +94,10 @@ impl Conn {
     pub fn shutdown(&self) {
         let _ = self.writer.shutdown(std::net::Shutdown::Both);
     }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.writer.local_addr()
+    }
 }
 
 fn write_msg(w: &mut TcpStream, auth: &Option<([u8; 32], String)>, msg: Message) -> Result<(), SignalError> {
