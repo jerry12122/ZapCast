@@ -26,6 +26,7 @@ pub struct ZapApp {
     /// Source picker filter: 0 screens, 1 windows, 2 all.
     source_tab: usize,
     settings_tab: usize,
+    uxplay_install: std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
     manual_addr: String,
     send_audio: bool,
     cast: Option<CastSession>,
@@ -78,6 +79,7 @@ impl ZapApp {
             selected_source: 0,
             source_tab: 0,
             settings_tab: 0,
+            uxplay_install: std::sync::Arc::new(std::sync::Mutex::new(crate::uxplay_setup::InstallState::Idle)),
             manual_addr: String::new(),
             send_audio: true,
             cast: None,
@@ -543,6 +545,43 @@ impl ZapApp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// UxPlay is missing: one-click install where a package manager has it, steps otherwise.
+    fn uxplay_guide(&mut self, ui: &mut egui::Ui) {
+        use crate::uxplay_setup::{command_text, install_command, start_install, InstallState, GUIDE_URL};
+        let state = self.uxplay_install.lock().unwrap().clone();
+        match install_command() {
+            Some(cmd) => {
+                ui.small(tf("會執行：{cmd}", &[("cmd", &command_text(&cmd))]));
+                match &state {
+                    InstallState::Running => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(t("正在安裝 UxPlay…"));
+                        });
+                    }
+                    _ => {
+                        if ui.button(t("自動安裝 UxPlay")).clicked() {
+                            start_install(cmd, self.uxplay_install.clone(), ui.ctx().clone());
+                        }
+                    }
+                }
+            }
+            None => {
+                ui.small(t("Windows 版 UxPlay 要自己編譯，並需要 Apple 的 Bonjour 和 GStreamer。照 UxPlay 說明文件的 Windows 章節做完後，把 uxplay.exe 放在 ZapCast 同一個資料夾。"));
+            }
+        }
+        match &state {
+            InstallState::Done(Ok(())) => {
+                ui.colored_label(egui::Color32::from_rgb(80, 180, 110), t("UxPlay 安裝完成"));
+            }
+            InstallState::Done(Err(e)) => {
+                ui.colored_label(egui::Color32::from_rgb(230, 90, 80), tf("安裝失敗：{err}", &[("err", e)]));
+            }
+            _ => {}
+        }
+        ui.hyperlink_to(t("打開 UxPlay 說明文件"), GUIDE_URL);
+    }
+
     fn standby(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, rect: egui::Rect, display: DisplayState, listen: &[SocketAddr], active: Option<String>, meta: &(Option<String>, Option<String>), pin: Option<&String>, airplay: &str) {
         use crate::theme::*;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Center)));
@@ -682,10 +721,13 @@ impl ZapApp {
                 restart |= ui.checkbox(&mut self.settings.airplay_enabled, t("接收 AirPlay（iPhone / iPad / Mac）")).changed();
                 if self.settings.airplay_enabled {
                     let found = self.settings.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay);
-                    match found {
+                    match &found {
                         Some(p) => ui.small(format!("UxPlay：{}", p.display())),
                         None => ui.colored_label(egui::Color32::from_rgb(230, 160, 40), t("找不到 UxPlay。請把 uxplay.exe 放在 ZapCast 同一個資料夾，或加到 PATH。")),
                     };
+                    if found.is_none() {
+                        self.uxplay_guide(ui);
+                    }
                     ui.small(t("電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。"));
                 }
                 }
