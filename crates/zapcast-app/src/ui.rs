@@ -22,6 +22,9 @@ pub struct ZapApp {
     sources: Vec<SourceInfo>,
     selected_viewer: Option<usize>,
     selected_source: usize,
+    /// Source picker filter: 0 screens, 1 windows, 2 all.
+    source_tab: usize,
+    settings_tab: usize,
     manual_addr: String,
     send_audio: bool,
     cast: Option<CastSession>,
@@ -71,6 +74,8 @@ impl ZapApp {
             sources: list_sources(),
             selected_viewer: None,
             selected_source: 0,
+            source_tab: 0,
+            settings_tab: 0,
             manual_addr: String::new(),
             send_audio: true,
             cast: None,
@@ -155,13 +160,13 @@ impl ZapApp {
                 self.cast_status(ui);
                 ui.add_space(12.0);
             }
-            let avail_h = ui.available_height() - 90.0;
+            let avail_h = (ui.available_height() - 90.0).max(260.0);
             ui.columns(2, |cols| {
                 card().show(&mut cols[0], |ui| {
                     ui.set_min_height(avail_h - 36.0);
                     section_title(ui, "接收裝置", "同一個區網上開著「接收」的電腦");
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().id_salt("viewers").max_height(avail_h - 150.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("viewers").max_height((avail_h - 150.0).max(120.0)).auto_shrink([false, false]).show(ui, |ui| {
                         if self.viewers.is_empty() {
                             ui.add_space(20.0);
                             ui.vertical_centered(|ui| {
@@ -209,8 +214,27 @@ impl ZapApp {
                         });
                     });
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().id_salt("sources").max_height(avail_h - 150.0).show(ui, |ui| {
+                    let screens = self.sources.iter().filter(|s| !matches!(s.kind, SourceKind::Window { .. })).count();
+                    let windows = self.sources.len() - screens;
+                    let tabs = [format!("螢幕 {screens}"), format!("視窗 {windows}"), "全部".to_string()];
+                    let tab_refs: Vec<&str> = tabs.iter().map(|s| s.as_str()).collect();
+                    if let Some(t) = segmented(ui, &tab_refs, self.source_tab) {
+                        self.source_tab = t;
+                        let fits = |k: &SourceKind| t == 2 || (t == 1) == matches!(k, SourceKind::Window { .. });
+                        if !self.sources.get(self.selected_source).is_some_and(|s| fits(&s.kind)) {
+                            if let Some(i) = self.sources.iter().position(|s| fits(&s.kind)) {
+                                self.selected_source = i;
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let tab = self.source_tab;
+                    egui::ScrollArea::vertical().id_salt("sources").max_height((avail_h - 190.0).max(120.0)).auto_shrink([false, false]).show(ui, |ui| {
                         for (i, s) in self.sources.iter().enumerate() {
+                            let is_window = matches!(s.kind, SourceKind::Window { .. });
+                            if (tab == 0 && is_window) || (tab == 1 && !is_window) {
+                                continue;
+                            }
                             let (icon, sub) = match s.kind {
                                 SourceKind::Monitor { .. } => ("🖥", format!("整個螢幕 · {} Hz", s.refresh_hz)),
                                 SourceKind::Window { .. } => ("🗔", "單一視窗".to_string()),
@@ -592,13 +616,22 @@ impl ZapApp {
         let mut restart = false;
         let mut changed = false;
         egui::Window::new("設定").open(&mut open).collapsible(false).default_width(520.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
-            egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+            if let Some(t) = crate::theme::segmented(ui, &["一般", "接收", "投出去", "網路", "信任"], self.settings_tab) {
+                self.settings_tab = t;
+            }
+            ui.add_space(8.0);
+            let tab = self.settings_tab;
+            egui::ScrollArea::vertical().max_height(520.0).auto_shrink([false, true]).show(ui, |ui| {
+                if tab == 0 {
                 ui.horizontal(|ui| {
                     ui.label("裝置名稱");
                     restart |= ui.text_edit_singleline(&mut self.settings.device_name).lost_focus();
                 });
-                ui.separator();
-                ui.strong("接收端");
+                changed |= ui.checkbox(&mut self.settings.keep_awake_standby, "待機時螢幕保持開啟").changed();
+                changed |= ui.checkbox(&mut self.settings.allow_tearing, "不等垂直同步（更低延遲，可能畫面撕裂；重開生效）").changed();
+                changed |= ui.checkbox(&mut self.settings.show_stats, "顯示延遲、碼率、fps").changed();
+                }
+                if tab == 1 {
                 changed |= ui.checkbox(&mut self.settings.confirm_required, "有人投過來時先問我").changed();
                 ui.horizontal(|ui| {
                     ui.label("PIN");
@@ -627,16 +660,12 @@ impl ZapApp {
                     };
                     ui.small("電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。");
                 }
-                changed |= ui.checkbox(&mut self.settings.keep_awake_standby, "待機時螢幕保持開啟").changed();
-                changed |= ui.checkbox(&mut self.settings.allow_tearing, "不等垂直同步（更低延遲，可能畫面撕裂；重開生效）").changed();
-                ui.separator();
-                ui.strong("投出去");
+                }
+                if tab == 2 {
                 changed |= ui.checkbox(&mut self.settings.show_cursor, "顯示滑鼠游標").changed();
                 changed |= ui.checkbox(&mut self.settings.allow_hardware_encoding, "使用顯示卡硬體編碼（NVIDIA / AMD / Intel）").changed();
-                ui.separator();
-                changed |= ui.checkbox(&mut self.settings.show_stats, "顯示延遲、碼率、fps").changed();
-                ui.separator();
-                ui.strong("網路介面卡");
+                }
+                if tab == 3 {
                 ui.small("搜尋和接收只用勾選的網卡。電腦開 Wi‑Fi 熱點時，熱點那張（常叫「區域連線* 數字」）也要勾。");
                 let before = self.settings.nic.clone();
                 let mut auto = self.settings.nic == NicChoice::Auto;
@@ -669,8 +698,13 @@ impl ZapApp {
                     restart = true;
                     changed = true;
                 }
-                ui.separator();
-                ui.strong("信任清單");
+                ui.add_space(8.0);
+                ui.collapsing("找不到裝置？", |ui| {
+                    ui.label("Windows 第一次開 ZapCast 會問要不要允許網路存取，私人網路要打勾。沒跳出來或按錯的話，到「Windows 安全性 → 防火牆與網路保護 → 允許應用程式通過防火牆」把 ZapCast 勾起來。");
+                    ui.label("兩台要在同一個網段。電腦開 Wi‑Fi 熱點時，把熱點那張網卡也勾起來。公司或飯店網路常會擋裝置互相發現，這時可以直接輸入對方 IP。");
+                });
+                }
+                if tab == 4 {
                 ui.label("投到這台的電腦（接收端記住的）");
                 let mut revoke = None;
                 for (id, p) in &self.settings.trusted_publishers.peers {
@@ -706,11 +740,7 @@ impl ZapApp {
                     let _ = std::fs::remove_file(crate::settings::config_dir().join("uxplay-register.txt"));
                     restart = true;
                 }
-                ui.separator();
-                ui.collapsing("找不到裝置？", |ui| {
-                    ui.label("Windows 第一次開 ZapCast 會問要不要允許網路存取，私人網路要打勾。沒跳出來或按錯的話，到「Windows 安全性 → 防火牆與網路保護 → 允許應用程式通過防火牆」把 ZapCast 勾起來。");
-                    ui.label("兩台要在同一個網段。公司或飯店網路常會擋裝置互相發現，這時可以直接輸入對方 IP。");
-                });
+                }
             });
         });
         if !open {
