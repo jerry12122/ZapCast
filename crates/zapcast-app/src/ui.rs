@@ -241,6 +241,7 @@ impl ZapApp {
                                 SourceKind::Monitor { .. } => ("🖥", tf("整個螢幕 · {hz} Hz", &[("hz", &s.refresh_hz)])),
                                 SourceKind::Window { .. } => ("🗔", t("單一視窗").to_string()),
                                 SourceKind::TestPattern => ("🎨", t("彩條，測試用").to_string()),
+                                SourceKind::SystemPicker => ("🖥", t("按開始後由系統選擇螢幕或視窗").to_string()),
                             };
                             if tile(ui, self.selected_source == i, icon, &s.label, &sub, None).clicked() {
                                 self.selected_source = i;
