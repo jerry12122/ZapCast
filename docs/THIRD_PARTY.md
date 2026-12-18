@@ -1,0 +1,11 @@
+# 第三方元件
+
+| 元件 | 授權 | 用法 |
+|---|---|---|
+| FFmpeg（BtbN LGPL shared build） | LGPL-2.1+ | 動態連結 DLL，隨 zip 附上；可自行替換同版本 DLL |
+| Opus（FFmpeg 內含） | BSD-3-Clause | 音訊編解碼 |
+| OpenH264（FFmpeg 內含） | BSD-2-Clause | 沒有硬體編碼時的軟體 H.264 |
+| UxPlay | GPL-3.0 | **不隨附**。使用者自行安裝，ZapCast 只以獨立子程序啟動，不連結其程式碼（規格 §8） |
+| egui / eframe、mdns-sd、cpal、windows-capture 等 Rust crate | MIT / Apache-2.0 | 靜態連結 |
+
+FFmpeg 原始碼：https://github.com/FFmpeg/FFmpeg ，建置腳本：https://github.com/BtbN/FFmpeg-Builds

@@ -1,0 +1,38 @@
+# ZapCast 0.1.0-alpha.1
+
+第一個給實機測試的版本。Windows 10 1903 以上、x64。
+
+## 有什麼
+
+- 「投出去 / 接收」雙模式，mDNS 自動發現，也可直接輸入 IP。
+- 投整個螢幕或單一視窗，可一起傳系統聲音；視窗縮放會即時重設串流，視窗關掉會通知接收端。
+- 編碼器依序嘗試：NVIDIA NVENC → AMD AMF → Intel QSV → Windows Media Foundation → 軟體（OpenH264）。接收端能解 H.265 時優先用 H.265。投屏中可以在畫面上看到實際用了哪個、跳過的原因。
+- UDP 自家協議、丟包時要關鍵幀、依丟包調碼率（45/30/20/12/8 Mbps，地板還丟就降解析度）。
+- 新的投屏會擠掉舊的，舊的那台會收到「誰投過來了」。接收端可設定先問再接受。
+- PIN：關閉 / 固定 / 每次隨機；配對過的電腦免再輸入，信任清單可撤銷。PIN 也會傳給 AirPlay。
+- 音訊跟著畫面走（±0.5% 速率微調，差太多直接重對）、時鐘同步、延遲與碼率統計。
+- AirPlay：接收端啟動 UxPlay 子程序，進同一個搶佔邏輯；iPhone 純音樂時待機畫面顯示曲名。
+- 網卡自動選擇（有線優先，略過 VPN 和虛擬網卡）、網路變更自動重新綁定、待機時螢幕不睡。
+
+## 驗證到哪裡
+
+- **雲端 Linux 實際跑過**：核心邏輯 34 個測試、網路與媒體測試、端對端測試（同一台機器上 Publisher → Viewer 真的走 TCP/UDP，用測試彩條編碼、傳送、解碼；搶佔；PIN 錯、PIN 對、信任後免 PIN；先問後拒絕）。這些在 Linux 上用的是軟體編碼。
+- **Windows 只有編譯和 CI 測試**：螢幕/視窗擷取、系統聲音、NVENC/AMF/QSV/Media Foundation 硬編、全螢幕呈現、UxPlay 整合都**沒有在真的 Windows 桌面和顯示卡上跑過**，要靠這次實機測試。
+
+## 和規格不同的地方（已知限制）
+
+- 擷取都用 Windows Graphics Capture（螢幕也是），不是 DXGI Desktop Duplication；畫面複製到 CPU 再編碼，還不是零拷貝。
+- 解碼用 FFmpeg 軟體解碼，畫面交給 egui 顯示，還沒有 D3D11 硬解零拷貝。高解析度高 fps 時接收端 CPU 會比較吃重。
+- 游標由擷取 API 直接畫進畫面，不是另外傳游標位置。
+- 系統聲音是整機 loopback，還沒做單一程式的聲音擷取。
+- 只有 NVENC 能不中斷地改碼率，其他編碼器改碼率時會重開一次。
+- GOP 是 10 秒加強制關鍵幀，不是無限 GOP。
+- AirPlay 畫面由 UxPlay 自己的視窗顯示，不在 ZapCast 視窗裡；需要使用者自己裝 UxPlay。
+- 尚未簽章，Windows 可能會跳 SmartScreen 警告。
+- Miracast、延伸桌面、macOS/Linux 版、加密、Android / Android TV 都在之後的階段。
+
+## 測試時請留意
+
+- 不同顯示卡上「編碼器」顯示的是哪個，以及跳過的原因。
+- 統計 overlay（設定裡打開）的延遲、fps、丟包。
+- 記錄檔在 `%APPDATA%\ZapCast\zapcast.log`，回報問題時附上最方便。
