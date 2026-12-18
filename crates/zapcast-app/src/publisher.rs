@@ -212,6 +212,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     conn.send(Message::Start { codec: enc.codec(), width: sw, height: sh_px, fps, bitrate_kbps: kbps, audio: req.audio, source_label: req.source_label.clone() })?;
     conn.set_read_timeout(Some(Duration::from_millis(200)))?;
     let deadline = Instant::now() + Duration::from_secs(70);
+    let mut last_ping = Instant::now();
     let (udp_port, session_id) = loop {
         if stop.load(Ordering::Relaxed) {
             let _ = conn.send(Message::Stop);
@@ -222,6 +223,12 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         }
         // Keep the capture queue drained while the viewer decides.
         while crx.try_recv().is_ok() {}
+        // A heartbeat so the viewer's reader wakes up even if its read timeout
+        // misbehaves, and so a dead viewer is noticed by the failed write.
+        if last_ping.elapsed() >= Duration::from_secs(1) {
+            conn.send(Message::Ping { t1: now_us() })?;
+            last_ping = Instant::now();
+        }
         match conn.recv() {
             Ok(Message::StartOk { udp_port, session_id }) => break (udp_port, session_id),
             Ok(Message::Rejected { reason }) => anyhow::bail!("對方拒絕：{reason}"),

@@ -58,7 +58,10 @@ impl Conn {
         self.auth.is_some()
     }
 
+    /// Sets the timeout on the handle `recv` reads from. On Windows a cloned
+    /// socket handle does not reliably share SO_RCVTIMEO, so set it on both.
     pub fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        self.reader.get_ref().set_read_timeout(t)?;
         self.writer.set_read_timeout(t)
     }
 
