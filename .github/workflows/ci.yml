@@ -75,6 +75,10 @@ jobs:
         run: |
           brew install ffmpeg@8 pkg-config
           echo "PKG_CONFIG_PATH=$(brew --prefix ffmpeg@8)/lib/pkgconfig" >> $GITHUB_ENV
+      - name: Xcode 26 (screencapturekit's Metal bridge needs the macOS 26 SDK)
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p zapcast-media --lib

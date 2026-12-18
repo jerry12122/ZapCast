@@ -13,6 +13,10 @@ Windows、macOS、Linux 共用一個擷取介面（`crates/zapcast-media/src/cap
 
 Linux 預設看 `WAYLAND_DISPLAY` 選 Wayland，否則用 X11；可以用環境變數 `ZAPCAST_CAPTURE=portal` 或 `ZAPCAST_CAPTURE=x11` 強制指定。
 
+## 在 Mac 上建置
+
+要 Xcode 26（macOS 26 SDK），因為 screencapturekit 的 Metal 橋接程式用到新 API；執行時只要 macOS 12.3 以上。FFmpeg 用 Homebrew 的 `ffmpeg@8`（`ffmpeg-next` 8 還不支援 Homebrew 目前的 FFmpeg）。
+
 ## 權限
 
 - **macOS**：第一次投影時系統會問「螢幕與系統錄音」權限。允許後要重新開啟 ZapCast。還沒允許時來源清單只顯示一個「需要螢幕錄製權限」的螢幕。沒有簽章的版本每次更新後可能要重新允許。
