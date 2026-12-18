@@ -27,10 +27,14 @@ avcodec 91 MB, avfilter 31 MB, avformat 19 MB, swscale 12.7 MB, avdevice 4.8 MB.
 - Format: **MSI via WiX v4** (`cargo-wix` or plain `wix build`). MSI works with
   Intune/GPO for IT users and gives a clean uninstall. Per-user install by default
   (no admin prompt), per-machine as an option.
-- Version: MSI versions are numeric and only the first three fields count, so the
-  pre-release goes into the third field: `0.1.0-alpha.2` → `0.1.102`, `0.1.0` →
-  `0.1.900` (rule and table in `crates/zapcast-core/src/installer_version.rs`).
-  zapcast.exe's FileVersion carries the same numbers.
+- Version: plain Semantic Versioning `major.minor.patch`, no pre-release tag, so
+  the MSI and zapcast.exe carry the same numbers (`0.2.0` → MSI `0.2.0`, exe
+  `0.2.0.0`). Windows Installer only compares these three fields, so each release
+  raises one: patch for fixes, minor for features (or breaking changes while 0.x),
+  major for 1.0 and later breaking changes. Pre-1.0 releases are marked as
+  pre-releases on GitHub. The build refuses a version like `0.1.0-alpha.2`, because
+  MSI can't tell alpha.1 from alpha.2 (rules in
+  `crates/zapcast-core/src/installer_version.rs`).
 - Installer does:
   - installs to `%LOCALAPPDATA%\Programs\ZapCast` (per-user) or Program Files;
   - Start menu shortcut, optional "start with Windows" checkbox (receiver use);

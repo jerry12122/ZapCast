@@ -96,7 +96,7 @@ jobs:
           $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $out = (Resolve-Path "dist\ZapCast-$ver-windows-x64").Path
           dotnet tool install --global wix --version 5.0.2
-          # MSI versions must be numeric: 0.1.0-alpha.2 -> 0.1.102 (crates/zapcast-core/src/installer_version.rs).
+          # MSI version = the SemVer major.minor.patch; the build refuses pre-release tags (crates/zapcast-core/src/installer_version.rs).
           $msiver = cargo run -q --locked -p zapcast-core --example installer_version -- $ver
           if ($LASTEXITCODE -ne 0 -or -not $msiver) { throw "no installer version for $ver" }
           "MSI version $msiver for $ver"
