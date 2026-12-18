@@ -21,13 +21,48 @@ pub struct MediaSender {
     video: Packetizer,
     audio: Packetizer,
     pub bytes_sent: u64,
+    /// Pacing: sending a whole keyframe at once overflows Wi-Fi and hotspot
+    /// queues, so packets beyond a small burst are spread at this rate.
+    pace_bps: u64,
+    window_start: std::time::Instant,
+    window_bytes: u64,
 }
+
+/// Packets sent back to back before pacing kicks in.
+const BURST_BYTES: u64 = 64 * 1200;
 
 impl MediaSender {
     pub fn new(bind_ip: IpAddr, dest: SocketAddr, session_id: u32) -> std::io::Result<Self> {
         let sock = UdpSocket::bind((bind_ip, 0))?;
         tune(&sock, true);
-        Ok(MediaSender { sock, dest, video: Packetizer::new(session_id), audio: Packetizer::new(session_id), bytes_sent: 0 })
+        Ok(MediaSender { sock, dest, video: Packetizer::new(session_id), audio: Packetizer::new(session_id), bytes_sent: 0, pace_bps: 0, window_start: std::time::Instant::now(), window_bytes: 0 })
+    }
+
+    /// Spread video at `kbps` (0 turns pacing off). Callers pass a few times the
+    /// encoder bitrate so a keyframe goes out quickly but not in one burst.
+    pub fn set_pace_kbps(&mut self, kbps: u32) {
+        self.pace_bps = kbps as u64 * 1000;
+    }
+
+    fn pace(&mut self, bytes: usize) {
+        if self.pace_bps == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        // Start a new window once the previous one has drained.
+        let drained = (now.duration_since(self.window_start).as_secs_f64() * self.pace_bps as f64 / 8.0) as u64;
+        if drained >= self.window_bytes {
+            self.window_start = now;
+            self.window_bytes = 0;
+        }
+        self.window_bytes += bytes as u64;
+        if self.window_bytes > BURST_BYTES {
+            let due = (self.window_bytes - BURST_BYTES) as f64 * 8.0 / self.pace_bps as f64;
+            let ahead = due - now.duration_since(self.window_start).as_secs_f64();
+            if ahead > 0.0005 {
+                std::thread::sleep(Duration::from_secs_f64(ahead.min(0.05)));
+            }
+        }
     }
 
     pub fn send(&mut self, kind: StreamKind, pts_us: u64, keyframe: bool, data: &[u8]) -> std::io::Result<()> {
@@ -35,7 +70,11 @@ impl MediaSender {
             StreamKind::Video => &mut self.video,
             StreamKind::Audio => &mut self.audio,
         };
-        for pkt in p.packetize(kind, pts_us, keyframe, data) {
+        let pkts = p.packetize(kind, pts_us, keyframe, data);
+        for pkt in pkts {
+            if kind == StreamKind::Video {
+                self.pace(pkt.len());
+            }
             match self.sock.send_to(&pkt, self.dest) {
                 Ok(n) => self.bytes_sent += n as u64,
                 // A full socket buffer drops this packet like the network would.
