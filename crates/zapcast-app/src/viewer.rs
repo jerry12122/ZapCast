@@ -21,6 +21,7 @@ use zapcast_media::VideoFrame;
 use zapcast_net::discovery::{Advert, Advertiser};
 use zapcast_net::signaling::{Conn, SignalError};
 use zapcast_net::udp::MediaReceiver;
+use zapcast_web::{CastMode, CastState, IncomingCast, IngestEvent, SendServer};
 
 #[derive(Debug, Clone)]
 pub struct ViewerConfig {
@@ -35,6 +36,17 @@ pub struct ViewerConfig {
     pub uxplay: Option<std::path::PathBuf>,
     pub advertise: bool,
     pub play_audio: bool,
+    /// Take casts and phone cameras from browsers (docs/plan/web-receiver.md §11–§12).
+    pub web_receive: bool,
+}
+
+/// What the standby screen shows for casting from a browser.
+#[derive(Debug, Clone, Default)]
+pub struct WebReceiveInfo {
+    /// Guide links (plain http, with the token) per network address; the QR uses the first.
+    pub urls: Vec<String>,
+    /// Code to type when the page is opened without the link.
+    pub code: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -70,6 +82,7 @@ pub struct ViewerShared {
     pub trusted: TrustStore,
     pub trust_changed: bool,
     pub notice: Option<String>,
+    pub web: Option<WebReceiveInfo>,
 }
 
 enum ConnCmd {
@@ -89,6 +102,7 @@ struct Inner {
     advert: Mutex<Option<Advertiser>>,
     audio: Mutex<Option<AudioPlayer>>,
     ips: Mutex<HashSet<IpAddr>>,
+    web: Mutex<Option<Arc<SendServer>>>,
     stop: AtomicBool,
 }
 
@@ -111,9 +125,11 @@ impl Viewer {
             advert: Mutex::new(None),
             audio: Mutex::new(None),
             ips: Mutex::new(HashSet::new()),
+            web: Mutex::new(None),
             stop: AtomicBool::new(false),
         });
         inner.bind()?;
+        inner.start_web();
         let i2 = inner.clone();
         std::thread::Builder::new().name("viewer-nic-watch".into()).spawn(move || i2.watch_interfaces())?;
         inner.start_airplay();
@@ -135,6 +151,17 @@ impl Viewer {
         self.inner.shared.lock().unwrap().trusted = trusted;
     }
 
+    /// Stop showing the current cast; the sender is told this side ended it.
+    pub fn end_active(&self) {
+        let active = self.inner.manager.lock().unwrap().active().cloned();
+        if let Some(src) = active {
+            match src.protocol {
+                Protocol::Native | Protocol::Web => self.inner.send_conn(src.id, ConnCmd::Reject(t("對方結束了接收").into())),
+                Protocol::AirPlay => self.inner.kick_airplay(),
+            }
+        }
+    }
+
     pub fn listen_addrs(&self) -> Vec<SocketAddr> {
         self.shared.lock().unwrap().listen.clone()
     }
@@ -150,6 +177,9 @@ impl Drop for Viewer {
             let _ = tx.send(ConnCmd::Reject("viewer closed".into()));
         }
         self.inner.advert.lock().unwrap().take();
+        if let Some(w) = self.inner.web.lock().unwrap().take() {
+            w.close_all();
+        }
     }
 }
 
@@ -252,7 +282,7 @@ impl Inner {
                 Action::Preempt { old, by } => {
                     changed = true;
                     match old.protocol {
-                        Protocol::Native => self.send_conn(old.id, ConnCmd::Preempt(by)),
+                        Protocol::Native | Protocol::Web => self.send_conn(old.id, ConnCmd::Preempt(by)),
                         Protocol::AirPlay => self.kick_airplay(),
                     }
                 }
@@ -267,13 +297,13 @@ impl Inner {
                     if let Some(p) = self.audio.lock().unwrap().as_ref() {
                         p.clear();
                     }
-                    if src.protocol == Protocol::Native {
+                    if matches!(src.protocol, Protocol::Native | Protocol::Web) {
                         self.send_conn(src.id, ConnCmd::Present);
                     }
                 }
                 Action::AskConfirm(src) => self.shared.lock().unwrap().pending_confirm = Some(src),
                 Action::Reject(src) => match src.protocol {
-                    Protocol::Native => self.send_conn(src.id, ConnCmd::Reject(t("對方拒絕投屏").into())),
+                    Protocol::Native | Protocol::Web => self.send_conn(src.id, ConnCmd::Reject(t("對方拒絕投影").into())),
                     Protocol::AirPlay => self.kick_airplay(),
                 },
                 Action::ShowStandby => {
@@ -580,6 +610,175 @@ impl Inner {
         };
         running.store(false, Ordering::Relaxed);
         result
+    }
+
+    /// Serve the browser send page when turned on in settings.
+    fn start_web(self: &Arc<Self>) {
+        let cfg = self.cfg.lock().unwrap().clone();
+        if !cfg.web_receive {
+            return;
+        }
+        let ips: Vec<IpAddr> = self.ips.lock().unwrap().iter().copied().filter(|ip| !ip.is_unspecified()).collect();
+        // A fixed PIN doubles as the browser code, so people only learn one number.
+        let code = (cfg.pin_mode == PinMode::Fixed && !cfg.fixed_pin.trim().is_empty()).then(|| cfg.fixed_pin.trim().to_string());
+        let dir = crate::settings::config_dir().join("web");
+        match SendServer::start(&cfg.name, code, &dir, &ips, zapcast_web::SEND_HTTP_PORT, zapcast_web::SEND_HTTPS_PORT) {
+            Ok(srv) => {
+                let srv = Arc::new(srv);
+                let mut sorted = ips.clone();
+                sorted.sort_by_key(|ip| (ip.is_loopback(), *ip));
+                let urls = sorted.iter().map(|ip| srv.guide_url(*ip)).collect();
+                self.shared.lock().unwrap().web = Some(WebReceiveInfo { urls, code: srv.access.code().to_string() });
+                *self.web.lock().unwrap() = Some(srv.clone());
+                let me = self.clone();
+                std::thread::Builder::new().name("viewer-web".into()).spawn(move || me.web_loop(srv)).ok();
+            }
+            Err(e) => {
+                log::warn!("web receive: {e}");
+                self.shared.lock().unwrap().notice = Some(tf("網頁投影無法啟動：{e}", &[("e", &e)]));
+            }
+        }
+    }
+
+    fn web_loop(self: Arc<Self>, srv: Arc<SendServer>) {
+        while !self.stop.load(Ordering::Relaxed) {
+            let Ok(cast) = srv.incoming.recv_timeout(Duration::from_millis(300)) else { continue };
+            let me = self.clone();
+            std::thread::Builder::new().name("viewer-web-cast".into()).spawn(move || me.handle_web(cast)).ok();
+        }
+    }
+
+    /// One browser cast or camera: ask the session manager, then decode what it sends.
+    fn handle_web(self: Arc<Self>, cast: IncomingCast) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let base = if cast.name.is_empty() { t("瀏覽器").to_string() } else { cast.name.clone() };
+        let name = match cast.mode {
+            CastMode::Camera => tf("{name} 的鏡頭", &[("name", &base)]),
+            CastMode::Screen => base,
+        };
+        let (tx, rx) = bounded::<ConnCmd>(8);
+        self.conns.lock().unwrap().insert(id, tx);
+        let src = Source { id, protocol: Protocol::Web, kind: MediaKind::Mirror, name: name.clone() };
+        let acts = self.manager.lock().unwrap().request(src);
+        self.apply(acts);
+        let end = self.clone().web_session(&cast, &rx);
+        {
+            let mut s = cast.state.lock().unwrap();
+            if !s.is_over() {
+                *s = end;
+            }
+        }
+        cast.ingest.close();
+        self.conns.lock().unwrap().remove(&id);
+        let acts = self.manager.lock().unwrap().ended(id);
+        self.apply(acts);
+    }
+
+    /// Returns how the cast ended, for the browser.
+    fn web_session(self: Arc<Self>, cast: &IncomingCast, rx: &Receiver<ConnCmd>) -> CastState {
+        let ended = |r: &str| CastState::Ended(r.to_string());
+        // Wait for the decision; drop media meanwhile.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match rx.try_recv() {
+                Ok(ConnCmd::Present) => break,
+                Ok(ConnCmd::Reject(r)) => return CastState::Rejected(r),
+                Ok(ConnCmd::Preempt(by)) => return ended(&tf("已被 {by} 搶佔", &[("by", &by)])),
+                Err(_) => {}
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return ended(t("接收端已關閉"));
+            }
+            if Instant::now() > deadline {
+                return CastState::Rejected(t("對方沒有回應").into());
+            }
+            if cast.state.lock().unwrap().is_over() {
+                return ended("");
+            }
+            if let Ok(IngestEvent::Closed) = cast.ingest.events.recv_timeout(Duration::from_millis(100)) {
+                return ended("");
+            }
+        }
+        *cast.state.lock().unwrap() = CastState::Live;
+        cast.ingest.request_keyframe();
+        let player = if cast.audio { self.audio_player() } else { None };
+        let mut dec = match VideoDecoder::new(VideoCodec::H264) {
+            Ok(d) => d,
+            Err(e) => return ended(&e.to_string()),
+        };
+        let mut opus = if player.is_some() { OpusDecoder::new().ok() } else { None };
+        self.shared.lock().unwrap().stats.codec = "H264 (WebRTC)".into();
+        let (mut frames, mut bytes) = (0u32, 0usize);
+        let mut tick = Instant::now();
+        let mut waiting_key = false;
+        loop {
+            if let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    ConnCmd::Preempt(by) => return ended(&tf("已被 {by} 搶佔", &[("by", &by)])),
+                    ConnCmd::Reject(r) => return CastState::Rejected(r),
+                    ConnCmd::Present => {}
+                }
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return ended(t("接收端已關閉"));
+            }
+            if cast.state.lock().unwrap().is_over() {
+                return ended("");
+            }
+            match cast.ingest.events.recv_timeout(Duration::from_millis(200)) {
+                Ok(IngestEvent::Video { data, keyframe, pts_us }) => {
+                    bytes += data.len();
+                    if waiting_key && !keyframe {
+                        continue;
+                    }
+                    waiting_key = false;
+                    match dec.decode(&data, pts_us) {
+                        Ok(pics) => {
+                            if let Some(p) = pics.into_iter().last() {
+                                if let Some(pl) = &player {
+                                    pl.video_shown(p.pts_us);
+                                }
+                                frames += 1;
+                                let mut s = self.shared.lock().unwrap();
+                                s.stats.width = p.width;
+                                s.stats.height = p.height;
+                                s.frame = Some(p);
+                                s.frame_seq += 1;
+                            }
+                        }
+                        Err(e) => {
+                            log::debug!("web decode error: {e}");
+                            waiting_key = true;
+                            cast.ingest.request_keyframe();
+                        }
+                    }
+                }
+                Ok(IngestEvent::Audio { data, pts_us }) => {
+                    bytes += data.len();
+                    if let (Some(pl), Some(d)) = (&player, opus.as_mut()) {
+                        if let Ok(pcm) = d.decode(&data) {
+                            pl.push(pts_us, pcm);
+                        }
+                    }
+                }
+                Ok(IngestEvent::Closed) => return ended(""),
+                Ok(IngestEvent::Connected) | Err(_) => {}
+            }
+            let dt = tick.elapsed();
+            if dt >= Duration::from_secs(1) {
+                let secs = dt.as_secs_f32();
+                let drift = player.as_ref().map(|p| p.drift_us() as f32 / 1000.0);
+                let mut s = self.shared.lock().unwrap();
+                s.stats.fps = frames as f32 / secs;
+                s.stats.kbps = (bytes as f32 * 8.0 / 1000.0 / secs) as u32;
+                s.stats.drift_ms = drift;
+                s.stats.latency_ms = None;
+                s.stats.loss_pct = 0.0;
+                frames = 0;
+                bytes = 0;
+                tick = Instant::now();
+            }
+        }
     }
 
     fn start_airplay(self: &Arc<Self>) {

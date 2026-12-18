@@ -19,6 +19,7 @@ fn viewer(pin_mode: PinMode, confirm: bool) -> Viewer {
         uxplay: None,
         advertise: false,
         play_audio: false,
+        web_receive: false,
     })
     .expect("viewer")
 }

@@ -1,121 +1,191 @@
- · 需要 PIN	 · PIN required	 · 需要 PIN
+4 位數字	4 digits	4 位数字
+AirPlay 可接收	AirPlay ready	AirPlay 可接收
 AirPlay 未啟用	AirPlay off	AirPlay 未启用
+AirPlay 未開啟	AirPlay off	AirPlay 未开启
+AirPlay 無法啟動	AirPlay could not start	AirPlay 无法启动
 AirPlay 無法啟動：{e}	AirPlay could not start: {e}	AirPlay 无法启动：{e}
 AirPlay 等待連線	AirPlay waiting for a connection	AirPlay 等待连接
 AirPlay 鏡像中	AirPlay mirroring	AirPlay 镜像中
 AirPlay 音樂播放中	AirPlay playing music	AirPlay 音乐播放中
+NVIDIA、AMD、Intel 顯示卡可以更省電、更順	NVIDIA, AMD and Intel graphics use less power and run smoother	NVIDIA、AMD、Intel 显卡可以更省电、更流畅
 PIN 不正確	Wrong PIN	PIN 不正确
-PIN 同時用在電腦投屏和 iPhone AirPlay。	The PIN applies to both computer casting and iPhone AirPlay.	PIN 同时用于电脑投屏和 iPhone AirPlay。
+PIN 配對	PIN pairing	PIN 配对
 Windows 第一次開 ZapCast 會問要不要允許網路存取，私人網路要打勾。沒跳出來或按錯的話，到「Windows 安全性 → 防火牆與網路保護 → 允許應用程式通過防火牆」把 ZapCast 勾起來。	The first time ZapCast runs, Windows asks whether to allow network access; tick Private networks. If you missed it, open Windows Security → Firewall & network protection → Allow an app through firewall and tick ZapCast.	Windows 第一次打开 ZapCast 会询问是否允许网络访问，请勾选专用网络。如果没弹出或点错了，到“Windows 安全中心 → 防火墙和网络保护 → 允许应用通过防火墙”勾选 ZapCast。
+ZapCast 可接收	ZapCast ready	ZapCast 可接收
+iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配对记录
+{by} 正在投影	{by} is casting	{by} 正在投屏
 {lost}，重試 {n} 次都沒連上	{lost}; could not reconnect after {n} tries	{lost}，重试 {n} 次都没连上
-{name} 投屏中	{name} is casting	{name} 投屏中
-{sub} · {by} 正在投	{sub} · {by} is casting	{sub} · {by} 正在投
-↻ 重新整理	↻ Refresh	↻ 刷新
-♪  {name} 正在播放	♪  {name} is playing	♪  {name} 正在播放
-⚙ 設定	⚙ Settings	⚙ 设置
-⛶ 全螢幕	⛶ Full screen	⛶ 全屏
-「{by}」投到 {viewer} 了，你的投屏已結束	"{by}" is now casting to {viewer}, so your cast ended	“{by}”投到了 {viewer}，你的投屏已结束
-「{name}」想投到這台	"{name}" wants to cast to this device	“{name}”想投到这台
+{name} 投影中	{name} is casting	{name} 投屏中
+{name} 正在投影過來…	{name} is starting to cast…	{name} 正在投屏过来…
+{name} 正在播放	{name} is playing	{name} 正在播放
+「{by}」投影到 {viewer} 了，你的投影已結束	"{by}" is now casting to {viewer}, so your cast ended	“{by}”投屏到了 {viewer}，你的投屏已结束
+「{name}」想投影到這台	"{name}" wants to cast to this computer	“{name}”想投屏到这台
 一般	General	常规
-一起傳電腦的聲音	Send the computer's sound too	同时传输电脑声音
-不等垂直同步（更低延遲，可能畫面撕裂；重開生效）	Don't wait for vsync (lower latency, may tear; applies after restart)	不等垂直同步（更低延迟，可能画面撕裂；重启后生效）
-丟包 {pct}%	Loss {pct}%	丢包 {pct}%
-丟包	Loss	丢包
-使用顯示卡硬體編碼（NVIDIA / AMD / Intel）	Use GPU hardware encoding (NVIDIA / AMD / Intel)	使用显卡硬件编码（NVIDIA / AMD / Intel）
+不等垂直同步	Don't wait for vertical sync	不等垂直同步
+使用顯示卡硬體編碼	Use hardware encoding	使用显卡硬件编码
 來自 {name}	From {name}	来自 {name}
-信任	Trusted	信任
-停止投屏	Stop casting	停止投屏
+信任的裝置	Trusted devices	信任的设备
+停止投影	Stop casting	停止投屏
 先選一台接收裝置	Pick a receiver first	先选择一台接收设备
+全螢幕	Full screen	全屏
 全部	All	全部
-兩台要在同一個網段。電腦開 Wi‑Fi 熱點時，把熱點那張網卡也勾起來。公司或飯店網路常會擋裝置互相發現，這時可以直接輸入對方 IP。	Both devices must be on the same subnet. If this PC shares a Wi‑Fi hotspot, tick the hotspot adapter too. Office and hotel networks often block discovery; type the other device's IP instead.	两台设备要在同一网段。电脑开 Wi‑Fi 热点时，把热点那张网卡也勾上。公司或酒店网络常会阻止设备互相发现，这时可以直接输入对方 IP。
+兩台要在同一個網段。公司或飯店網路常會擋裝置互相發現，這時可以在投影頁直接輸入對方 IP。	Both computers need to be on the same subnet. Office and hotel networks often stop devices from finding each other; you can then type the other computer's IP on the Cast page.	两台要在同一个网段。公司或酒店网络常会阻止设备互相发现，这时可以在投屏页直接输入对方 IP。
+別人在清單裡看到的名字	The name others see in their list	别人在列表里看到的名字
 剛剛的 PIN 不對	That PIN was wrong	刚才的 PIN 不对
 取消	Cancel	取消
-可投	Available	可投
-同一個區網上開著「接收」的電腦	Computers on this network with Receive open	同一局域网中打开了“接收”的电脑
+可以投影	Ready	可以投屏
+同一個網路上	On the same network	同一个网络上
+同時傳送電腦的聲音	Also send the computer's sound	同时传送电脑的声音
+和對方的連線中斷	Connection to the receiver was lost	和对方的连接中断
 單一視窗	One window	单个窗口
-固定 PIN（4 位數字）	Fixed PIN (4 digits)	固定 PIN（4 位数字）
 固定	Fixed	固定
-在另一台電腦開 ZapCast，選這台就能投過來	Open ZapCast on another computer and pick this one to cast here	在另一台电脑打开 ZapCast，选择这台即可投过来
+固定 PIN	Fixed PIN	固定 PIN
+在其他電腦打開 ZapCast，或在 iPhone、Mac 用螢幕鏡像選「{name}」	Open ZapCast on another computer, or pick "{name}" in Screen Mirroring on an iPhone or Mac	在其他电脑打开 ZapCast，或在 iPhone、Mac 用屏幕镜像选“{name}”
+在其他電腦打開 ZapCast，選「{name}」就能投影過來	Open ZapCast on another computer and pick "{name}" to cast here	在其他电脑打开 ZapCast，选“{name}”就能投屏过来
+在同一個網路上，把畫面投到另一台電腦	Cast your screen to another computer on the same network	在同一个网络上，把画面投到另一台电脑
+外觀	Appearance	外观
 對方回應不正確：{other}	Unexpected reply from the receiver: {other}	对方响应不正确：{other}
-對方拒絕投屏	The receiver declined the cast	对方拒绝投屏
+對方拒絕投影	The receiver declined the cast	对方拒绝投屏
 對方拒絕連線：{message}	The receiver refused the connection: {message}	对方拒绝连接：{message}
 對方拒絕：{reason}	Declined: {reason}	对方拒绝：{reason}
 對方沒有回應	No answer from the receiver	对方没有响应
-對方看得到你投出去的畫面	The receiver can see what you're casting	对方能看到你投出去的画面
-對方結束了投屏	The receiver ended the cast	对方结束了投屏
+對方看得到你的游標	The receiver can see your pointer	对方看得到你的光标
+對方結束了投影	The receiver ended the cast	对方结束了投屏
+對方結束了接收	The receiver ended the cast	对方结束了接收
 對方記得這台電腦，但這台沒有配對紀錄。請在對方設定裡撤銷信任後重新配對	The receiver remembers this computer, but this computer has no pairing record. Revoke trust in the receiver's settings and pair again	对方记得这台电脑，但这台没有配对记录。请在对方设置里撤销信任后重新配对
 對方錯誤 {code}：{message}	Receiver error {code}: {message}	对方错误 {code}：{message}
 已停止	Stopped	已停止
 已取消配對	Pairing cancelled	已取消配对
 已被 {by} 搶佔	Taken over by {by}	已被 {by} 抢占
+已連線 {time}	Connected {time}	已连接 {time}
 延遲	Latency	延迟
+延遲更低，但畫面可能撕裂；重開 ZapCast 後生效	Lower latency, but the picture may tear; takes effect after restarting ZapCast	延迟更低，但画面可能撕裂；重开 ZapCast 后生效
 彩條，測試用	Color bars, for testing	彩条，测试用
-往返 {rtt}	RTT {rtt}	往返 {rtt}
-待機時螢幕保持開啟	Keep the screen on while waiting	待机时屏幕保持常亮
+待機時保持螢幕開啟	Keep the screen on while waiting	待机时保持屏幕开启
 忘記	Forget	忘记
-找不到 UxPlay。請把 uxplay.exe 放在 ZapCast 同一個資料夾，或加到 PATH。	UxPlay not found. Put uxplay.exe in the ZapCast folder or add it to PATH.	找不到 UxPlay。请把 uxplay.exe 放在 ZapCast 所在文件夹，或加入 PATH。
+找不到 UxPlay，接收 AirPlay 需要另外安裝。請把 uxplay 放在 ZapCast 同一個資料夾，或加到 PATH。	UxPlay was not found. Receiving AirPlay needs it installed separately: put uxplay in the same folder as ZapCast or add it to PATH.	找不到 UxPlay，接收 AirPlay 需要另外安装。请把 uxplay 放在 ZapCast 同一个文件夹，或加到 PATH。
 找不到裝置？	Can't find a device?	找不到设备？
-找不到？直接輸入 IP	Not listed? Type its IP	找不到？直接输入 IP
-投出去	Cast	投出去
-投到這台的電腦（接收端記住的）	Computers that cast here (remembered by this receiver)	投到这台的电脑（接收端记住的）
-投屏中	Casting	投屏中
 投屏到 {name}	Cast to {name}	投屏到 {name}
-投屏結束：{reason}	Cast ended: {reason}	投屏结束：{reason}
-投整個螢幕	Cast the whole screen	投整个屏幕
+投影	Cast	投屏
+投影中	Casting	投屏中
+投影到 {name}	Cast to {name}	投屏到 {name}
+投影到這台的電腦	Computers that cast here	投屏到这台的电脑
+投影整個螢幕	Cast the whole screen	投屏整个屏幕
+投影結束：{reason}	Cast ended: {reason}	投屏结束：{reason}
+投影過去時記住的	Remembered when you cast to them	投屏过去时记住的
 拒絕	Decline	拒绝
+按 Esc 離開全螢幕	Press Esc to leave full screen	按 Esc 退出全屏
+掉包	Packet loss	丢包
 接受	Accept	接受
-接收 AirPlay（iPhone / iPad / Mac）	Receive AirPlay (iPhone / iPad / Mac)	接收 AirPlay（iPhone / iPad / Mac）
 接收	Receive	接收
+接收 AirPlay	Receive AirPlay	接收 AirPlay
+接收時在畫面右上角顯示	Shown in the top-right corner while receiving	接收时在画面右上角显示
 接收端啟動失敗：{e}（可能是防火牆或連接埠被占用）	Receiver failed to start: {e} (a firewall or a busy port may be the cause)	接收端启动失败：{e}（可能是防火墙或端口被占用）
+接收端待機時不讓螢幕關閉或進入睡眠	Stops the screen from turning off or sleeping while waiting for a cast	接收端待机时不让屏幕关闭或进入睡眠
+接收端沒有啟動	The receiver isn't running	接收端没有启动
 接收裝置	Receivers	接收设备
-搜尋和接收只用勾選的網卡。電腦開 Wi‑Fi 熱點時，熱點那張（常叫「區域連線* 數字」）也要勾。	Only ticked adapters are used to search and receive. If this PC shares a Wi‑Fi hotspot, tick the hotspot adapter too (often named "Local Area Connection* N").	搜索和接收只使用勾选的网卡。电脑开 Wi‑Fi 热点时，热点那张（常叫“本地连接* 数字”）也要勾选。
+搜尋和接收只用選到的網卡。電腦開 Wi‑Fi 熱點時，熱點那張（常叫「區域連線* 數字」）也要選。	Search and receive only use the selected adapters. If this computer runs a Wi‑Fi hotspot, select the hotspot adapter too (often called "Local Area Connection* number").	搜索和接收只用选中的网卡。电脑开 Wi‑Fi 热点时，热点那张（常叫“本地连接* 数字”）也要选。
 撤銷	Revoke	撤销
 擷取不到畫面	Could not capture the screen	无法捕获画面
 擷取已停止	Capture stopped	捕获已停止
+收起	Dismiss	收起
 整個螢幕 · {hz} Hz	Whole screen · {hz} Hz	整个屏幕 · {hz} Hz
 整個螢幕會被對方看到，包括彈出的通知和其他視窗。只想給人看一個視窗的話，可以改選那個視窗。	The receiver will see your whole screen, including pop-up notifications and other windows. To show just one window, pick that window instead.	对方会看到整个屏幕，包括弹出的通知和其他窗口。只想给人看一个窗口的话，可以改选那个窗口。
-有人投過來時先問我	Ask me before accepting a cast	有人投过来时先询问我
-正在投屏到 {viewer}	Casting to {viewer}	正在投屏到 {viewer}
+有人投影過來時先問我	Ask me before someone casts here	有人投屏过来时先问我
+正在投影到	Casting to	正在投屏到
+正在投影的畫面	What you're casting	正在投屏的画面
+正在接收別人的投影	Receiving someone else's cast	正在接收别人的投屏
 正在搜尋裝置…	Searching for devices…	正在搜索设备…
+每次有新裝置連過來，先跳出確認	Show a confirmation each time a new device connects	每次有新设备连过来，先弹出确认
 每次隨機	Random each time	每次随机
-沒用上的編碼器	Encoders that were skipped	未使用的编码器
-清除 iPhone 的 AirPlay 配對紀錄	Clear iPhone AirPlay pairings	清除 iPhone 的 AirPlay 配对记录
+沒有可以投影的畫面	Nothing to cast	没有可以投屏的画面
+沒用上的編碼器（{n}）	Encoders not used ({n})	没用上的编码器（{n}）
+深色	Dark	深色
+淺色	Light	浅色
+清除	Clear	清除
+清除後 iPhone 要重新配對	iPhones will need to pair again	清除后 iPhone 要重新配对
 無法搜尋裝置：{e}	Can't search for devices: {e}	无法搜索设备：{e}
-版本不相容	Incompatible version	版本不兼容
+版本不相容，請更新 ZapCast	Incompatible version, please update ZapCast	版本不兼容，请更新 ZapCast
 版本不相容：對方是 v{major}.{minor}，請兩邊都更新到同一版	Incompatible version: the receiver runs v{major}.{minor}. Update both to the same version	版本不兼容：对方是 v{major}.{minor}，请两边都更新到同一版本
-瞬投	ZapCast	瞬投
-知道了，開始投	Got it, start casting	知道了，开始投
+用 PIN 配對過，下次不用再輸入	Paired with a PIN, so no PIN is needed next time	用 PIN 配对过，下次不用再输入
+用全部實體網卡，略過 VPN 和虛擬網卡	Use all physical adapters and skip VPN and virtual ones	用全部物理网卡，跳过 VPN 和虚拟网卡
+畫質會依網路速度自動調整	Quality adjusts to your network speed	画质会根据网速自动调整
+知道了	OK	知道了
+知道了，開始投影	OK, start casting	知道了，开始投屏
+碼率	Bitrate	码率
+等你輸入 PIN	Waiting for you to enter the PIN	等你输入 PIN
 等你輸入對方螢幕上的 PIN	Enter the PIN shown on the receiver	等你输入对方屏幕上的 PIN
 等對方接受…	Waiting for the receiver to accept…	等对方接受…
-等待投屏	Waiting for a cast	等待投屏
+等待投影	Waiting for a cast	等待投屏
+結束接收	End	结束接收
 網路	Network	网络
 網路變更後重新綁定失敗：{e}	Could not rebind after the network changed: {e}	网络变化后重新绑定失败：{e}
-自動（全部實體網卡，略過 VPN 和虛擬網卡）	Automatic (all physical adapters, skipping VPN and virtual ones)	自动（全部物理网卡，跳过 VPN 和虚拟网卡）
-螢幕 {n}	Screens {n}	屏幕 {n}
+編碼器	Encoder	编码器
+自動選擇網卡	Choose adapters automatically	自动选择网卡
+螢幕	Screens	屏幕
 裝置名稱	Device name	设备名称
 要 4 位數字，否則視同關閉	Needs 4 digits, otherwise PIN stays off	需要 4 位数字，否则视为关闭
-要投的畫面	What to cast	要投的画面
+要投影的畫面	What to cast	要投屏的画面
 要投的畫面已經關閉	The screen to cast was closed	要投的画面已关闭
 要投的視窗已經關閉	The window being cast was closed	要投的窗口已关闭
-要接受投屏嗎？	Accept this cast?	要接受投屏吗？
-視窗 {n}	Windows {n}	窗口 {n}
+要接受投影嗎？	Accept this cast?	要接受投屏吗？
+視窗	Windows	窗口
 設定	Settings	设置
+語言	Language	语言
+讓 iPhone、iPad、Mac 投影到這台	Let iPhone, iPad and Mac cast to this computer	让 iPhone、iPad、Mac 投屏到这台
+跟隨系統	Follow system	跟随系统
+輸入 IP 位址	Enter an IP address	输入 IP 地址
 輸入 PIN	Enter PIN	输入 PIN
 輸入「{name}」螢幕上顯示的 4 位數 PIN	Enter the 4-digit PIN shown on "{name}"	输入“{name}”屏幕上显示的 4 位数 PIN
+這台：{name}	This computer: {name}	这台：{name}
 連不上 {name}：{e}	Can't reach {name}: {e}	连不上 {name}：{e}
 連線中…	Connecting…	连接中…
 連線中斷，正在重新連線（第 {n} 次）…	Connection lost, reconnecting (try {n})…	连接中断，正在重新连接（第 {n} 次）…
-配對 PIN	Pairing PIN	配对 PIN
+還沒有	None yet	还没有
 配對	Pair	配对
-配對過的接收端（投出去時記住的）	Paired receivers (remembered when casting)	配对过的接收端（投出去时记住的）
+配對 PIN	Pairing PIN	配对 PIN
+配對過的接收端	Paired receivers	配对过的接收端
+重新整理	Refresh	刷新
 重試	Retry	重试
+開啟	On	开启
+關於	About	关于
 關閉	Off	关闭
-雙擊或 F11 也能切換	Double-click or F11 also toggles	双击或 F11 也能切换
+離開全螢幕	Leave full screen	退出全屏
+電腦投影和 iPhone AirPlay 都會用到	Used for computer casting and iPhone AirPlay	电脑投屏和 iPhone AirPlay 都会用到
 電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。	If your TV already has AirPlay, turn this off so iPhones only list the TV.	电视本身就有 AirPlay 的话，可以关掉这项，iPhone 列表就只会看到电视那一台。
+需要輸入 PIN	PIN required	需要输入 PIN
 音畫差	A/V offset	音画差
+顯示	Display	显示
 顯示延遲、碼率、fps	Show latency, bitrate and fps	显示延迟、码率、fps
 顯示滑鼠游標	Show the mouse pointer	显示鼠标指针
-和對方的連線中斷	Connection to the receiver was lost	和对方的连接中断
-語言	Language	语言
-跟隨系統	Follow system	跟随系统
-收起	Dismiss	收起
+複製	Copy	复制
+分享到瀏覽器	Share to browsers	分享到浏览器
+同一個網路的手機、平板或電腦，用瀏覽器打開下面的網址就能看「{src}」。	Phones, tablets and computers on the same network can watch "{src}" by opening this address in a browser.	同一个网络的手机、平板或电脑，用浏览器打开下面的网址就能看“{src}”。
+代碼	Code	代码
+掃 QR 碼不用輸入代碼。	Scanning the QR code skips the code.	扫二维码不用输入代码。
+正在看：{n} / {max}	Watching: {n} / {max}	正在看：{n} / {max}
+觀看中	Watching	观看中
+踢掉	Remove	踢掉
+有人打開網址才會開始擷取和編碼。	Capture and encoding start only when someone opens the address.	有人打开网址才会开始捕获和编码。
+只有同一個區網能連。Windows 第一次會問要不要讓 ZapCast 通過防火牆，請允許「私人網路」。	Only the local network can connect. The first time, Windows asks whether ZapCast may pass the firewall: allow Private networks.	只有同一个局域网能连。Windows 第一次会问是否允许 ZapCast 通过防火墙，请允许“专用网络”。
+停止分享	Stop sharing	停止分享
+用手機或瀏覽器投過來	Cast from a phone or browser	用手机或浏览器投过来
+掃 QR 碼，可以投螢幕或手機鏡頭。	Scan the QR code to cast a screen or a phone camera.	扫二维码，可以投屏幕或手机摄像头。
+代碼 {code}	Code {code}	代码 {code}
+網頁投影無法啟動：{e}	Web casting could not start: {e}	网页投影无法启动：{e}
+瀏覽器	Browser	浏览器
+{name} 的鏡頭	{name}'s camera	{name} 的摄像头
+接收端已關閉	The receiver closed	接收端已关闭
+無法分享到瀏覽器：{e}	Could not share to browsers: {e}	无法分享到浏览器：{e}
+按開始後由系統選擇螢幕或視窗	The system asks which screen or window when you start	按开始后由系统选择屏幕或窗口
+或分享到同一個網路的瀏覽器	Or share to browsers on the same network	或分享到同一个网络的浏览器
+手機和瀏覽器	Phones and browsers	手机和浏览器
+允許手機或瀏覽器投影過來	Let phones and browsers cast here	允许手机或浏览器投影过来
+待機畫面會顯示 QR 碼，可以投螢幕或手機鏡頭。固定 PIN 會當作網頁代碼	The standby screen shows a QR code for casting a screen or a phone camera. A fixed PIN becomes the web code	待机画面会显示二维码，可以投屏幕或手机摄像头。固定 PIN 会作为网页代码
+會執行：{cmd}	Runs: {cmd}	将执行：{cmd}
+正在安裝 UxPlay…	Installing UxPlay…	正在安装 UxPlay…
+自動安裝 UxPlay	Install UxPlay automatically	自动安装 UxPlay
+Windows 版 UxPlay 要自己編譯，並需要 Apple 的 Bonjour 和 GStreamer。照 UxPlay 說明文件的 Windows 章節做完後，把 uxplay.exe 放在 ZapCast 同一個資料夾。	UxPlay for Windows has to be built by hand and needs Apple's Bonjour and GStreamer. Follow the Windows section of the UxPlay guide, then put uxplay.exe in the ZapCast folder.	Windows 版 UxPlay 需要自行编译，并需要 Apple 的 Bonjour 和 GStreamer。按 UxPlay 说明文档的 Windows 章节完成后，把 uxplay.exe 放在 ZapCast 所在文件夹。
+UxPlay 安裝完成	UxPlay installed	UxPlay 安装完成
+安裝失敗：{err}	Install failed: {err}	安装失败：{err}
+打開 UxPlay 說明文件	Open the UxPlay guide	打开 UxPlay 说明文档

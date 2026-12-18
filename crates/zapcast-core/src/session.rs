@@ -7,6 +7,8 @@
 pub enum Protocol {
     Native,
     AirPlay,
+    /// A browser casting its screen or a phone camera over WebRTC.
+    Web,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -6,6 +6,7 @@ pub mod audio;
 pub mod capture;
 pub mod decoder;
 pub mod encoder;
+mod loopback;
 
 /// One BGRA (capture) or RGBA (decoded) picture in CPU memory.
 #[derive(Clone)]

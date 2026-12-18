@@ -1,11 +1,17 @@
 //! ZapCast app library: settings, the Publisher and Viewer engines, and the UI.
+pub mod icons;
 pub mod power;
 pub mod publisher;
 pub mod settings;
+pub mod settings_page;
 pub mod theme;
 pub mod i18n;
 pub mod ui;
+pub mod uxplay_setup;
 pub mod viewer;
+pub mod web_share;
+pub mod web_ui;
+pub mod views;
 
 /// Capabilities this build offers in `hello` / TXT (§4.1).
 pub fn local_caps() -> Vec<String> {

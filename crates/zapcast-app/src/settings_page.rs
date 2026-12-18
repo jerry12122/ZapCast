@@ -1,0 +1,316 @@
+//! The settings page (v6): a full page with section tabs instead of a window.
+use crate::i18n::t;
+use crate::settings::Settings;
+use crate::theme::{self, bold, pal, regular};
+use eframe::egui::{self, Margin, Ui};
+use zapcast_core::nic::NicChoice;
+use zapcast_core::pairing::PinMode;
+
+/// What the page needs from outside the settings file.
+pub struct Env {
+    /// Usable network adapters: (name, IPv4 address).
+    pub nics: Vec<(String, String)>,
+    /// Adapter names "auto" would pick, for turning auto off.
+    pub auto_nics: Vec<String>,
+    /// UxPlay binary found on this computer.
+    pub uxplay: Option<String>,
+    /// Progress of the one-click UxPlay install, shared with its background thread.
+    pub uxplay_install: std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Out {
+    /// Save the settings file.
+    pub changed: bool,
+    /// The receiver must restart to pick this up.
+    pub restart: bool,
+    pub language: bool,
+    pub appearance: bool,
+    pub clear_airplay_pairing: bool,
+}
+
+pub const TABS: usize = 5;
+
+pub fn page(ui: &mut Ui, s: &mut Settings, tab: &mut usize, env: &Env) -> Out {
+    let p = pal(ui.ctx());
+    let mut out = Out::default();
+    ui.label(egui::RichText::new(t("設定")).font(bold(28.0)).color(p.text));
+    ui.add_space(10.0);
+    if let Some(i) = theme::tabs(ui, &[t("一般"), t("接收"), t("投影"), t("網路"), t("信任的裝置")], *tab) {
+        *tab = i;
+    }
+    ui.add_space(10.0);
+    egui::ScrollArea::vertical().id_salt(("settings", *tab)).auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_width(ui.available_width() - 4.0);
+        match *tab {
+            0 => general(ui, s, &mut out),
+            1 => receive(ui, s, env, &mut out),
+            2 => cast(ui, s, &mut out),
+            3 => network(ui, s, env, &mut out),
+            _ => trusted(ui, s, &mut out),
+        }
+        ui.add_space(16.0);
+    });
+    out
+}
+
+fn general(ui: &mut Ui, s: &mut Settings, out: &mut Out) {
+    theme::group(ui, "", |g| {
+        g.row(t("語言"), "", |ui| {
+            let cur = s.language.clone();
+            let name = |c: &Option<String>| match c.as_deref() {
+                Some("zh-TW") => "繁體中文（台灣）",
+                Some("zh-CN") => "简体中文",
+                Some("en") => "English",
+                _ => t("跟隨系統"),
+            };
+            egui::ComboBox::from_id_salt("lang").width(190.0).selected_text(name(&cur)).show_ui(ui, |ui| {
+                for opt in [None, Some("zh-TW".to_string()), Some("zh-CN".to_string()), Some("en".to_string())] {
+                    let label = name(&opt);
+                    ui.selectable_value(&mut s.language, opt, label);
+                }
+            });
+            if cur != s.language {
+                out.language = true;
+                out.changed = true;
+            }
+        });
+        g.row(t("外觀"), "", |ui| {
+            let cur = match s.appearance.as_deref() {
+                Some("light") => 1,
+                Some("dark") => 2,
+                _ => 0,
+            };
+            if let Some(i) = theme::segmented(ui, &[t("跟隨系統"), t("淺色"), t("深色")], Some(cur), false) {
+                s.appearance = match i {
+                    1 => Some("light".into()),
+                    2 => Some("dark".into()),
+                    _ => None,
+                };
+                out.appearance = true;
+                out.changed = true;
+            }
+        });
+        g.row(t("裝置名稱"), t("別人在清單裡看到的名字"), |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut s.device_name).desired_width(220.0).margin(Margin::symmetric(10, 6)).font(regular(14.5)));
+            if r.lost_focus() {
+                out.restart = true;
+                out.changed = true;
+            }
+        });
+    });
+    theme::group(ui, t("顯示"), |g| {
+        g.row(t("顯示延遲、碼率、fps"), t("接收時在畫面右上角顯示"), |ui| out.changed |= theme::toggle(ui, &mut s.show_stats).changed());
+        g.row(t("不等垂直同步"), t("延遲更低，但畫面可能撕裂；重開 ZapCast 後生效"), |ui| out.changed |= theme::toggle(ui, &mut s.allow_tearing).changed());
+    });
+    theme::group(ui, t("關於"), |g| {
+        g.row(&format!("ZapCast v{}", env!("CARGO_PKG_VERSION")), t("在同一個網路上，把畫面投到另一台電腦"), |_| {});
+    });
+}
+
+fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
+    let p = pal(ui.ctx());
+    theme::group(ui, "", |g| {
+        g.row(t("有人投影過來時先問我"), t("每次有新裝置連過來，先跳出確認"), |ui| out.changed |= theme::toggle(ui, &mut s.confirm_required).changed());
+        g.row(t("PIN 配對"), t("電腦投影和 iPhone AirPlay 都會用到"), |ui| {
+            let before = s.pin_mode;
+            let name = |m: PinMode| match m {
+                PinMode::Off => t("關閉"),
+                PinMode::Fixed => t("固定"),
+                PinMode::Random => t("每次隨機"),
+            };
+            egui::ComboBox::from_id_salt("pin").width(150.0).selected_text(name(s.pin_mode)).show_ui(ui, |ui| {
+                for m in [PinMode::Off, PinMode::Fixed, PinMode::Random] {
+                    ui.selectable_value(&mut s.pin_mode, m, name(m));
+                }
+            });
+            if before != s.pin_mode {
+                out.restart = true;
+                out.changed = true;
+            }
+        });
+        if s.pin_mode == PinMode::Fixed {
+            let bad = s.effective_fixed_pin().is_none();
+            let desc = if bad { t("要 4 位數字，否則視同關閉") } else { t("4 位數字") };
+            g.row(t("固定 PIN"), desc, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut s.fixed_pin).desired_width(80.0).margin(Margin::symmetric(10, 6)).font(bold(16.0)).char_limit(4));
+                if r.lost_focus() {
+                    out.restart = true;
+                    out.changed = true;
+                }
+            });
+        }
+    });
+    theme::group(ui, "AirPlay", |g| {
+        g.row(t("接收 AirPlay"), t("讓 iPhone、iPad、Mac 投影到這台"), |ui| {
+            if theme::toggle(ui, &mut s.airplay_enabled).changed() {
+                out.restart = true;
+                out.changed = true;
+            }
+        });
+        if s.airplay_enabled {
+            if let Some(path) = &env.uxplay {
+                g.row("UxPlay", path, |_| {});
+            }
+        }
+    });
+    if s.airplay_enabled {
+        if env.uxplay.is_none() {
+            uxplay_guide(ui, env);
+            ui.add_space(4.0);
+        }
+        ui.label(egui::RichText::new(t("電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。")).size(12.5).color(p.muted));
+    }
+    theme::group(ui, t("手機和瀏覽器"), |g| {
+        g.row(t("允許手機或瀏覽器投影過來"), t("待機畫面會顯示 QR 碼，可以投螢幕或手機鏡頭。固定 PIN 會當作網頁代碼"), |ui| {
+            if theme::toggle(ui, &mut s.web_receive_enabled).changed() {
+                out.restart = true;
+                out.changed = true;
+            }
+        });
+    });
+    theme::group(ui, t("顯示"), |g| {
+        g.row(t("待機時保持螢幕開啟"), t("接收端待機時不讓螢幕關閉或進入睡眠"), |ui| out.changed |= theme::toggle(ui, &mut s.keep_awake_standby).changed());
+    });
+}
+
+/// UxPlay is missing: one-click install where a package manager has it, steps otherwise.
+fn uxplay_guide(ui: &mut Ui, env: &Env) {
+    use crate::i18n::tf;
+    use crate::uxplay_setup::{command_text, install_command, start_install, InstallState, GUIDE_URL};
+    let p = pal(ui.ctx());
+    let state = env.uxplay_install.lock().unwrap().clone();
+    let cmd = install_command();
+    let action = match (&cmd, &state) {
+        (Some(_), InstallState::Running) | (None, _) => None,
+        (Some(_), _) => Some(t("自動安裝 UxPlay")),
+    };
+    if theme::info_bar(ui, p.warn, t("找不到 UxPlay，接收 AirPlay 需要另外安裝。請把 uxplay 放在 ZapCast 同一個資料夾，或加到 PATH。"), action) {
+        if let Some(c) = cmd.clone() {
+            start_install(c, env.uxplay_install.clone(), ui.ctx().clone());
+        }
+    }
+    ui.add_space(4.0);
+    let note = |ui: &mut Ui, text: String, color: egui::Color32| {
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(color)).wrap());
+    };
+    match &cmd {
+        Some(c) => note(ui, tf("會執行：{cmd}", &[("cmd", &command_text(c))]), p.muted),
+        None => note(ui, t("Windows 版 UxPlay 要自己編譯，並需要 Apple 的 Bonjour 和 GStreamer。照 UxPlay 說明文件的 Windows 章節做完後，把 uxplay.exe 放在 ZapCast 同一個資料夾。").to_string(), p.muted),
+    }
+    match &state {
+        InstallState::Running => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                note(ui, t("正在安裝 UxPlay…").to_string(), p.text);
+            });
+        }
+        InstallState::Done(Ok(())) => note(ui, t("UxPlay 安裝完成").to_string(), p.ok),
+        InstallState::Done(Err(e)) => note(ui, tf("安裝失敗：{err}", &[("err", e)]), p.danger),
+        InstallState::Idle => {}
+    }
+    if theme::link(ui, t("打開 UxPlay 說明文件")).clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(GUIDE_URL));
+    }
+}
+
+fn cast(ui: &mut Ui, s: &mut Settings, out: &mut Out) {
+    theme::group(ui, "", |g| {
+        g.row(t("顯示滑鼠游標"), t("對方看得到你的游標"), |ui| out.changed |= theme::toggle(ui, &mut s.show_cursor).changed());
+        g.row(t("使用顯示卡硬體編碼"), t("NVIDIA、AMD、Intel 顯示卡可以更省電、更順"), |ui| out.changed |= theme::toggle(ui, &mut s.allow_hardware_encoding).changed());
+    });
+}
+
+fn network(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
+    let p = pal(ui.ctx());
+    let before = s.nic.clone();
+    theme::group(ui, "", |g| {
+        let mut auto = s.nic == NicChoice::Auto;
+        g.row(t("自動選擇網卡"), t("用全部實體網卡，略過 VPN 和虛擬網卡"), |ui| {
+            if theme::toggle(ui, &mut auto).changed() {
+                s.nic = if auto { NicChoice::Auto } else { NicChoice::Many(env.auto_nics.clone()) };
+            }
+        });
+        if s.nic != NicChoice::Auto {
+            let mut names: Vec<String> = match &s.nic {
+                NicChoice::Many(v) => v.clone(),
+                NicChoice::Single(n) => vec![n.clone()],
+                _ => vec![],
+            };
+            for (name, ip) in &env.nics {
+                let mut on = names.contains(name);
+                g.row(name, ip, |ui| {
+                    if theme::toggle(ui, &mut on).changed() {
+                        if on {
+                            names.push(name.clone());
+                        } else {
+                            names.retain(|n| n != name);
+                        }
+                    }
+                });
+            }
+            s.nic = NicChoice::Many(names);
+        }
+    });
+    ui.label(egui::RichText::new(t("搜尋和接收只用選到的網卡。電腦開 Wi‑Fi 熱點時，熱點那張（常叫「區域連線* 數字」）也要選。")).size(12.5).color(p.muted));
+    if before != s.nic {
+        out.restart = true;
+        out.changed = true;
+    }
+    theme::group(ui, t("找不到裝置？"), |g| {
+        g.custom(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(t("Windows 第一次開 ZapCast 會問要不要允許網路存取，私人網路要打勾。沒跳出來或按錯的話，到「Windows 安全性 → 防火牆與網路保護 → 允許應用程式通過防火牆」把 ZapCast 勾起來。")).size(13.5).color(p.text)).wrap());
+        });
+        g.custom(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(t("兩台要在同一個網段。公司或飯店網路常會擋裝置互相發現，這時可以在投影頁直接輸入對方 IP。")).size(13.5).color(p.text)).wrap());
+        });
+    });
+}
+
+fn trusted(ui: &mut Ui, s: &mut Settings, out: &mut Out) {
+    let p = pal(ui.ctx());
+    let empty = |g: &mut theme::Group| g.custom(|ui| {
+        ui.label(egui::RichText::new(t("還沒有")).size(13.5).color(p.muted));
+    });
+    let mut revoke = None;
+    theme::group(ui, t("投影到這台的電腦"), |g| {
+        if s.trusted_publishers.peers.is_empty() {
+            empty(g);
+        }
+        for (id, peer) in &s.trusted_publishers.peers {
+            g.row(&peer.name, t("用 PIN 配對過，下次不用再輸入"), |ui| {
+                if theme::ghost_button(ui, None, t("撤銷")).clicked() {
+                    revoke = Some(id.clone());
+                }
+            });
+        }
+    });
+    if let Some(id) = revoke.take() {
+        s.trusted_publishers.revoke(&id);
+        out.changed = true;
+    }
+    theme::group(ui, t("配對過的接收端"), |g| {
+        if s.paired_viewers.peers.is_empty() {
+            empty(g);
+        }
+        for (id, peer) in &s.paired_viewers.peers {
+            g.row(&peer.name, t("投影過去時記住的"), |ui| {
+                if theme::ghost_button(ui, None, t("忘記")).clicked() {
+                    revoke = Some(id.clone());
+                }
+            });
+        }
+    });
+    if let Some(id) = revoke {
+        s.paired_viewers.revoke(&id);
+        out.changed = true;
+    }
+    theme::group(ui, "AirPlay", |g| {
+        g.row(t("iPhone 的 AirPlay 配對紀錄"), t("清除後 iPhone 要重新配對"), |ui| {
+            if theme::ghost_button(ui, None, t("清除")).clicked() {
+                out.clear_airplay_pairing = true;
+                out.restart = true;
+            }
+        });
+    });
+}

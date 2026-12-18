@@ -18,3 +18,15 @@ zapcast-net.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
+futures-lite = "2"
+libc = "0.2"
+libpulse-binding = "2"
+libpulse-simple-binding = "2"
+pipewire = "0.10"
+x11rb = { version = "0.13", features = ["shm", "randr", "xfixes"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = "12"
