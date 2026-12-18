@@ -28,7 +28,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
+  ffmpeg-slim:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-slim
+          key: ffmpeg-slim-${{ hashFiles('ci/build-ffmpeg-win.sh') }}
+      - name: Build slim FFmpeg for Windows
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mingw-w64 nasm pkg-config autoconf automake libtool
+          OUT=$PWD/ffmpeg-slim ci/build-ffmpeg-win.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-slim-win64
+          path: ffmpeg-slim/bin/*.dll
+
   windows:
+    needs: ffmpeg-slim
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +68,10 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build release
         run: cargo build --release --locked -p zapcast-app
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-slim-win64
+          path: ffmpeg-slim
       - name: Package
         shell: pwsh
         run: |
@@ -54,13 +79,13 @@ jobs:
           $out = "dist\ZapCast-$ver-windows-x64"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item target\release\zapcast.exe $out
-          # Only the FFmpeg libraries zapcast.exe imports (avformat/avfilter/avdevice are not needed).
+          # Ship our slim FFmpeg build (same 8.1 ABI as the build-time one, only the codecs we use).
           foreach ($lib in "avcodec", "avutil", "swscale", "swresample") {
-            Copy-Item "$env:FFMPEG_DIR\bin\$lib-*.dll" $out
+            Copy-Item "ffmpeg-slim\$lib-*.dll" $out
           }
           Copy-Item README.md, docs\ALPHA.md, docs\THIRD_PARTY.md $out
           Copy-Item "$env:FFMPEG_DIR\LICENSE.txt" "$out\FFMPEG_LICENSE.txt" -ErrorAction SilentlyContinue
-          # Start the packaged exe with FFmpeg off PATH: fails if a DLL is missing.
+          # Start the packaged exe with FFmpeg off PATH: fails if a DLL or a needed codec is missing.
           $env:PATH = "C:\Windows\system32;C:\Windows"
           $p = Start-Process -FilePath "$out\zapcast.exe" -ArgumentList "--check" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "packaged zapcast.exe failed to start (exit $($p.ExitCode))" }
