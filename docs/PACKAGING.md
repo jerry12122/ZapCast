@@ -27,6 +27,10 @@ avcodec 91 MB, avfilter 31 MB, avformat 19 MB, swscale 12.7 MB, avdevice 4.8 MB.
 - Format: **MSI via WiX v4** (`cargo-wix` or plain `wix build`). MSI works with
   Intune/GPO for IT users and gives a clean uninstall. Per-user install by default
   (no admin prompt), per-machine as an option.
+- Version: MSI versions are numeric and only the first three fields count, so the
+  pre-release goes into the third field: `0.1.0-alpha.2` → `0.1.102`, `0.1.0` →
+  `0.1.900` (rule and table in `crates/zapcast-core/src/installer_version.rs`).
+  zapcast.exe's FileVersion carries the same numbers.
 - Installer does:
   - installs to `%LOCALAPPDATA%\Programs\ZapCast` (per-user) or Program Files;
   - Start menu shortcut, optional "start with Windows" checkbox (receiver use);

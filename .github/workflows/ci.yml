@@ -96,13 +96,27 @@ jobs:
           $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $out = (Resolve-Path "dist\ZapCast-$ver-windows-x64").Path
           dotnet tool install --global wix --version 5.0.2
-          # MSI versions must be numeric, so drop the pre-release tag.
-          $msiver = ($ver -split '-')[0]
+          # MSI versions must be numeric: 0.1.0-alpha.2 -> 0.1.102 (crates/zapcast-core/src/installer_version.rs).
+          $msiver = cargo run -q --locked -p zapcast-core --example installer_version -- $ver
+          if ($LASTEXITCODE -ne 0 -or -not $msiver) { throw "no installer version for $ver" }
+          "MSI version $msiver for $ver"
+          # zapcast.exe must carry the same numbers (stamped by crates/zapcast-app/build.rs).
+          $exever = (Get-Item "$out\zapcast.exe").VersionInfo.FileVersion
+          if ($exever -ne "$msiver.0") { throw "zapcast.exe FileVersion $exever does not match $msiver" }
           $msi = "dist\ZapCast-$ver-windows-x64.msi"
           wix build installer\zapcast.wxs -wx -arch x64 -d Version=$msiver -d "Source=$out" -o $msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
           # An MSI without the app inside would be tiny: make sure the files went in.
           if ((Get-Item $msi).Length -lt 3MB) { throw "MSI is missing the app files" }
+          # Read the version back from the built MSI.
+          $inst = New-Object -ComObject WindowsInstaller.Installer
+          $db = $inst.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $inst, @((Resolve-Path $msi).Path, 0))
+          $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT Value FROM Property WHERE Property='ProductVersion'"))
+          $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
+          $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+          $got = $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, 1)
+          if ($got -ne $msiver) { throw "MSI ProductVersion is $got, expected $msiver" }
+          "MSI ProductVersion $got"
       - uses: actions/upload-artifact@v4
         with:
           name: zapcast-windows-x64
