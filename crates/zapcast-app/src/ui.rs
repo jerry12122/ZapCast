@@ -38,6 +38,7 @@ pub struct ZapApp {
     /// Source picker filter: 0 all, 1 screens, 2 windows.
     source_tab: usize,
     manual_open: bool,
+    uxplay_install: std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
     manual_addr: String,
     send_audio: bool,
     cast: Option<CastSession>,
@@ -114,6 +115,7 @@ impl ZapApp {
             selected_source: 0,
             source_tab: 0,
             manual_open: false,
+            uxplay_install: Default::default(),
             manual_addr: String::new(),
             send_audio: true,
             cast: None,
@@ -648,6 +650,7 @@ impl ZapApp {
             },
             auto_nics: zapcast_net::selected_interfaces(&zapcast_core::nic::NicChoice::Auto).into_iter().map(|i| i.name).collect(),
             uxplay: self.settings.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay).map(|p| p.display().to_string()),
+            uxplay_install: self.uxplay_install.clone(),
         };
         let mut out = crate::settings_page::Out::default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 8 });

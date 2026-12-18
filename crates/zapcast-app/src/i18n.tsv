@@ -182,3 +182,10 @@ iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配�
 手機和瀏覽器	Phones and browsers	手机和浏览器
 允許手機或瀏覽器投影過來	Let phones and browsers cast here	允许手机或浏览器投影过来
 待機畫面會顯示 QR 碼，可以投螢幕或手機鏡頭。固定 PIN 會當作網頁代碼	The standby screen shows a QR code for casting a screen or a phone camera. A fixed PIN becomes the web code	待机画面会显示二维码，可以投屏幕或手机摄像头。固定 PIN 会作为网页代码
+會執行：{cmd}	Runs: {cmd}	将执行：{cmd}
+正在安裝 UxPlay…	Installing UxPlay…	正在安装 UxPlay…
+自動安裝 UxPlay	Install UxPlay automatically	自动安装 UxPlay
+Windows 版 UxPlay 要自己編譯，並需要 Apple 的 Bonjour 和 GStreamer。照 UxPlay 說明文件的 Windows 章節做完後，把 uxplay.exe 放在 ZapCast 同一個資料夾。	UxPlay for Windows has to be built by hand and needs Apple's Bonjour and GStreamer. Follow the Windows section of the UxPlay guide, then put uxplay.exe in the ZapCast folder.	Windows 版 UxPlay 需要自行编译，并需要 Apple 的 Bonjour 和 GStreamer。按 UxPlay 说明文档的 Windows 章节完成后，把 uxplay.exe 放在 ZapCast 所在文件夹。
+UxPlay 安裝完成	UxPlay installed	UxPlay 安装完成
+安裝失敗：{err}	Install failed: {err}	安装失败：{err}
+打開 UxPlay 說明文件	Open the UxPlay guide	打开 UxPlay 说明文档
