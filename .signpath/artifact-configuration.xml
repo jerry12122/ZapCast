@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DRAFT reference copy of the SignPath artifact configuration "windows-release".
+  The live copy lives in the SignPath project; check it there with SignPath's
+  editor before the first signing request, then keep both in sync.
+
+  Input: the workflow artifact "zapcast-windows-x64" (a zip holding the MSI and the
+  portable zip). Only ZapCast's own zapcast.exe and the MSI get signed. FFmpeg
+  DLLs stay unsigned: upstream binaries may not be signed with our certificate.
+  The "version" parameter comes from the CI sign job (the tag name).
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <msi-file path="ZapCast-*-windows-x64.msi" product-name="ZapCast" product-version="${version}">
+      <pe-file path="**/zapcast.exe" product-name="ZapCast" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+      <authenticode-sign />
+    </msi-file>
+    <zip-file path="ZapCast-*-windows-x64.zip">
+      <pe-file path="zapcast.exe" product-name="ZapCast" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+    </zip-file>
+  </zip-file>
+</artifact-configuration>

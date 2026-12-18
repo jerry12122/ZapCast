@@ -1,5 +1,7 @@
 # ZapCast 0.1.0-alpha.1
 
+> [Code signing policy](https://github.com/jerry12122/ZapCast/blob/main/docs/CODE_SIGNING_POLICY.md) · [Privacy](https://github.com/jerry12122/ZapCast/blob/main/docs/PRIVACY.md)
+
 第一個給實機測試的版本。Windows 10 1903 以上、x64。
 
 ## 有什麼
