@@ -158,7 +158,30 @@ iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配�
 顯示	Display	显示
 顯示延遲、碼率、fps	Show latency, bitrate and fps	显示延迟、码率、fps
 顯示滑鼠游標	Show the mouse pointer	显示鼠标指针
+複製	Copy	复制
+分享到瀏覽器	Share to browsers	分享到浏览器
+同一個網路的手機、平板或電腦，用瀏覽器打開下面的網址就能看「{src}」。	Phones, tablets and computers on the same network can watch "{src}" by opening this address in a browser.	同一个网络的手机、平板或电脑，用浏览器打开下面的网址就能看“{src}”。
+代碼	Code	代码
+掃 QR 碼不用輸入代碼。	Scanning the QR code skips the code.	扫二维码不用输入代码。
+正在看：{n} / {max}	Watching: {n} / {max}	正在看：{n} / {max}
+觀看中	Watching	观看中
+踢掉	Remove	踢掉
+有人打開網址才會開始擷取和編碼。	Capture and encoding start only when someone opens the address.	有人打开网址才会开始捕获和编码。
+只有同一個區網能連。Windows 第一次會問要不要讓 ZapCast 通過防火牆，請允許「私人網路」。	Only the local network can connect. The first time, Windows asks whether ZapCast may pass the firewall: allow Private networks.	只有同一个局域网能连。Windows 第一次会问是否允许 ZapCast 通过防火墙，请允许“专用网络”。
+停止分享	Stop sharing	停止分享
+用手機或瀏覽器投過來	Cast from a phone or browser	用手机或浏览器投过来
+掃 QR 碼，可以投螢幕或手機鏡頭。	Scan the QR code to cast a screen or a phone camera.	扫二维码，可以投屏幕或手机摄像头。
+代碼 {code}	Code {code}	代码 {code}
+網頁投影無法啟動：{e}	Web casting could not start: {e}	网页投影无法启动：{e}
+瀏覽器	Browser	浏览器
+{name} 的鏡頭	{name}'s camera	{name} 的摄像头
+接收端已關閉	The receiver closed	接收端已关闭
+無法分享到瀏覽器：{e}	Could not share to browsers: {e}	无法分享到浏览器：{e}
 按開始後由系統選擇螢幕或視窗	The system asks which screen or window when you start	按开始后由系统选择屏幕或窗口
+或分享到同一個網路的瀏覽器	Or share to browsers on the same network	或分享到同一个网络的浏览器
+手機和瀏覽器	Phones and browsers	手机和浏览器
+允許手機或瀏覽器投影過來	Let phones and browsers cast here	允许手机或浏览器投影过来
+待機畫面會顯示 QR 碼，可以投螢幕或手機鏡頭。固定 PIN 會當作網頁代碼	The standby screen shows a QR code for casting a screen or a phone camera. A fixed PIN becomes the web code	待机画面会显示二维码，可以投屏幕或手机摄像头。固定 PIN 会作为网页代码
 會執行：{cmd}	Runs: {cmd}	将执行：{cmd}
 正在安裝 UxPlay…	Installing UxPlay…	正在安装 UxPlay…
 自動安裝 UxPlay	Install UxPlay automatically	自动安装 UxPlay

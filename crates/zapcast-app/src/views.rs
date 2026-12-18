@@ -212,6 +212,8 @@ pub struct PickerOut {
     pub refresh: bool,
     pub cast: bool,
     pub dismiss_ended: bool,
+    /// "Share to browsers" was pressed.
+    pub share: bool,
 }
 
 fn tab_fits(tab: usize, art: SourceArt) -> bool {
@@ -346,6 +348,10 @@ pub fn picker(ui: &mut Ui, v: Picker) -> PickerOut {
     ui.vertical_centered(|ui| {
         if theme::primary_button(ui, &v.cta.0, v.cta.1, None, 360.0).clicked() {
             out.cast = true;
+        }
+        ui.add_space(6.0);
+        if !v.sources.is_empty() && theme::link(ui, t("或分享到同一個網路的瀏覽器")).clicked() {
+            out.share = true;
         }
     });
     out

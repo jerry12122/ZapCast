@@ -1,0 +1,19 @@
+[package]
+name = "zapcast-web"
+description = "ZapCast browser bridge: WebRTC (WHEP/WHIP) watch and send pages served from the app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zapcast-core.workspace = true
+log.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"

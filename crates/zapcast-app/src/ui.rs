@@ -42,6 +42,7 @@ pub struct ZapApp {
     manual_addr: String,
     send_audio: bool,
     cast: Option<CastSession>,
+    web_share: Option<crate::web_share::WebShare>,
     cast_ip: String,
     cast_source: (String, SourceArt),
     cast_started: Option<Instant>,
@@ -118,6 +119,7 @@ impl ZapApp {
             manual_addr: String::new(),
             send_audio: true,
             cast: None,
+            web_share: None,
             cast_ip: String::new(),
             cast_source: (String::new(), SourceArt::Screen),
             cast_started: None,
@@ -140,6 +142,7 @@ impl ZapApp {
 
     fn enter_mode(&mut self) {
         self.cast = None;
+        self.web_share = None;
         self.viewer = None;
         self.browser = None;
         self.texture = None;
@@ -178,6 +181,7 @@ impl ZapApp {
             uxplay,
             advertise: true,
             play_audio: true,
+            web_receive: s.web_receive_enabled,
         };
         match Viewer::start(cfg) {
             Ok(v) => {
@@ -313,6 +317,12 @@ impl ZapApp {
         if out.dismiss_ended {
             self.ended = None;
         }
+        if out.share && self.web_share.is_none() {
+            self.start_web_share();
+        }
+        if self.web_share.as_ref().is_some_and(|w| crate::web_ui::share_window(ctx, w)) {
+            self.web_share = None;
+        }
         if out.refresh {
             self.start_browser();
             self.refresh_sources();
@@ -408,6 +418,24 @@ impl ZapApp {
         }));
     }
 
+    fn start_web_share(&mut self) {
+        let Some(src) = self.sources.get(self.selected_source).cloned() else { return };
+        let req = crate::web_share::WebShareRequest {
+            device_name: self.settings.device_name.clone(),
+            source: src.kind,
+            source_label: src.label,
+            refresh_hz: src.refresh_hz,
+            audio: self.send_audio,
+            cursor: self.settings.show_cursor,
+            allow_hardware: self.settings.allow_hardware_encoding,
+            port: zapcast_web::WATCH_PORT,
+        };
+        match crate::web_share::WebShare::start(req) {
+            Ok(w) => self.web_share = Some(w),
+            Err(e) => self.notice = Some(tf("無法分享到瀏覽器：{e}", &[("e", &e)])),
+        }
+    }
+
     fn pin_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.cast else { return };
         let (reply, wrong) = {
@@ -498,6 +526,7 @@ impl ZapApp {
         let meta = g.airplay_meta.clone();
         let active_name = g.active.as_ref().map(|a| a.name.clone()).unwrap_or_default();
         let ips: Vec<String> = g.listen.iter().map(|a| a.ip().to_string()).collect();
+        let web = g.web.clone();
         drop(g);
 
         let failed_prefix = tf("AirPlay 無法啟動：{e}", &[("e", &"")]);
@@ -567,6 +596,9 @@ impl ZapApp {
                         error: None,
                     },
                 );
+                if let (Some(w), DisplayState::Idle) = (&web, display) {
+                    crate::web_ui::standby_panel(ui, rect, w);
+                }
             }
         });
         if standby_out.fullscreen || play_out.fullscreen {

@@ -161,6 +161,14 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
         }
         ui.label(egui::RichText::new(t("電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。")).size(12.5).color(p.muted));
     }
+    theme::group(ui, t("手機和瀏覽器"), |g| {
+        g.row(t("允許手機或瀏覽器投影過來"), t("待機畫面會顯示 QR 碼，可以投螢幕或手機鏡頭。固定 PIN 會當作網頁代碼"), |ui| {
+            if theme::toggle(ui, &mut s.web_receive_enabled).changed() {
+                out.restart = true;
+                out.changed = true;
+            }
+        });
+    });
     theme::group(ui, t("顯示"), |g| {
         g.row(t("待機時保持螢幕開啟"), t("接收端待機時不讓螢幕關閉或進入睡眠"), |ui| out.changed |= theme::toggle(ui, &mut s.keep_awake_standby).changed());
     });

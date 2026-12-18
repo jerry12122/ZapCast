@@ -39,6 +39,8 @@ pub struct Settings {
     pub paired_viewers: TrustStore,
     /// Shown once before the first whole-screen cast (§12.9).
     pub screen_notice_seen: bool,
+    /// Viewer: let phones and browsers cast in over WebRTC (default off).
+    pub web_receive_enabled: bool,
     /// "light" or "dark"; None follows the system.
     pub appearance: Option<String>,
 }
@@ -66,6 +68,7 @@ impl Default for Settings {
             trusted_publishers: TrustStore::default(),
             paired_viewers: TrustStore::default(),
             screen_notice_seen: false,
+            web_receive_enabled: false,
             appearance: None,
         }
     }

@@ -9,6 +9,8 @@ pub mod i18n;
 pub mod ui;
 pub mod uxplay_setup;
 pub mod viewer;
+pub mod web_share;
+pub mod web_ui;
 pub mod views;
 
 /// Capabilities this build offers in `hello` / TXT (§4.1).
