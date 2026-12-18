@@ -50,6 +50,22 @@
 - 新增淺色主題，預設跟隨系統。
 - Linux、macOS 載入 Noto Sans CJK 的繁體中文字面（簡體中文介面時用簡體字面）。
 
+## 3.1 自訂標題列（v5 三套設計稿都用）
+
+設計稿在 `zapcast-prototype/v5-A-Linear風`、`v5-B-Raycast風`、`v5-C-Things風`。三套共用同一種標題列：高 44px，左邊 logo 與「ZapCast」，中間一顆狀態膠囊（「這台：Jerry 的筆電」「投影中 · 客廳電視 · 12:34」「等待投影」），右邊是系統按鈕。Raycast 風把「投影／接收／設定」分頁也放進標題列。
+
+在 eframe／egui 0.33 的做法：
+
+| 系統 | 做法 | 會失去什麼 |
+|---|---|---|
+| Windows | `ViewportBuilder::with_decorations(false)`，自己畫整條標題列。在標題列空白處按下時送 `ViewportCommand::StartDrag`；雙擊切換 `Maximized`；最小化、最大化、關閉按鈕送 `Minimized(true)`、`Maximized(..)`、`Close`。四邊與四角留 6px 感應區，按下送 `BeginResize(ResizeDirection::…)`。圓角與陰影用原生視窗代碼呼叫 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE)`。 | Windows 11 滑到最大化按鈕時跳出的貼齊版面選單。要補回需要處理原生 `WM_NCHITTEST` 回傳 `HTMAXBUTTON`，egui 本身做不到，列為之後再評估。 |
+| macOS | 不拿掉系統框：`with_fullsize_content_view(true)`、`with_titlebar_transparent(true)`、`with_title_shown(false)`。內容延伸到標題列下方，左邊保留約 80px 給系統的紅黃綠按鈕，其餘照設計稿畫。拖曳同樣用 `StartDrag`。 | 幾乎沒有；全螢幕、分割畫面等系統行為都保留。 |
+| Linux | 預設用系統標題列（各桌面差很多）；設定裡提供「使用 ZapCast 標題列」，開啟時用 Windows 的做法。 | 自訂時 Wayland 上的視窗吸附依各桌面而定。 |
+
+- Raycast 風的半透明玻璃：`with_transparent(true)`，egui 清除色設成透明，再用 `window-vibrancy` crate 套 Windows 11 的 Mica／Acrylic 或 macOS 的 NSVisualEffectView。Windows 10 與 Linux 退回實心底色。
+- 投影中時標題列整條換成狀態列（設計稿 2），按鈕位置不變，避免使用者找不到「停止」。
+- 工時：標題列元件與三個系統的設定約 2 天，玻璃效果另加 1 天。
+
 ## 4. 工時粗估
 | 項目 | 工時 |
 |---|---|
@@ -60,7 +76,7 @@
 | 合計 | 約 1.5～2 週 |
 
 ## 5. 待決定
-- 方向選 A、B 還是 C（建議 A）。
+- 方向選 A、B 還是 C（建議 A）。v5 另有 Linear 風、Raycast 風、Things 風三套跨平台設計稿可選。
 - 「投屏」改成「投影」還是「鏡像」：Windows 繁體中文版用的是「投影」。
 - 中文名「瞬投」是否繼續出現在介面上，還是只在安裝程式和說明裡使用。
 - 要不要做淺色主題當預設。
