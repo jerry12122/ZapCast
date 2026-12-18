@@ -71,8 +71,10 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: FFmpeg
-        run: brew install ffmpeg pkg-config
+      - name: FFmpeg 8 (ffmpeg-next 8 doesn't build against Homebrew's current FFmpeg)
+        run: |
+          brew install ffmpeg@8 pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix ffmpeg@8)/lib/pkgconfig" >> $GITHUB_ENV
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p zapcast-media --lib
