@@ -1,5 +1,6 @@
 //! Viewer engine (§2.3, §5): advertises itself, accepts native casts and AirPlay, and
 //! lets the session manager decide who is on screen.
+use crate::i18n::{t, tf};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -210,7 +211,7 @@ impl Inner {
                 self.advert.lock().unwrap().take();
                 *self.ips.lock().unwrap() = now; // accept loops on dropped IPs exit by themselves
                 if let Err(e) = self.bind() {
-                    self.shared.lock().unwrap().notice = Some(format!("網路變更後重新綁定失敗：{e}"));
+                    self.shared.lock().unwrap().notice = Some(tf("網路變更後重新綁定失敗：{e}", &[("e", &e)]));
                 }
             }
         }
@@ -270,7 +271,7 @@ impl Inner {
                 }
                 Action::AskConfirm(src) => self.shared.lock().unwrap().pending_confirm = Some(src),
                 Action::Reject(src) => match src.protocol {
-                    Protocol::Native => self.send_conn(src.id, ConnCmd::Reject("對方拒絕投屏".into())),
+                    Protocol::Native => self.send_conn(src.id, ConnCmd::Reject(t("對方拒絕投屏").into())),
                     Protocol::AirPlay => self.kick_airplay(),
                 },
                 Action::ShowStandby => {
@@ -408,7 +409,7 @@ impl Inner {
                 Err(_) => {}
             }
             if Instant::now() > deadline {
-                conn.send(Message::Rejected { reason: "對方沒有回應".into() })?;
+                conn.send(Message::Rejected { reason: t("對方沒有回應").into() })?;
                 return Ok(());
             }
             match conn.recv() {
@@ -582,7 +583,7 @@ impl Inner {
     fn start_airplay(self: &Arc<Self>) {
         let cfg = self.cfg.lock().unwrap().clone();
         let Some(bin) = cfg.uxplay.clone() else {
-            self.shared.lock().unwrap().airplay_status = "AirPlay 未啟用".into();
+            self.shared.lock().unwrap().airplay_status = t("AirPlay 未啟用").into();
             return;
         };
         let mut ux = UxPlayConfig::new(bin, cfg.name.clone());
@@ -596,9 +597,9 @@ impl Inner {
         let sup = Supervisor::new(ux);
         let events = sup.events();
         match sup.start() {
-            Ok(()) => self.shared.lock().unwrap().airplay_status = "AirPlay 等待連線".into(),
+            Ok(()) => self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into(),
             Err(e) => {
-                self.shared.lock().unwrap().airplay_status = format!("AirPlay 無法啟動：{e}");
+                self.shared.lock().unwrap().airplay_status = tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
                 return;
             }
         }
@@ -625,7 +626,7 @@ impl Inner {
                     let id = current.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
                     *self.airplay_source.lock().unwrap() = Some(id);
                     let src = Source { id, protocol: Protocol::AirPlay, kind, name: client_name.clone().unwrap_or_else(|| "iPhone".into()) };
-                    self.shared.lock().unwrap().airplay_status = if kind == MediaKind::Mirror { "AirPlay 鏡像中".into() } else { "AirPlay 音樂播放中".into() };
+                    self.shared.lock().unwrap().airplay_status = if kind == MediaKind::Mirror { t("AirPlay 鏡像中").into() } else { t("AirPlay 音樂播放中").into() };
                     let acts = self.manager.lock().unwrap().request(src);
                     self.apply(acts);
                 }
@@ -644,7 +645,7 @@ impl Inner {
                         self.apply(acts);
                     }
                     client_name = None;
-                    self.shared.lock().unwrap().airplay_status = "AirPlay 等待連線".into();
+                    self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into();
                     if matches!(ev, AirPlayEvent::ProcessExited { .. }) && !self.stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_secs(2));
                         if let Some(a) = self.airplay.lock().unwrap().as_ref() {

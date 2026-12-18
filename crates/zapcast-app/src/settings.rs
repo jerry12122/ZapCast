@@ -28,6 +28,8 @@ pub struct Settings {
     /// Keep the screen on while the viewer waits (default on).
     pub keep_awake_standby: bool,
     pub show_stats: bool,
+    /// "zh-TW", "en" or "zh-CN"; None follows the system language.
+    pub language: Option<String>,
     pub allow_hardware_encoding: bool,
     pub airplay_enabled: bool,
     pub uxplay_path: Option<PathBuf>,
@@ -55,6 +57,7 @@ impl Default for Settings {
             allow_tearing: false,
             keep_awake_standby: true,
             show_stats: false,
+            language: None,
             allow_hardware_encoding: true,
             airplay_enabled: true,
             uxplay_path: None,

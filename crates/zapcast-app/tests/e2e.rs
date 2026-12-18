@@ -47,6 +47,7 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn setup() -> std::sync::MutexGuard<'static, ()> {
     let _ = env_logger::builder().is_test(true).try_init();
     zapcast_media::init();
+    zapcast_app::i18n::set(zapcast_app::i18n::Lang::ZhTw);
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 

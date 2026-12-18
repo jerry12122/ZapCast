@@ -1,4 +1,5 @@
 //! Publisher engine (§2.2, §4): one cast session from this PC to a viewer.
+use crate::i18n::{t, tf};
 use crossbeam_channel::{bounded, Sender};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,7 +104,7 @@ impl CastSession {
                         Err(e) => format!("{e}"),
                     };
                     if !lost || s2.load(Ordering::Relaxed) || attempt >= RECONNECT_WAITS_S.len() || sh2.lock().unwrap().preempted_by.is_some() {
-                        break if lost && attempt > 0 { format!("{LINK_LOST}，重試 {attempt} 次都沒連上") } else { reason };
+                        break if lost && attempt > 0 { tf("{lost}，重試 {n} 次都沒連上", &[("lost", &t(LINK_LOST)), ("n", &attempt)]) } else if reason == LINK_LOST { t(LINK_LOST).to_string() } else { reason };
                     }
                     log::info!("link lost ({reason}); reconnect try {}", attempt + 1);
                     // A PIN paired during this cast: reuse the key instead of asking again.
@@ -189,22 +190,22 @@ fn ask_pin(sh: &Mutex<PubShared>, stop: &AtomicBool, wrong: bool) -> Option<Stri
 }
 
 fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> anyhow::Result<String> {
-    let mut conn = Conn::connect(req.addr, Duration::from_secs(5)).map_err(|e| anyhow::anyhow!("連不上 {}：{e}", req.viewer_name))?;
+    let mut conn = Conn::connect(req.addr, Duration::from_secs(5)).map_err(|e| anyhow::anyhow!("{}", tf("連不上 {name}：{e}", &[("name", &req.viewer_name), ("e", &e)])))?;
     conn.set_read_timeout(Some(Duration::from_secs(10)))?;
     conn.send(Message::Hello { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, device_id: req.device_id.clone(), name: req.device_name.clone(), caps: crate::local_caps() })?;
     let (caps, pair_nonce, auth_nonce) = match conn.recv()? {
         Message::Welcome { proto_major, proto_minor, caps, pair_nonce, auth_nonce, .. } => {
             if compat((PROTO_MAJOR, PROTO_MINOR), (proto_major, proto_minor)) == Compat::Incompatible {
-                anyhow::bail!("版本不相容：對方是 v{proto_major}.{proto_minor}，請兩邊都更新到同一版");
+                anyhow::bail!("{}", tf("版本不相容：對方是 v{major}.{minor}，請兩邊都更新到同一版", &[("major", &proto_major), ("minor", &proto_minor)]));
             }
             (caps, pair_nonce, auth_nonce)
         }
-        Message::Error { message, .. } => anyhow::bail!("對方拒絕連線：{message}"),
-        other => anyhow::bail!("對方回應不正確：{other:?}"),
+        Message::Error { message, .. } => anyhow::bail!("{}", tf("對方拒絕連線：{message}", &[("message", &message)])),
+        other => anyhow::bail!("{}", tf("對方回應不正確：{other}", &[("other", &format!("{other:?}"))])),
     };
     // Pairing (§12.13).
     if let Some(nonce) = pair_nonce {
-        let pin = ask_pin(&sh, &stop, false).ok_or_else(|| anyhow::anyhow!("已取消配對"))?;
+        let pin = ask_pin(&sh, &stop, false).ok_or_else(|| anyhow::anyhow!("{}", t("已取消配對")))?;
         let key = pairing::derive_key(pin.trim(), &nonce, &req.device_id);
         conn.send(Message::Pair { nonce: nonce.clone(), proof: pairing::proof(&key, &nonce) })?;
         match conn.recv()? {
@@ -214,16 +215,16 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             }
             _ => {
                 sh.lock().unwrap().pin_wrong = true;
-                anyhow::bail!("PIN 不正確");
+                anyhow::bail!("{}", t("PIN 不正確"));
             }
         }
     } else if let Some(nonce) = auth_nonce {
-        let key = req.trusted.key(&req.viewer_id).ok_or_else(|| anyhow::anyhow!("對方記得這台電腦，但這台沒有配對紀錄。請在對方設定裡撤銷信任後重新配對"))?;
+        let key = req.trusted.key(&req.viewer_id).ok_or_else(|| anyhow::anyhow!("{}", t("對方記得這台電腦，但這台沒有配對紀錄。請在對方設定裡撤銷信任後重新配對")))?;
         conn.set_auth(key, nonce);
     }
     if stop.load(Ordering::Relaxed) {
         let _ = conn.send(Message::Stop);
-        return Ok("已停止".into());
+        return Ok(t("已停止").into());
     }
     let viewer_hevc = caps.iter().any(|c| c == "hevc");
 
@@ -235,8 +236,8 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let first = loop {
         match crx.recv_timeout(Duration::from_secs(5)) {
             Ok(CaptureEvent::Frame(f)) => break f,
-            Ok(CaptureEvent::Ended) => anyhow::bail!("要投的畫面已經關閉"),
-            Err(_) => anyhow::bail!("擷取不到畫面"),
+            Ok(CaptureEvent::Ended) => anyhow::bail!("{}", t("要投的畫面已經關閉")),
+            Err(_) => anyhow::bail!("{}", t("擷取不到畫面")),
         }
     };
     let (sw, sh_px) = (first.width & !1, first.height & !1);
@@ -259,10 +260,10 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let (udp_port, session_id) = loop {
         if stop.load(Ordering::Relaxed) {
             let _ = conn.send(Message::Stop);
-            return Ok("已停止".into());
+            return Ok(t("已停止").into());
         }
         if Instant::now() > deadline {
-            anyhow::bail!("對方沒有回應");
+            anyhow::bail!("{}", t("對方沒有回應"));
         }
         // Keep the capture queue drained while the viewer decides.
         while crx.try_recv().is_ok() {}
@@ -274,12 +275,12 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         }
         match conn.recv() {
             Ok(Message::StartOk { udp_port, session_id }) => break (udp_port, session_id),
-            Ok(Message::Rejected { reason }) => anyhow::bail!("對方拒絕：{reason}"),
+            Ok(Message::Rejected { reason }) => anyhow::bail!("{}", tf("對方拒絕：{reason}", &[("reason", &reason)])),
             Ok(Message::Preempted { by }) => {
                 sh.lock().unwrap().preempted_by = Some(by.clone());
-                return Ok(format!("已被 {by} 搶佔"));
+                return Ok(tf("已被 {by} 搶佔", &[("by", &by)]));
             }
-            Ok(Message::Error { code, message }) => anyhow::bail!("對方錯誤 {code:?}：{message}"),
+            Ok(Message::Error { code, message }) => anyhow::bail!("{}", tf("對方錯誤 {code}：{message}", &[("code", &format!("{code:?}")), ("message", &message)])),
             Ok(Message::Ping { t1 }) => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
             Ok(_) => {}
             Err(e) if is_timeout(&e) => {}
@@ -316,7 +317,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                                 let _ = ev_tx.send(Ctrl::Stats(loss_pct, recv_kbps, fps));
                             }
                             Message::Preempted { by } => {
-                                let _ = ev_tx.send(Ctrl::End(format!("已被 {by} 搶佔"), Some(by)));
+                                let _ = ev_tx.send(Ctrl::End(tf("已被 {by} 搶佔", &[("by", &by)]), Some(by)));
                                 break;
                             }
                             Message::Rejected { reason } | Message::Error { message: reason, .. } => {
@@ -324,7 +325,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                                 break;
                             }
                             Message::Stop => {
-                                let _ = ev_tx.send(Ctrl::End("對方結束了投屏".into(), None));
+                                let _ = ev_tx.send(Ctrl::End(t("對方結束了投屏").into(), None));
                                 break;
                             }
                             _ => {}
@@ -390,7 +391,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let reason = 'main: loop {
         if stop.load(Ordering::Relaxed) {
             let _ = writer.send(Message::Stop);
-            break "已停止".to_string();
+            break t("已停止").to_string();
         }
         if last_ping.elapsed() >= Duration::from_secs(1) {
             last_ping = Instant::now();
@@ -442,7 +443,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                 Ok(CaptureEvent::Frame(f)) => f,
                 Ok(CaptureEvent::Ended) => {
                     let _ = writer.send(Message::SourceEnded);
-                    break "要投的視窗已經關閉".into();
+                    break t("要投的視窗已經關閉").into();
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     let want_key = keyframe.load(Ordering::Relaxed);
@@ -458,7 +459,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                         _ => continue,
                     }
                 }
-                Err(_) => break "擷取已停止".into(),
+                Err(_) => break t("擷取已停止").into(),
             },
         };
         // Window resized: keep the session, reconfigure the stream (§12.4).

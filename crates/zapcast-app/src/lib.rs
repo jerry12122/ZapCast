@@ -3,6 +3,7 @@ pub mod power;
 pub mod publisher;
 pub mod settings;
 pub mod theme;
+pub mod i18n;
 pub mod ui;
 pub mod viewer;
 
