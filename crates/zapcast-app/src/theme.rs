@@ -77,7 +77,8 @@ pub fn section_title(ui: &mut Ui, title: &str, hint: &str) {
 pub fn tile(ui: &mut Ui, selected: bool, icon: &str, title: &str, subtitle: &str, pill: Option<(&str, Color32)>) -> Response {
     let h = if subtitle.is_empty() { 52.0 } else { 62.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
-    let p = ui.painter();
+    // Clip to the tile so long window titles never spill outside it.
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let fill = if selected { ACCENT.linear_multiply(0.16) } else if resp.hovered() { SURFACE2 } else { Color32::from_rgb(17, 21, 29) };
     let stroke = if selected { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) };
     p.rect(rect, CornerRadius::same(12), fill, stroke, egui::StrokeKind::Inside);
@@ -85,6 +86,10 @@ pub fn tile(ui: &mut Ui, selected: bool, icon: &str, title: &str, subtitle: &str
     p.circle_filled(c, 18.0, if selected { ACCENT } else { SURFACE2 });
     p.text(c, egui::Align2::CENTER_CENTER, icon, FontId::proportional(17.0), TEXT);
     let x = rect.left() + 62.0;
+    let pill_w = pill.map(|(t, _)| p.layout_no_wrap(t.to_string(), FontId::proportional(12.0), TEXT).size().x + 44.0).unwrap_or(0.0);
+    let max_w = (rect.right() - x - 12.0 - pill_w).max(40.0);
+    let title = elide(&p, title, 15.5, max_w);
+    let subtitle = elide(&p, subtitle, 12.5, max_w);
     if subtitle.is_empty() {
         p.text(Pos2::new(x, rect.center().y), egui::Align2::LEFT_CENTER, title, FontId::proportional(15.5), TEXT);
     } else {
@@ -98,6 +103,22 @@ pub fn tile(ui: &mut Ui, selected: bool, icon: &str, title: &str, subtitle: &str
         p.galley(Pos2::new(r.left() + 10.0, r.center().y - galley.size().y / 2.0), galley, col);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Shorten `text` with an ellipsis so it fits in `max_w` points.
+fn elide(p: &egui::Painter, text: &str, size: f32, max_w: f32) -> String {
+    let width = |t: &str| p.layout_no_wrap(t.to_string(), FontId::proportional(size), TEXT).size().x;
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let t: String = chars[..mid].iter().collect::<String>() + "…";
+        if width(&t) <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    chars[..lo].iter().collect::<String>() + "…"
 }
 
 /// Big filled button in the accent gradient.

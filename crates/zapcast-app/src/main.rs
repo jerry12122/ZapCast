@@ -2,6 +2,11 @@
 use zapcast_app::settings::{config_dir, Settings};
 
 fn main() -> eframe::Result {
+    // Packaging smoke test: starting at all proves every DLL the exe imports is present.
+    if std::env::args().any(|a| a == "--check") {
+        zapcast_media::init();
+        std::process::exit(0);
+    }
     let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
@@ -16,7 +21,8 @@ fn main() -> eframe::Result {
     }
     settings.save();
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_title("ZapCast 瞬投").with_inner_size([960.0, 600.0]),
+        viewport: eframe::egui::ViewportBuilder::default().with_title("ZapCast 瞬投").with_inner_size([960.0, 600.0])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/zapcast-256.png")).unwrap_or_default()),
         vsync: !settings.allow_tearing,
         ..Default::default()
     };

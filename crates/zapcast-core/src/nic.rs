@@ -10,6 +10,8 @@ pub enum NicChoice {
     Auto,
     /// One adapter by name.
     Single(String),
+    /// The adapters the user ticked in settings, by name.
+    Many(Vec<String>),
     All,
 }
 
@@ -68,12 +70,15 @@ pub fn classify(iface: &Iface) -> IfaceClass {
 pub fn select(ifaces: &[Iface], choice: &NicChoice) -> Vec<Iface> {
     match choice {
         NicChoice::Single(name) => ifaces.iter().filter(|i| &i.name == name && i.ip.is_ipv4()).cloned().collect(),
+        NicChoice::Many(names) => ifaces.iter().filter(|i| names.contains(&i.name) && i.ip.is_ipv4()).cloned().collect(),
         NicChoice::All => ifaces.iter().filter(|i| !i.is_loopback && i.ip.is_ipv4()).cloned().collect(),
+        // Every real adapter, best first. Picking only one broke the common
+        // "PC shares a Wi-Fi hotspot while wired to the router" setup, where the
+        // other device sits on the hotspot adapter (192.168.137.x on Windows).
         NicChoice::Auto => {
             let mut v: Vec<(IfaceClass, Iface)> = ifaces.iter().map(|i| (classify(i), i.clone())).filter(|(c, _)| *c != IfaceClass::Virtual).collect();
             v.sort_by_key(|(c, _)| *c);
-            let best = v.first().map(|(c, _)| *c);
-            v.into_iter().filter(|(c, _)| Some(*c) == best).map(|(_, i)| i).take(1).collect()
+            v.into_iter().map(|(_, i)| i).collect()
         }
     }
 }
@@ -95,9 +100,17 @@ mod tests {
             i("vEthernet (WSL)", "172.20.0.1"),
             i("wg0", "10.8.0.2"),
         ];
-        assert_eq!(select(&list, &NicChoice::Auto), vec![i("Ethernet", "192.168.1.10")]);
+        assert_eq!(select(&list, &NicChoice::Auto), vec![i("Ethernet", "192.168.1.10"), i("Wi-Fi", "192.168.1.20")]);
         let no_wire = vec![list[0].clone(), list[1].clone(), list[3].clone()];
         assert_eq!(select(&no_wire, &NicChoice::Auto), vec![i("Wi-Fi", "192.168.1.20")]);
+    }
+
+    #[test]
+    fn auto_includes_windows_hotspot_adapter() {
+        let list = vec![i("Ethernet", "192.168.1.10"), i("Local Area Connection* 10", "192.168.137.1")];
+        assert_eq!(select(&list, &NicChoice::Auto).len(), 2);
+        let many = NicChoice::Many(vec!["Local Area Connection* 10".into()]);
+        assert_eq!(select(&list, &many), vec![i("Local Area Connection* 10", "192.168.137.1")]);
     }
 
     #[test]

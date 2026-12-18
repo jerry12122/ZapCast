@@ -54,9 +54,16 @@ jobs:
           $out = "dist\ZapCast-$ver-windows-x64"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item target\release\zapcast.exe $out
-          Copy-Item "$env:FFMPEG_DIR\bin\*.dll" $out
+          # Only the FFmpeg libraries zapcast.exe imports (avformat/avfilter/avdevice are not needed).
+          foreach ($lib in "avcodec", "avutil", "swscale", "swresample") {
+            Copy-Item "$env:FFMPEG_DIR\bin\$lib-*.dll" $out
+          }
           Copy-Item README.md, docs\ALPHA.md, docs\THIRD_PARTY.md $out
           Copy-Item "$env:FFMPEG_DIR\LICENSE.txt" "$out\FFMPEG_LICENSE.txt" -ErrorAction SilentlyContinue
+          # Start the packaged exe with FFmpeg off PATH: fails if a DLL is missing.
+          $env:PATH = "C:\Windows\system32;C:\Windows"
+          $p = Start-Process -FilePath "$out\zapcast.exe" -ArgumentList "--check" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "packaged zapcast.exe failed to start (exit $($p.ExitCode))" }
           Compress-Archive "$out\*" "dist\ZapCast-$ver-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
