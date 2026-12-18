@@ -77,3 +77,18 @@ avcodec 91 MB, avfilter 31 MB, avformat 19 MB, swscale 12.7 MB, avdevice 4.8 MB.
 Core crates (`zapcast-core`, `zapcast-net`) are already platform-neutral; each new
 platform adds a capture backend and a packaging job. Proposed CI matrix:
 `windows-2022` (x64, cross ARM64), `macos-14` (universal), `ubuntu-24.04` (x64).
+
+## 6. Status and remaining work (2026-12-18)
+
+Development is paused: the items below are planned, not being built.
+
+| Item | State | What is left |
+|---|---|---|
+| Slim FFmpeg (Windows) | Done, merged to develop (PR #11). DLLs about 8 MB, zip 7 MB. | Test on real hardware that NVENC, AMF and Media Foundation encoders open. QSV and the libx264/openh264 software encoders are not in the slim build; Media Foundation is the fallback. |
+| Windows MSI (per-user, unsigned) | Done, merged to develop (PR #11). | Real-machine install, upgrade and uninstall test. Code signing: not buying a certificate for now. |
+| Linux x64 build (receiver) | Written on `feature/multi-platform` (PR #12), CI job passes. Not merged. | Merge after review. It uses the system FFmpeg, so it runs where FFmpeg 6+ libraries are installed; an AppImage that bundles them is the next step. |
+| macOS build (receiver) | Written on `feature/multi-platform` (PR #12). Not merged. | The CI runner was refused ("The configuration 'macos-14-arm64-us-xl' is not supported"). Check whether this account can use GitHub's macOS runners for a private repo, or try the `macos-15` / `macos-latest` label. Bundle FFmpeg in an .app later; for now it needs `brew install ffmpeg`. |
+| UxPlay setup guide | Written on `feature/multi-platform` (PR #12), unit tests pass. Not merged. | One-click install on macOS (Homebrew) and Linux (apt, dnf, pacman via pkexec); Windows shows steps and a link, because UxPlay must be built by hand there with Bonjour and GStreamer. A Windows one-click install would need us to build and host a UxPlay package (GPL-3.0, shipped as a separate download with its source). Needs a real-machine test on each OS. |
+| Casting from macOS / Linux | Not started. | Screen capture is Windows-only (`zapcast-media` capture stub elsewhere). macOS: ScreenCaptureKit; Linux: PipeWire portal. |
+| Android / Android TV | Not started. | See SPEC.md §13. |
+| Web receiver | Plan only (PR #13). | See docs/plan/web-receiver.md. |
