@@ -1,6 +1,6 @@
 # 網頁接收模式（瀏覽器直接看投屏）— 規劃
 
-狀態：規劃，尚未實作（2026-12-18）。對應 SPEC §4（自家協議）、§12.1、§12.5、§12.13。
+狀態：規劃，尚未實作（2026-12-18）。**已決定：網頁接收與網頁投出去都用 WebRTC。**對應 SPEC §4（自家協議）、§12.1、§12.5、§12.13。
 
 ## 1. 目標
 
@@ -26,9 +26,9 @@ WebCodecs（`VideoDecoder`、`AudioDecoder`）只在安全環境（HTTPS 或 loc
 | 丟包 | TCP 不丟包，但會塞車，要自己做落後丟幀 | NACK／PLI 由協議處理 |
 | 實作 | 改動小：HTTP + WS + 一頁 JS | 多一層 ICE／DTLS／SRTP，用 Rust 的 `str0m`（sans-IO，可直接送已編碼的 H.264）可以控制在合理範圍 |
 
-**建議：第一版做 B（WebRTC）**。手機掃 QR 碼就能看、不用跳過憑證警告，這是這個功能的主要使用情境；多出的幾十 ms 對「別人用瀏覽器看」可以接受。A 留作「低延遲模式」的第二步（給願意信任一次自簽憑證的固定裝置）。
+**決定（2026-12-18）：第一版用 B（WebRTC）**。手機掃 QR 碼就能看、不用跳過憑證警告，這是這個功能的主要使用情境；多出的幾十 ms 對「別人用瀏覽器看」可以接受。A 留作「低延遲模式」的第二步（給願意信任一次自簽憑證的固定裝置）。
 
-如果仍想先做 A：多一步用 `rcgen` 產生每台機器固定的自簽憑證，頁面上教使用者第一次點「繼續前往」。
+A 不在第一版範圍，之後若要做「低延遲模式」再評估（需 `rcgen` 自簽憑證）。
 
 ## 3. 架構（以 B 為主）
 
@@ -45,7 +45,7 @@ HTTP 伺服器（同一埠）
 - HTTP 用 std `TcpListener` 或 `tiny_http`，不引入 tokio（app 現在是執行緒模型）。WebRTC 媒體走一個 UDP 埠，所有瀏覽器共用（str0m 依來源位址分派）。
 - 頁面：`<video autoplay muted playsinline>`，按一下才開聲音（瀏覽器自動播放限制）；全螢幕按鈕；斷線自動重連。
 
-A 方案時的差異：`/ws` 改送二進位訊息（1 byte 類型 + 旗標〔關鍵幀〕+ 8 byte pts_us + payload）；影像用 `VideoDecoder`（`optimizeForLatency: true`，不給 `description` 時直接吃 Annex B），畫到 `<canvas>`；音訊用 `AudioDecoder('opus', 48000, 2)` 加 AudioWorklet，比照 §6 音訊追畫面。
+（參考，之後的低延遲模式）A 方案時的差異：`/ws` 改送二進位訊息（1 byte 類型 + 旗標〔關鍵幀〕+ 8 byte pts_us + payload）；影像用 `VideoDecoder`（`optimizeForLatency: true`，不給 `description` 時直接吃 Annex B），畫到 `<canvas>`；音訊用 `AudioDecoder('opus', 48000, 2)` 加 AudioWorklet，比照 §6 音訊追畫面。
 
 ## 4. 編碼：H.264 為主，HEVC 不給網頁
 
@@ -99,14 +99,13 @@ A 的傳輸較省，但省下的時間大多花在前端解碼、音訊與憑證
 3. fan-out 多瀏覽器、落後處理、ABR。
 4. 安全（token／PIN、私網限制、觀看者列表與踢人）、QR 碼與設定頁。
 5. 跨瀏覽器實測與 §12.8 錯誤提示。
-6. （之後）A 方案低延遲模式、雙編碼。
+6. 網頁投出去（§11）：HTTPS 自簽憑證、投屏頁、Viewer 端 WebRTC 接收 adapter，共用 1–3 步的 str0m 與 WHIP／WHEP 程式碼。
+7. （之後）A 方案低延遲模式、雙編碼。
 
 ## 10. 待決定
 
-- 第一版走 B（WebRTC，無憑證警告）還是 A（WebSocket，延遲最低但要 HTTPS 自簽憑證）？本文件建議 B。
 - 有瀏覽器在看時，原生 Viewer 是否接受被降到 H.264？
 - 觀看人數上限（建議預設 4，避免 Wi-Fi 被塞滿）。
-- 網頁投出去（§11）要不要和網頁接收一起做第一版？若要，HTTPS 本來就逃不掉，A 與 B 的差距變小。
 
 ## 11. 網頁投出去（瀏覽器 → ZapCast Viewer）
 
@@ -128,7 +127,7 @@ A 的傳輸較省，但省下的時間大多花在前端解碼、音訊與憑證
 - 接收用 B（WebRTC）、投出去也用 WebRTC：兩邊共用 str0m 與 WHIP／WHEP 程式碼，最省。接收頁可以維持 http 無警告，投屏頁走 https。
 - 接收用 A：WebSocket 接收和 WebRTC 投出去是兩套傳輸，但 HTTPS 已經有了，A 的「憑證警告」缺點只剩下「觀看的裝置也要點一次」。
 
-建議不變：兩邊都用 WebRTC。
+已決定：兩邊都用 WebRTC。
 
 ### 11.3 瀏覽器支援（2026-12，依 caniuse／MDN）
 
