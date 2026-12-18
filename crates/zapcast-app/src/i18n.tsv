@@ -83,7 +83,6 @@ Windows 第一次開 ZapCast 會問要不要允許網路存取，私人網路要
 無法搜尋裝置：{e}	Can't search for devices: {e}	无法搜索设备：{e}
 版本不相容	Incompatible version	版本不兼容
 版本不相容：對方是 v{major}.{minor}，請兩邊都更新到同一版	Incompatible version: the receiver runs v{major}.{minor}. Update both to the same version	版本不兼容：对方是 v{major}.{minor}，请两边都更新到同一版本
-瞬投	ZapCast	瞬投
 知道了，開始投	Got it, start casting	知道了，开始投
 等你輸入對方螢幕上的 PIN	Enter the PIN shown on the receiver	等你输入对方屏幕上的 PIN
 等對方接受…	Waiting for the receiver to accept…	等对方接受…

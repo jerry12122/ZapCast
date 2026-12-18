@@ -797,7 +797,6 @@ impl eframe::App for ZapApp {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("⚡").size(22.0).color(ACCENT));
                         ui.label(egui::RichText::new("ZapCast").size(19.0).strong());
-                        ui.label(egui::RichText::new(t("瞬投")).size(15.0).color(MUTED));
                         ui.add_space(24.0);
                         let cur = if self.settings.mode == Mode::Publisher { 0 } else { 1 };
                         if let Some(i) = segmented(ui, &[t("投出去"), t("接收")], cur) {
