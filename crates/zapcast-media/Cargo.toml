@@ -1,7 +1,20 @@
 [package]
 name = "zapcast-media"
+description = "ZapCast media: capture, FFmpeg encode/decode with hardware chain and software fallback, audio I/O"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zapcast-core.workspace = true
+log.workspace = true
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+ffmpeg-next = { version = "8", default-features = false, features = ["codec", "software-scaling", "software-resampling", "format"] }
+cpal = "0.16"
+
+[dev-dependencies]
+zapcast-net.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = "1.4"

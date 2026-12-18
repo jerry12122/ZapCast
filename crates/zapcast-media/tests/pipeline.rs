@@ -1,0 +1,95 @@
+//! End-to-end checks that run without a GPU: software encoder → UDP → decoder, and Opus.
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+use zapcast_core::packet::StreamKind;
+use zapcast_media::audio::{AudioChunk, Chunker, OpusDecoder, OpusEncoder, FRAME};
+use zapcast_media::capture::draw_pattern;
+use zapcast_media::decoder::VideoDecoder;
+use zapcast_media::encoder::{EncoderConfig, VideoEncoder};
+use zapcast_media::VideoFrame;
+use zapcast_net::udp::{MediaReceiver, MediaSender};
+
+fn frame(n: u64, w: u32, h: u32) -> VideoFrame {
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    draw_pattern(w, h, n, &mut data);
+    VideoFrame { width: w, height: h, stride: w as usize * 4, data, pts_us: n * 16_667 }
+}
+
+#[test]
+fn fallback_chain_reaches_software_and_streams_over_udp() {
+    let (w, h) = (640, 360);
+    let cfg = EncoderConfig { src_width: w, src_height: h, width: w, height: h, fps: 60, bitrate_kbps: 4000 };
+    // No GPU here: hardware candidates must be skipped, software must open.
+    let mut enc = VideoEncoder::open(cfg, true, true).expect("some encoder");
+    assert!(!enc.candidate.is_hardware(), "cloud box has no GPU, got {}", enc.candidate.ffmpeg_name);
+    let lo: IpAddr = Ipv4Addr::LOCALHOST.into();
+    let rx = MediaReceiver::bind(lo, 1).unwrap();
+    let mut tx = MediaSender::new(lo, SocketAddr::new(lo, rx.port), 1).unwrap();
+    let mut dec = VideoDecoder::new(enc.codec()).unwrap();
+    let mut shown = 0;
+    let mut first_key = None;
+    for n in 0..30 {
+        for p in enc.encode(&frame(n, w, h)).unwrap() {
+            if first_key.is_none() {
+                first_key = Some(p.keyframe);
+            }
+            tx.send(StreamKind::Video, p.pts_us, p.keyframe, &p.data).unwrap();
+        }
+        while let Ok(f) = rx.video_rx.recv_timeout(Duration::from_millis(50)) {
+            for pic in dec.decode(&f.data, f.pts_us).unwrap() {
+                assert_eq!((pic.width, pic.height), (w, h));
+                shown += 1;
+            }
+        }
+    }
+    assert_eq!(first_key, Some(true), "first packet must be a keyframe");
+    assert!(shown >= 25, "decoded only {shown} frames");
+    // keyframe on request
+    enc.request_keyframe();
+    let pk = enc.encode(&frame(31, w, h)).unwrap();
+    assert!(pk.iter().any(|p| p.keyframe));
+    // bitrate change keeps working
+    enc.set_bitrate(2000).unwrap();
+    assert!(!enc.encode(&frame(32, w, h)).unwrap().is_empty() || !enc.encode(&frame(33, w, h)).unwrap().is_empty());
+}
+
+#[test]
+fn resolution_cut_encodes_smaller_picture() {
+    let cfg = EncoderConfig { src_width: 640, src_height: 360, width: 480, height: 270, fps: 30, bitrate_kbps: 2000 };
+    let mut enc = VideoEncoder::open(cfg, false, false).unwrap();
+    let mut dec = VideoDecoder::new(enc.codec()).unwrap();
+    let mut got = None;
+    for n in 0..10 {
+        for p in enc.encode(&frame(n, 640, 360)).unwrap() {
+            if let Some(pic) = dec.decode(&p.data, p.pts_us).unwrap().pop() {
+                got = Some((pic.width, pic.height));
+            }
+        }
+    }
+    assert_eq!(got, Some((480, 270)));
+}
+
+#[test]
+fn opus_roundtrip_10ms_frames() {
+    let mut e = OpusEncoder::new(128_000).unwrap();
+    let mut d = OpusDecoder::new().unwrap();
+    let mut decoded = 0;
+    for n in 0..50u64 {
+        let samples: Vec<f32> = (0..FRAME * 2).map(|i| ((n as usize * FRAME + i / 2) as f32 * 0.05).sin() * 0.3).collect();
+        for pkt in e.encode(&AudioChunk { pts_us: n * 10_000, samples }).unwrap() {
+            assert!(pkt.len() < 400);
+            decoded += d.decode(&pkt).unwrap().len();
+        }
+    }
+    assert!(decoded >= 40 * FRAME * 2, "decoded {decoded} samples");
+}
+
+#[test]
+fn chunker_cuts_10ms_with_continuous_pts() {
+    let mut c = Chunker::new();
+    let mut out = c.push(&vec![0.0; 700 * 2], 1_000_000);
+    out.extend(c.push(&vec![0.0; 300 * 2], 1_000_000 + 6_250));
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[1].pts_us - out[0].pts_us, 10_000);
+    assert!(out.iter().all(|c| c.samples.len() == FRAME * 2));
+}
