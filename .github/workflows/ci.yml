@@ -66,8 +66,9 @@ jobs:
       - run: ci/capture-linux-test.sh
 
   # ScreenCaptureKit capture and system audio only build on macOS.
+  # (macos-14 is refused for this account: "configuration 'macos-14-arm64-us-xl' is not supported".)
   capture-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: FFmpeg
