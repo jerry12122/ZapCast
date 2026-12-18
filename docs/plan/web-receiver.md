@@ -8,7 +8,8 @@
 
 - 角色：**Publisher 端內建小型 HTTP 伺服器**，瀏覽器就是一個「網頁 Viewer」。不經過 Viewer app。
 - 一次編碼，可給多個瀏覽器同時看（fan-out），不為每個瀏覽器各開一個編碼器。
-- 非目標：網際網路／跨網段觀看、瀏覽器當 Publisher（`getDisplayMedia` 投出去）、錄影。
+- 第二部分：**網頁投出去**（瀏覽器當 Publisher，投到 ZapCast Viewer），見 §11。
+- 非目標：網際網路／跨網段觀看、錄影。Miracast 接收另案規劃。
 
 ## 2. 先講結論：最大的限制是「安全環境」
 
@@ -105,3 +106,61 @@ A 的傳輸較省，但省下的時間大多花在前端解碼、音訊與憑證
 - 第一版走 B（WebRTC，無憑證警告）還是 A（WebSocket，延遲最低但要 HTTPS 自簽憑證）？本文件建議 B。
 - 有瀏覽器在看時，原生 Viewer 是否接受被降到 H.264？
 - 觀看人數上限（建議預設 4，避免 Wi-Fi 被塞滿）。
+- 網頁投出去（§11）要不要和網頁接收一起做第一版？若要，HTTPS 本來就逃不掉，A 與 B 的差距變小。
+
+## 11. 網頁投出去（瀏覽器 → ZapCast Viewer）
+
+情境：沒裝 ZapCast 的電腦（借來的筆電、Chromebook）打開 Viewer 顯示的網址，選螢幕或分頁投到大螢幕。
+
+### 11.1 做法
+
+- **Viewer 端**內建 HTTP 伺服器，提供投屏頁；瀏覽器用 `getDisplayMedia()` 擷取，用 **WebRTC** 送出（瀏覽器內建硬體編碼、壅塞控制、Opus 音訊）。
+- 信令沿用 §3 的 WHIP 風格：`POST /whip` 送 offer、回 answer。Viewer 端用 str0m 收 RTP，解出 H.264 NAL 與 Opus，餵給現有的 ffmpeg 解碼器與呈現路徑，當成 session manager 的第四個 adapter（「網頁」），照 §5.1 搶佔與「投屏需確認」。
+- SDP 只接受 H.264（拒絕 VP8／VP9／AV1，避免 Viewer 多一套解碼器）；Chrome、Edge、Safari、Firefox 都能送 H.264。
+- 不用 WebSocket + WebCodecs `VideoEncoder` 自己送：要自己做壅塞控制、音訊擷取與編碼，工作量大很多，而且一樣需要 HTTPS。這一側直接定案用 WebRTC。
+
+### 11.2 一定要 HTTPS
+
+`getDisplayMedia()` 和 WebCodecs 一樣只在安全環境可用，區網 http 網址不行。所以投屏頁必須走 HTTPS 自簽憑證（`rcgen` 產生、每台 Viewer 固定），第一次開會有憑證警告，頁面上要教使用者點「繼續前往」。
+
+這代表：**只要網頁投出去在範圍內，HTTPS 自簽憑證就是必做**。§2 的取捨要重新看：
+
+- 接收用 B（WebRTC）、投出去也用 WebRTC：兩邊共用 str0m 與 WHIP／WHEP 程式碼，最省。接收頁可以維持 http 無警告，投屏頁走 https。
+- 接收用 A：WebSocket 接收和 WebRTC 投出去是兩套傳輸，但 HTTPS 已經有了，A 的「憑證警告」缺點只剩下「觀看的裝置也要點一次」。
+
+建議不變：兩邊都用 WebRTC。
+
+### 11.3 瀏覽器支援（2026-12，依 caniuse／MDN）
+
+| 瀏覽器 | 能否投出去 | 備註 |
+|---|---|---|
+| Chrome／Edge（Windows、macOS、Linux、ChromeOS） | 可以 | 分頁音訊可抓；Windows／ChromeOS 整個螢幕可帶系統音訊；macOS 整個螢幕沒有系統音訊 |
+| Firefox 桌面版 | 可以 | 一般不帶音訊 |
+| Safari macOS | 可以 | 不帶音訊 |
+| Safari iOS／iPadOS | iOS 27 起列為支援 | 能抓到的範圍（只有網頁還是整個裝置）要實測；iPhone 本來就有 AirPlay（§5.2），優先引導用 AirPlay |
+| Android（Chrome、Firefox、Samsung） | 不行 | 不支援 `getDisplayMedia()`；Android 走 §13 原生 app |
+
+`getDisplayMedia()` 的音訊只是請求，瀏覽器可以不給，頁面要檢查 `getAudioTracks()`，沒有音訊時提示「此瀏覽器只投畫面」。
+
+### 11.4 延遲與畫質
+
+- 瀏覽器編碼器不受我們控制（GOP、B-frame、碼率由瀏覽器決定），延遲預期比原生 Publisher 高，目標 ≤ 150 ms。Viewer 端照 §6 畫面不等、音訊追畫面，關掉不必要的 jitter buffer。
+- 用 `contentHint = "detail"`（文字清楚優先）或 `"motion"`（影片），在投屏頁讓使用者選；`RTCRtpSender.setParameters` 設碼率上限（1080p 約 8–15 Mbps）。
+- 關鍵幀：Viewer 解碼錯誤時送 PLI，瀏覽器自己補 I-frame。
+
+### 11.5 安全
+
+- 預設關閉，在 Viewer 設定開啟；投屏頁沿用 §7 的私網限制。
+- 一定要 PIN：投屏頁先輸入 Viewer 待機畫面上的 PIN（§12.13 的 PinMode；PIN 關閉時仍顯示一次性 4 位碼），避免同網段任何人直接投上大螢幕。
+- 待機畫面顯示投屏頁網址與 QR 碼（給筆電用，手機不能投）。
+
+### 11.6 工作量（在網頁接收 B 方案之上）
+
+| 項目 | 估計 |
+|---|---|
+| HTTPS 自簽憑證與引導頁 | 0.5 天 |
+| 投屏頁（getDisplayMedia、WHIP、音訊檢查、畫質選項） | 1 天 |
+| Viewer 端 str0m 接收 → 解碼 → 呈現，成為 session adapter | 2 天 |
+| PIN、搶佔／確認、待機畫面 QR 碼 | 1 天 |
+| 各瀏覽器實測（含 iOS 27） | 1 天 |
+| **合計** | **約 5–6 天**（單獨做、沒有共用 str0m 時約 7–8 天） |
