@@ -23,7 +23,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config clang \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libavdevice-dev libavfilter-dev \
-            libasound2-dev libxkbcommon-dev libwayland-dev
+            libasound2-dev libxkbcommon-dev libwayland-dev libpipewire-0.3-dev libpulse-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
@@ -37,28 +37,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: zapcast-linux-x64
-          path: dist/*.tar.gz
-
-  macos:
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-      - name: FFmpeg
-        run: brew install ffmpeg pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p zapcast-core -p zapcast-net
-      - name: Package (receiver; needs `brew install ffmpeg`)
-        run: |
-          cargo build --release --locked -p zapcast-app
-          ./target/release/zapcast --check
-          ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          out=dist/ZapCast-$ver-macos-arm64
-          mkdir -p $out && cp target/release/zapcast README.md docs/ALPHA.md docs/THIRD_PARTY.md $out/
-          tar -C dist -czf $out.tar.gz ZapCast-$ver-macos-arm64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zapcast-macos-arm64
           path: dist/*.tar.gz
 
   ffmpeg-slim:
@@ -80,6 +58,54 @@ jobs:
         with:
           name: ffmpeg-slim-win64
           path: ffmpeg-slim/bin/*.dll
+
+  # Screen and system-audio capture against real servers: Xvfb, PulseAudio, PipeWire.
+  capture-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries and test servers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config clang \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libavdevice-dev libavfilter-dev \
+            libasound2-dev libxkbcommon-dev libwayland-dev libpipewire-0.3-dev libpulse-dev \
+            xvfb xauth pulseaudio pulseaudio-utils pipewire pipewire-bin \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-pipewire
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ci/capture-linux-test.sh
+
+  # ScreenCaptureKit capture and system audio only build on macOS.
+  # (macos-14 is refused for this account: "configuration 'macos-14-arm64-us-xl' is not supported".)
+  capture-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: FFmpeg 8 (ffmpeg-next 8 doesn't build against Homebrew's current FFmpeg)
+        run: |
+          brew install ffmpeg@8 pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix ffmpeg@8)/lib/pkgconfig" >> $GITHUB_ENV
+      - name: Xcode 26 (screencapturekit's Metal bridge needs the macOS 26 SDK)
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p zapcast-core -p zapcast-net
+      - run: cargo test --locked -p zapcast-media --lib
+      - name: Package (receiver and caster; needs `brew install ffmpeg@8`)
+        run: |
+          cargo build --release --locked -p zapcast-app
+          ./target/release/zapcast --check
+          ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          out=dist/ZapCast-$ver-macos-arm64
+          mkdir -p $out && cp target/release/zapcast README.md docs/ALPHA.md docs/THIRD_PARTY.md $out/
+          tar -C dist -czf $out.tar.gz ZapCast-$ver-macos-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapcast-macos-arm64
+          path: dist/*.tar.gz
 
   windows:
     needs: ffmpeg-slim
@@ -129,13 +155,27 @@ jobs:
           $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $out = (Resolve-Path "dist\ZapCast-$ver-windows-x64").Path
           dotnet tool install --global wix --version 5.0.2
-          # MSI versions must be numeric, so drop the pre-release tag.
-          $msiver = ($ver -split '-')[0]
+          # MSI version = the SemVer major.minor.patch; the build refuses pre-release tags (crates/zapcast-core/src/installer_version.rs).
+          $msiver = cargo run -q --locked -p zapcast-core --example installer_version -- $ver
+          if ($LASTEXITCODE -ne 0 -or -not $msiver) { throw "no installer version for $ver" }
+          "MSI version $msiver for $ver"
+          # zapcast.exe must carry the same numbers (stamped by crates/zapcast-app/build.rs).
+          $exever = (Get-Item "$out\zapcast.exe").VersionInfo.FileVersion
+          if ($exever -ne "$msiver.0") { throw "zapcast.exe FileVersion $exever does not match $msiver" }
           $msi = "dist\ZapCast-$ver-windows-x64.msi"
           wix build installer\zapcast.wxs -wx -arch x64 -d Version=$msiver -d "Source=$out" -o $msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
           # An MSI without the app inside would be tiny: make sure the files went in.
           if ((Get-Item $msi).Length -lt 3MB) { throw "MSI is missing the app files" }
+          # Read the version back from the built MSI.
+          $inst = New-Object -ComObject WindowsInstaller.Installer
+          $db = $inst.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $inst, @((Resolve-Path $msi).Path, 0))
+          $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT Value FROM Property WHERE Property='ProductVersion'"))
+          $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
+          $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+          $got = $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, 1)
+          if ($got -ne $msiver) { throw "MSI ProductVersion is $got, expected $msiver" }
+          "MSI ProductVersion $got"
       - uses: actions/upload-artifact@v4
         with:
           name: zapcast-windows-x64
@@ -145,7 +185,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos]
+    needs: [linux, windows, capture-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

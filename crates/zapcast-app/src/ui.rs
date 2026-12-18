@@ -1,35 +1,51 @@
-//! eframe UI for both roles (§2).
+//! eframe app for both roles (§2): keeps the engines running and feeds the
+//! v6 screens in `views` and `settings_page`.
 use crate::i18n::{t, tf};
 use crate::publisher::{CastRequest, CastSession, PubState};
 use crate::settings::{Mode, Settings};
+use crate::theme::pal;
 use crate::viewer::{Viewer, ViewerConfig};
+use crate::views::{self, CastPhase, Chrome, DeviceRow, DeviceStatus, SourceArt, SourceCard, StandbyPhase};
 use eframe::egui;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use zapcast_core::layout::letterbox;
-use zapcast_core::nic::NicChoice;
 use zapcast_core::pairing::PinMode;
 use zapcast_core::session::{DisplayState, MediaKind};
 use zapcast_core::DEFAULT_SIGNAL_PORT;
 use zapcast_media::capture::{list_sources, SourceInfo, SourceKind};
 use zapcast_net::discovery::{Browser, FoundViewer};
 
+/// The cast that just ended, shown above the picker until dismissed.
+struct Ended {
+    warn: bool,
+    text: String,
+}
+
 pub struct ZapApp {
     settings: Settings,
+    logo: egui::TextureHandle,
+    logo_big: egui::TextureHandle,
+    chrome: Chrome,
     // Publisher
     browser: Option<Browser>,
     viewers: Vec<FoundViewer>,
     viewers_at: Instant,
     sources: Vec<SourceInfo>,
+    sources_at: Instant,
     selected_viewer: Option<usize>,
     selected_source: usize,
-    /// Source picker filter: 0 screens, 1 windows, 2 all.
+    /// Source picker filter: 0 all, 1 screens, 2 windows.
     source_tab: usize,
-    settings_tab: usize,
+    manual_open: bool,
     uxplay_install: std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
     manual_addr: String,
     send_audio: bool,
     cast: Option<CastSession>,
+    cast_ip: String,
+    cast_source: (String, SourceArt),
+    cast_started: Option<Instant>,
+    ended: Option<Ended>,
     pin_input: String,
     pending_screen_cast: bool,
     // Viewer
@@ -40,49 +56,72 @@ pub struct ZapApp {
     fullscreen: bool,
     // Shared
     show_settings: bool,
+    settings_tab: usize,
+    /// A setting changed that the receiver picks up only on restart.
+    pending_restart: bool,
     notice: Option<String>,
 }
 
-pub fn install_fonts(ctx: &egui::Context) {
-    let candidates = [
-        "C:\\Windows\\Fonts\\msjh.ttc",
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    for p in candidates {
-        if let Ok(bytes) = std::fs::read(p) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert("cjk".into(), egui::FontData::from_owned(bytes).into());
-            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(fam).or_default().push("cjk".into());
-            }
-            ctx.set_fonts(fonts);
-            return;
-        }
+fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8], mipmap: bool) -> egui::TextureHandle {
+    let img = match eframe::icon_data::from_png_bytes(bytes) {
+        Ok(d) => egui::ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &d.rgba),
+        Err(_) => egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]),
+    };
+    let mut opts = egui::TextureOptions::LINEAR;
+    if mipmap {
+        opts.mipmap_mode = Some(egui::TextureFilter::Linear);
     }
-    log::warn!("no CJK font found; Chinese text will not render");
+    ctx.load_texture(name, img, opts)
+}
+
+fn source_art(kind: &SourceKind) -> SourceArt {
+    match kind {
+        SourceKind::Monitor { .. } => SourceArt::Screen,
+        SourceKind::Window { .. } => SourceArt::Window,
+        SourceKind::TestPattern => SourceArt::TestPattern,
+        SourceKind::SystemPicker => SourceArt::Screen,
+    }
+}
+
+fn lang_of(s: &Settings) -> crate::i18n::Lang {
+    s.language.as_deref().and_then(crate::i18n::Lang::from_code).unwrap_or_else(crate::i18n::Lang::system)
 }
 
 impl ZapApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
-        install_fonts(&cc.egui_ctx);
-        crate::theme::apply(&cc.egui_ctx);
-        crate::i18n::set(settings.language.as_deref().and_then(crate::i18n::Lang::from_code).unwrap_or_else(crate::i18n::Lang::system));
+        let ctx = &cc.egui_ctx;
+        crate::i18n::set(lang_of(&settings));
+        crate::theme::install_fonts(ctx, crate::i18n::current() == crate::i18n::Lang::ZhCn);
+        crate::theme::apply(ctx, settings.appearance.as_deref());
+        let chrome = if cfg!(target_os = "windows") {
+            Chrome::Custom
+        } else if cfg!(target_os = "macos") {
+            Chrome::MacInset
+        } else {
+            Chrome::Native
+        };
         let mut app = ZapApp {
+            logo: load_png(ctx, "logo", include_bytes!("../../../assets/zapcast-logo-64.png"), false),
+            logo_big: load_png(ctx, "logo-big", include_bytes!("../../../assets/zapcast-256.png"), true),
+            chrome,
             settings,
             browser: None,
             viewers: Vec::new(),
             viewers_at: Instant::now() - Duration::from_secs(10),
             sources: list_sources(),
+            sources_at: Instant::now(),
             selected_viewer: None,
             selected_source: 0,
             source_tab: 0,
-            settings_tab: 0,
-            uxplay_install: std::sync::Arc::new(std::sync::Mutex::new(crate::uxplay_setup::InstallState::Idle)),
+            manual_open: false,
+            uxplay_install: Default::default(),
             manual_addr: String::new(),
             send_audio: true,
             cast: None,
+            cast_ip: String::new(),
+            cast_source: (String::new(), SourceArt::Screen),
+            cast_started: None,
+            ended: None,
             pin_input: String::new(),
             pending_screen_cast: false,
             viewer: None,
@@ -91,6 +130,8 @@ impl ZapApp {
             shown_seq: 0,
             fullscreen: false,
             show_settings: false,
+            settings_tab: 0,
+            pending_restart: false,
             notice: None,
         };
         app.enter_mode();
@@ -105,14 +146,20 @@ impl ZapApp {
         match self.settings.mode {
             Mode::Publisher => {
                 crate::power::keep_awake(false);
-                let ifaces = zapcast_net::selected_interfaces(&self.settings.nic);
-                match Browser::start(ifaces, self.settings.device_id.clone()) {
-                    Ok(b) => self.browser = Some(b),
-                    Err(e) => self.notice = Some(tf("無法搜尋裝置：{e}", &[("e", &e)])),
-                }
+                self.start_browser();
             }
             Mode::Viewer => self.start_viewer(),
         }
+    }
+
+    fn start_browser(&mut self) {
+        self.browser = None;
+        let ifaces = zapcast_net::selected_interfaces(&self.settings.nic);
+        match Browser::start(ifaces, self.settings.device_id.clone()) {
+            Ok(b) => self.browser = Some(b),
+            Err(e) => self.notice = Some(tf("無法搜尋裝置：{e}", &[("e", &e)])),
+        }
+        self.viewers_at = Instant::now() - Duration::from_secs(10);
     }
 
     fn start_viewer(&mut self) {
@@ -144,8 +191,26 @@ impl ZapApp {
 
     // ---------- Publisher ----------
 
+    fn refresh_sources(&mut self) {
+        let keep = self.sources.get(self.selected_source).map(|s| s.kind.clone());
+        self.sources = list_sources();
+        self.sources_at = Instant::now();
+        self.selected_source = keep.and_then(|k| self.sources.iter().position(|s| s.kind == k)).unwrap_or(0);
+    }
+
+    fn cast_phase(&self) -> Option<CastPhase> {
+        let c = self.cast.as_ref()?;
+        let g = c.shared.lock().unwrap();
+        Some(match &g.state {
+            PubState::Connecting => CastPhase::Connecting(g.reconnect_attempt),
+            PubState::WaitingPin => CastPhase::WaitingPin,
+            PubState::WaitingAccept => CastPhase::WaitingAccept,
+            PubState::Casting => CastPhase::Casting,
+            PubState::Ended(_) => return None,
+        })
+    }
+
     fn publisher_ui(&mut self, ctx: &egui::Context) {
-        use crate::theme::*;
         if self.viewers_at.elapsed() > Duration::from_secs(1) {
             self.viewers_at = Instant::now();
             if let Some(b) = &self.browser {
@@ -153,149 +218,167 @@ impl ZapApp {
                 self.viewers.sort_by(|a, b| a.advert.name.cmp(&b.advert.name));
             }
         }
-        let casting = self.cast.as_ref().map(|c| c.is_active()).unwrap_or(false);
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::same(24))).show(ctx, |ui| {
-            if casting {
-                self.cast_status(ui);
-                return;
-            }
-            let ended = self.cast.as_ref().map(|c| !c.is_active()).unwrap_or(false);
-            if ended {
-                self.cast_status(ui);
-                ui.add_space(12.0);
-            }
-            let avail_h = (ui.available_height() - 90.0).max(260.0);
-            ui.columns(2, |cols| {
-                card().show(&mut cols[0], |ui| {
-                    ui.set_min_height(avail_h - 36.0);
-                    section_title(ui, t("接收裝置"), t("同一個區網上開著「接收」的電腦"));
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical().id_salt("viewers").max_height((avail_h - 150.0).max(120.0)).auto_shrink([false, false]).show(ui, |ui| {
-                        if self.viewers.is_empty() {
-                            ui.add_space(20.0);
-                            ui.vertical_centered(|ui| {
-                                ui.spinner();
-                                ui.label(egui::RichText::new(t("正在搜尋裝置…")).color(MUTED));
-                            });
-                        }
-                        for (i, v) in self.viewers.iter().enumerate() {
-                            let ip = v.addrs.iter().find(|a| a.is_ipv4()).map(|a| a.to_string()).unwrap_or_default();
-                            let pill = if v.proto_major != zapcast_core::proto::PROTO_MAJOR {
-                                Some((t("版本不相容"), DANGER))
-                            } else if v.advert.busy_by.is_some() {
-                                Some((t("投屏中"), WARN))
-                            } else {
-                                Some((t("可投"), OK))
-                            };
-                            let mut sub = ip;
-                            if let Some(by) = &v.advert.busy_by {
-                                sub = tf("{sub} · {by} 正在投", &[("sub", &sub), ("by", by)]);
-                            }
-                            if v.advert.pin_required {
-                                sub += t(" · 需要 PIN");
-                            }
-                            if tile(ui, self.selected_viewer == Some(i) && self.manual_addr.is_empty(), "📺", &v.advert.name, &sub, pill).clicked() {
-                                self.selected_viewer = Some(i);
-                                self.manual_addr.clear();
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(t("找不到？直接輸入 IP")).color(MUTED).size(13.0));
-                        ui.add(egui::TextEdit::singleline(&mut self.manual_addr).hint_text(egui::RichText::new("192.168.1.20").color(MUTED.linear_multiply(0.6))).desired_width(150.0));
-                    });
-                });
-                card().show(&mut cols[1], |ui| {
-                    ui.set_min_height(avail_h - 36.0);
-                    ui.horizontal(|ui| {
-                        section_title(ui, t("要投的畫面"), "");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(t("↻ 重新整理")).clicked() {
-                                self.sources = list_sources();
-                                self.selected_source = self.selected_source.min(self.sources.len().saturating_sub(1));
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    let screens = self.sources.iter().filter(|s| !matches!(s.kind, SourceKind::Window { .. })).count();
-                    let windows = self.sources.len() - screens;
-                    let tabs = [tf("螢幕 {n}", &[("n", &screens)]), tf("視窗 {n}", &[("n", &windows)]), t("全部").to_string()];
-                    let tab_refs: Vec<&str> = tabs.iter().map(|s| s.as_str()).collect();
-                    if let Some(t) = segmented(ui, &tab_refs, self.source_tab) {
-                        self.source_tab = t;
-                        let fits = |k: &SourceKind| t == 2 || (t == 1) == matches!(k, SourceKind::Window { .. });
-                        if !self.sources.get(self.selected_source).is_some_and(|s| fits(&s.kind)) {
-                            if let Some(i) = self.sources.iter().position(|s| fits(&s.kind)) {
-                                self.selected_source = i;
-                            }
-                        }
-                    }
-                    ui.add_space(6.0);
-                    let tab = self.source_tab;
-                    egui::ScrollArea::vertical().id_salt("sources").max_height((avail_h - 190.0).max(120.0)).auto_shrink([false, false]).show(ui, |ui| {
-                        for (i, s) in self.sources.iter().enumerate() {
-                            let is_window = matches!(s.kind, SourceKind::Window { .. });
-                            if (tab == 0 && is_window) || (tab == 1 && !is_window) {
-                                continue;
-                            }
-                            let (icon, sub) = match s.kind {
-                                SourceKind::Monitor { .. } => ("🖥", tf("整個螢幕 · {hz} Hz", &[("hz", &s.refresh_hz)])),
-                                SourceKind::Window { .. } => ("🗔", t("單一視窗").to_string()),
-                                SourceKind::TestPattern => ("🎨", t("彩條，測試用").to_string()),
-                            };
-                            if tile(ui, self.selected_source == i, icon, &s.label, &sub, None).clicked() {
-                                self.selected_source = i;
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut self.send_audio, t("一起傳電腦的聲音"));
-                });
-            });
-            ui.add_space(16.0);
-            let target = self.target();
-            let label = match &target {
-                Some((_, name, _)) => tf("投屏到 {name}", &[("name", name)]),
-                None => t("先選一台接收裝置").into(),
+        self.poll_cast();
+        let p = pal(ctx);
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 24 });
+        if let Some(phase) = self.cast_phase() {
+            let c = self.cast.as_ref().unwrap();
+            let stats = c.shared.lock().unwrap().stats.clone();
+            let live = phase == CastPhase::Casting;
+            let dash = || "–".to_string();
+            let view = views::CastingView {
+                device: &c.viewer_name,
+                ip: &self.cast_ip,
+                phase,
+                elapsed: self.cast_started.map(|s| s.elapsed()),
+                latency: if live { stats.rtt_ms.map(|r| format!("{:.0} ms", r / 2.0)).unwrap_or_else(dash) } else { dash() },
+                bitrate: if live { format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0) } else { dash() },
+                encoder: if live && !stats.encoder.is_empty() { stats.encoder.to_uppercase() } else { dash() },
+                loss: if live { format!("{:.1}%", stats.loss_pct) } else { dash() },
+                source_label: &self.cast_source.0,
+                source_art: self.cast_source.1,
+                resolution: if live && stats.width > 0 { format!("{} × {} · {:.0} fps", stats.width, stats.height, stats.fps) } else { String::new() },
+                audio: self.send_audio,
+                skipped: &stats.skipped,
             };
-            ui.vertical_centered(|ui| {
-                if primary_button(ui, &label, target.is_some() && !self.sources.is_empty(), None).clicked() {
-                    let whole_screen = matches!(self.sources.get(self.selected_source).map(|s| &s.kind), Some(SourceKind::Monitor { .. }));
-                    if whole_screen && !self.settings.screen_notice_seen {
-                        self.pending_screen_cast = true;
-                    } else {
-                        self.start_cast();
-                    }
+            let mut stop = false;
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| stop = views::casting(ui, view));
+            if stop {
+                if let Some(c) = &self.cast {
+                    c.stop();
                 }
-            });
+            }
+            self.pin_dialog(ctx);
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        if self.sources_at.elapsed() > Duration::from_secs(4) {
+            self.refresh_sources();
+        }
+        let devices: Vec<DeviceRow> = self
+            .viewers
+            .iter()
+            .map(|v| DeviceRow {
+                name: v.advert.name.clone(),
+                ip: v.addrs.iter().find(|a| a.is_ipv4()).map(|a| a.to_string()).unwrap_or_default(),
+                status: if v.proto_major != zapcast_core::proto::PROTO_MAJOR {
+                    DeviceStatus::Incompatible
+                } else if v.advert.busy_by.is_some() {
+                    DeviceStatus::Busy(v.advert.busy_by.clone().filter(|b| !b.is_empty()))
+                } else {
+                    DeviceStatus::Ready
+                },
+                pin: v.advert.pin_required,
+            })
+            .collect();
+        let cards: Vec<SourceCard> = self
+            .sources
+            .iter()
+            .map(|s| SourceCard {
+                label: s.label.clone(),
+                sub: match s.kind {
+                    SourceKind::Monitor { .. } => tf("整個螢幕 · {hz} Hz", &[("hz", &s.refresh_hz)]),
+                    SourceKind::Window { .. } => t("單一視窗").to_string(),
+                    SourceKind::TestPattern => t("彩條，測試用").to_string(),
+                    SourceKind::SystemPicker => t("按開始後由系統選擇螢幕或視窗").to_string(),
+                },
+                art: source_art(&s.kind),
+            })
+            .collect();
+        let target = self.target();
+        let cta = match &target {
+            Some((_, name, _)) if !self.sources.is_empty() => (tf("投影到 {name}", &[("name", name)]), true),
+            Some(_) => (t("沒有可以投影的畫面").to_string(), false),
+            None => (t("先選一台接收裝置").to_string(), false),
+        };
+        let ended = self.ended.as_ref().map(|e| (if e.warn { p.warn } else { p.faint }, e.text.clone()));
+        let mut out = views::PickerOut::default();
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            out = views::picker(
+                ui,
+                views::Picker {
+                    devices: &devices,
+                    selected_device: &mut self.selected_viewer,
+                    manual_open: &mut self.manual_open,
+                    manual_addr: &mut self.manual_addr,
+                    sources: &cards,
+                    selected_source: &mut self.selected_source,
+                    source_tab: &mut self.source_tab,
+                    send_audio: &mut self.send_audio,
+                    cta,
+                    ended,
+                },
+            );
         });
-        self.pin_dialog(ctx);
+        if out.dismiss_ended {
+            self.ended = None;
+        }
+        if out.refresh {
+            self.start_browser();
+            self.refresh_sources();
+        }
+        if out.cast {
+            let whole_screen = matches!(self.sources.get(self.selected_source).map(|s| &s.kind), Some(SourceKind::Monitor { .. }));
+            if whole_screen && !self.settings.screen_notice_seen {
+                self.pending_screen_cast = true;
+            } else {
+                self.start_cast();
+            }
+        }
         if self.pending_screen_cast {
-            egui::Window::new(t("投整個螢幕")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(t("整個螢幕會被對方看到，包括彈出的通知和其他視窗。只想給人看一個視窗的話，可以改選那個視窗。"));
-                ui.horizontal(|ui| {
-                    if ui.button(t("知道了，開始投")).clicked() {
-                        self.settings.screen_notice_seen = true;
-                        self.settings.save();
-                        self.pending_screen_cast = false;
-                        self.start_cast();
-                    }
-                    if ui.button(t("取消")).clicked() {
-                        self.pending_screen_cast = false;
-                    }
-                });
+            let (go, cancel) = views::dialog(ctx, "screen-notice", t("投影整個螢幕"), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(t("整個螢幕會被對方看到，包括彈出的通知和其他視窗。只想給人看一個視窗的話，可以改選那個視窗。")).size(14.5).color(p.muted)).wrap());
+                views::dialog_buttons(ui, t("知道了，開始投影"), t("取消"), false)
             });
+            if go {
+                self.settings.screen_notice_seen = true;
+                self.settings.save();
+                self.pending_screen_cast = false;
+                self.start_cast();
+            } else if cancel {
+                self.pending_screen_cast = false;
+            }
+        }
+    }
+
+    /// Save new pairings, note when casting started, and keep the end message.
+    fn poll_cast(&mut self) {
+        let Some(c) = &self.cast else { return };
+        let (state, new_trust, preempted) = {
+            let mut g = c.shared.lock().unwrap();
+            (g.state.clone(), g.new_trust.take(), g.preempted_by.clone())
+        };
+        if let Some((id, name, key)) = new_trust {
+            self.settings.paired_viewers.insert(&id, &name, &key);
+            self.settings.save();
+        }
+        match state {
+            PubState::Casting => {
+                self.cast_started.get_or_insert_with(Instant::now);
+            }
+            PubState::Ended(reason) => {
+                let viewer = c.viewer_name.clone();
+                self.ended = Some(match preempted {
+                    Some(by) => Ended { warn: true, text: tf("「{by}」投影到 {viewer} 了，你的投影已結束", &[("by", &by), ("viewer", &viewer)]) },
+                    None => Ended { warn: false, text: tf("投影結束：{reason}", &[("reason", &reason)]) },
+                });
+                self.cast = None;
+                self.cast_started = None;
+            }
+            _ => {}
         }
     }
 
     fn target(&self) -> Option<(String, String, SocketAddr)> {
-        if !self.manual_addr.trim().is_empty() {
+        if self.manual_open && !self.manual_addr.trim().is_empty() {
             let t = self.manual_addr.trim();
             let addr = t.parse::<SocketAddr>().ok().or_else(|| t.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, DEFAULT_SIGNAL_PORT)))?;
             return Some((addr.to_string(), addr.to_string(), addr));
         }
         let v = self.viewers.get(self.selected_viewer?)?;
+        if v.proto_major != zapcast_core::proto::PROTO_MAJOR {
+            return None;
+        }
         // Prefer IPv4 on the same subnet family; mdns lists every address.
         let ip = v.addrs.iter().find(|a| a.is_ipv4()).or(v.addrs.first())?;
         Some((v.advert.device_id.clone(), v.advert.name.clone(), SocketAddr::new(*ip, v.advert.port)))
@@ -305,6 +388,10 @@ impl ZapApp {
         let Some((viewer_id, viewer_name, addr)) = self.target() else { return };
         let Some(src) = self.sources.get(self.selected_source).cloned() else { return };
         self.pin_input.clear();
+        self.ended = None;
+        self.cast_started = None;
+        self.cast_ip = addr.ip().to_string();
+        self.cast_source = (src.label.clone(), source_art(&src.kind));
         self.cast = Some(CastSession::start(CastRequest {
             device_id: self.settings.device_id.clone(),
             device_name: self.settings.device_name.clone(),
@@ -321,86 +408,6 @@ impl ZapApp {
         }));
     }
 
-    fn cast_status(&mut self, ui: &mut egui::Ui) {
-        use crate::theme::*;
-        let Some(c) = &self.cast else { return };
-        let viewer_name = c.viewer_name.clone();
-        let (state, stats, new_trust, preempted) = {
-            let mut g = c.shared.lock().unwrap();
-            (g.state.clone(), g.stats.clone(), g.new_trust.take(), g.preempted_by.clone())
-        };
-        if let Some((id, name, key)) = new_trust {
-            self.settings.paired_viewers.insert(&id, &name, &key);
-            self.settings.save();
-        }
-        if let PubState::Ended(reason) = &state {
-            let (msg, col) = match &preempted {
-                Some(by) => (tf("「{by}」投到 {viewer} 了，你的投屏已結束", &[("by", by), ("viewer", &viewer_name)]), WARN),
-                None => (tf("投屏結束：{reason}", &[("reason", reason)]), MUTED),
-            };
-            egui::Frame::new().fill(col.linear_multiply(0.10)).corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(msg).color(col));
-            });
-            return;
-        }
-        let h = ui.available_height();
-        ui.vertical_centered(|ui| {
-            ui.add_space(h * 0.12);
-            let (title, col) = match state {
-                PubState::Connecting => match c.shared.lock().unwrap().reconnect_attempt {
-                    0 => (t("連線中…").to_string(), MUTED),
-                    n => (tf("連線中斷，正在重新連線（第 {n} 次）…", &[("n", &n)]), WARN),
-                },
-                PubState::WaitingPin => (t("等你輸入對方螢幕上的 PIN").to_string(), WARN),
-                PubState::WaitingAccept => (t("等對方接受…").to_string(), MUTED),
-                _ => (tf("正在投屏到 {viewer}", &[("viewer", &viewer_name)]), DANGER),
-            };
-            let (r, _) = ui.allocate_exact_size(egui::vec2(96.0, 96.0), egui::Sense::hover());
-            let now_s = ui.input(|i| i.time) as f32;
-            let pulse = 0.5 + 0.5 * (now_s * 2.5).sin();
-            ui.painter().circle_filled(r.center(), 40.0 + pulse * 8.0, col.linear_multiply(0.10));
-            ui.painter().circle_filled(r.center(), 30.0, col.linear_multiply(0.22));
-            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "📡", egui::FontId::proportional(30.0), TEXT);
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new(title).size(26.0).strong());
-            if state == PubState::Casting {
-                ui.label(egui::RichText::new(t("對方看得到你投出去的畫面")).color(MUTED));
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    let chips = [
-                        format!("{}", stats.encoder),
-                        format!("{}×{}", stats.width, stats.height),
-                        format!("{:.0} fps", stats.fps),
-                        format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0),
-                        tf("丟包 {pct}%", &[("pct", &format!("{:.1}", stats.loss_pct))]),
-                        tf("往返 {rtt}", &[("rtt", &stats.rtt_ms.map(|r| format!("{r:.1} ms")).unwrap_or("-".into()))]),
-                    ];
-                    let w: f32 = chips.iter().map(|c| c.chars().count() as f32 * 8.0 + 34.0).sum();
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    for (i, c) in chips.iter().enumerate() {
-                        chip(ui, c, if i == 0 { ACCENT } else { MUTED });
-                    }
-                });
-            }
-            ui.add_space(26.0);
-            if primary_button(ui, t("停止投屏"), true, Some(DANGER)).clicked() {
-                if let Some(c) = &self.cast {
-                    c.stop();
-                }
-            }
-            if state == PubState::Casting && !stats.skipped.is_empty() {
-                ui.add_space(14.0);
-                ui.collapsing(egui::RichText::new(t("沒用上的編碼器")).color(MUTED).size(13.0), |ui| {
-                    for (n, why) in &stats.skipped {
-                        ui.small(format!("{n}：{why}"));
-                    }
-                });
-            }
-        });
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
-    }
-
     fn pin_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.cast else { return };
         let (reply, wrong) = {
@@ -408,36 +415,53 @@ impl ZapApp {
             (g.pin_reply.clone(), g.pin_wrong)
         };
         let Some(reply) = reply else { return };
-        egui::Window::new(t("輸入 PIN")).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label(tf("輸入「{name}」螢幕上顯示的 4 位數 PIN", &[("name", &c.viewer_name)]));
-            if wrong {
-                ui.colored_label(egui::Color32::RED, t("剛剛的 PIN 不對"));
-            }
-            let r = ui.add(egui::TextEdit::singleline(&mut self.pin_input).desired_width(80.0));
+        let p = pal(ctx);
+        let name = c.viewer_name.clone();
+        let pin = &mut self.pin_input;
+        let (ok, cancel) = views::dialog(ctx, "pin", t("輸入 PIN"), |ui| {
+            ui.label(egui::RichText::new(tf("輸入「{name}」螢幕上顯示的 4 位數 PIN", &[("name", &name)])).size(14.5).color(p.muted));
+            ui.add_space(10.0);
+            let r = ui.add(egui::TextEdit::singleline(pin).desired_width(120.0).font(crate::theme::bold(24.0)).char_limit(4).margin(egui::Margin::symmetric(12, 8)));
             r.request_focus();
-            ui.horizontal(|ui| {
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button(t("配對")).clicked() || enter {
-                    let _ = reply.try_send(Some(self.pin_input.trim().to_string()));
-                }
-                if ui.button(t("取消")).clicked() {
-                    let _ = reply.try_send(None);
-                }
-            });
+            if wrong {
+                ui.label(egui::RichText::new(t("剛剛的 PIN 不對")).size(13.5).color(p.danger));
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let (ok, cancel) = views::dialog_buttons(ui, t("配對"), t("取消"), false);
+            (ok || enter, cancel)
         });
+        if ok {
+            let _ = reply.try_send(Some(self.pin_input.trim().to_string()));
+        } else if cancel {
+            let _ = reply.try_send(None);
+        }
     }
 
     // ---------- Viewer ----------
 
     fn viewer_ui(&mut self, ctx: &egui::Context) {
+        let p = pal(ctx);
         let Some(v) = &self.viewer else {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading(t("接收"));
-                ui.colored_label(egui::Color32::RED, self.viewer_err.clone().unwrap_or_default());
-                if ui.button(t("重試")).clicked() {
-                    self.start_viewer();
-                }
+            let mut out = views::StandbyOut::default();
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.bg)).show(ctx, |ui| {
+                out = views::standby(
+                    ui,
+                    views::Standby {
+                        logo: &self.logo_big,
+                        name: &self.settings.device_name,
+                        ips: &[],
+                        phase: StandbyPhase::Idle,
+                        pin: None,
+                        airplay_on: false,
+                        airplay: (p.faint, String::new(), None),
+                        fullscreen: self.fullscreen,
+                        error: Some(self.viewer_err.as_deref().unwrap_or("")),
+                    },
+                );
             });
+            if out.retry {
+                self.start_viewer();
+            }
             return;
         };
         let shared = v.shared.clone();
@@ -466,73 +490,107 @@ impl ZapApp {
         if !has_video {
             self.texture = None;
         }
-        let overlay = g.overlay.clone().filter(|(_, t)| t.elapsed() < Duration::from_secs(3));
+        let just_started = g.overlay.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(3));
         let stats = g.stats.clone();
         let pending = g.pending_confirm.clone();
-        let pairing_pin = g.pairing_pin.clone();
-        let airplay_pin = g.airplay_pin.clone();
+        let pin = g.pairing_pin.clone().or_else(|| g.airplay_pin.clone());
         let airplay_status = g.airplay_status.clone();
         let meta = g.airplay_meta.clone();
-        let active_name = g.active.as_ref().map(|a| a.name.clone());
-        let listen = g.listen.clone();
+        let active_name = g.active.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+        let ips: Vec<String> = g.listen.iter().map(|a| a.ip().to_string()).collect();
         drop(g);
 
-        let frame = egui::Frame::NONE.fill(crate::theme::BG);
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        let failed_prefix = tf("AirPlay 無法啟動：{e}", &[("e", &"")]);
+        let airplay = if !self.settings.airplay_enabled || airplay_status == t("AirPlay 未啟用") {
+            (p.faint, t("AirPlay 未開啟").to_string(), None)
+        } else if airplay_status.starts_with(&failed_prefix) {
+            (p.danger, t("AirPlay 無法啟動").to_string(), Some(airplay_status.clone()))
+        } else if airplay_status == t("AirPlay 等待連線") || airplay_status.is_empty() {
+            (p.ok, t("AirPlay 可接收").to_string(), None)
+        } else {
+            (p.ok, airplay_status.clone(), None)
+        };
+
+        let mut standby_out = views::StandbyOut::default();
+        let mut play_out = views::PlayingOut::default();
+        let bg = if has_video { egui::Color32::BLACK } else { p.bg };
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ctx, |ui| {
             let rect = ui.max_rect();
             let resp = ui.interact(rect, ui.id().with("video"), egui::Sense::click());
             if resp.double_clicked() {
-                self.set_fullscreen(ctx, !self.fullscreen);
+                standby_out.fullscreen = true;
             }
-            if !has_video {
-                crate::theme::standby_bg(ui.painter(), rect);
-            }
-            if let (true, Some(t)) = (has_video, &self.texture) {
-                let [w, h] = t.size();
+            if let (true, Some(tex)) = (has_video, &self.texture) {
+                let [w, h] = tex.size();
                 let r = letterbox(w as u32, h as u32, rect.width(), rect.height());
                 let dst = egui::Rect::from_min_size(rect.min + egui::vec2(r.x, r.y), egui::vec2(r.w, r.h));
-                ui.painter().image(t.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-            } else {
-                self.standby(ctx, ui, rect, display, &listen, active_name.clone(), &meta, pairing_pin.as_ref().or(airplay_pin.as_ref()), &airplay_status);
-            }
-            if let Some((name, _)) = &overlay {
-                ui.painter().text(rect.left_top() + egui::vec2(20.0, 20.0), egui::Align2::LEFT_TOP, tf("來自 {name}", &[("name", name)]), egui::FontId::proportional(22.0), egui::Color32::WHITE);
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
-            if self.settings.show_stats && has_video {
-                let txt = format!(
-                    "{} {}x{}  {:.0} fps  {} kbps  {} {:.1}%\n{} {}  {} {}",
-                    stats.codec,
-                    stats.width,
-                    stats.height,
-                    stats.fps,
-                    stats.kbps,
-                    t("丟包"),
-                    stats.loss_pct,
-                    t("延遲"),
-                    stats.latency_ms.map(|v| format!("{v:.1} ms")).unwrap_or("-".into()),
-                    t("音畫差"),
-                    stats.drift_ms.map(|v| format!("{v:+.1} ms")).unwrap_or("-".into())
+                ui.painter().image(tex.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                let moved = ui.input(|i| i.pointer.time_since_last_movement() < 2.5 && i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
+                let stats_text = self.settings.show_stats.then(|| {
+                    format!(
+                        "{} {}x{}  {:.0} fps  {} kbps\n{} {:.1}%  {} {}  {} {}",
+                        stats.codec,
+                        stats.width,
+                        stats.height,
+                        stats.fps,
+                        stats.kbps,
+                        t("掉包"),
+                        stats.loss_pct,
+                        t("延遲"),
+                        stats.latency_ms.map(|v| format!("{v:.1} ms")).unwrap_or("-".into()),
+                        t("音畫差"),
+                        stats.drift_ms.map(|v| format!("{v:+.1} ms")).unwrap_or("-".into())
+                    )
+                });
+                play_out = views::playing_overlay(
+                    ui,
+                    rect,
+                    views::Playing { from: &active_name, height: stats.height, fps: stats.fps, show_controls: moved || just_started, fullscreen: self.fullscreen, stats: stats_text },
                 );
-                ui.painter().text(rect.right_top() + egui::vec2(-12.0, 12.0), egui::Align2::RIGHT_TOP, txt, egui::FontId::monospace(14.0), egui::Color32::from_rgb(120, 255, 120));
+            } else {
+                let phase = match display {
+                    DisplayState::Idle => StandbyPhase::Idle,
+                    DisplayState::AudioPlaying => StandbyPhase::Audio { from: active_name.clone(), title: meta.0.clone(), artist: meta.1.clone() },
+                    DisplayState::Casting => StandbyPhase::Starting(active_name.clone()),
+                };
+                standby_out = views::standby(
+                    ui,
+                    views::Standby {
+                        logo: &self.logo_big,
+                        name: &self.settings.device_name,
+                        ips: &ips,
+                        phase,
+                        pin: pin.as_deref(),
+                        airplay_on: self.settings.airplay_enabled,
+                        airplay: airplay.clone(),
+                        fullscreen: self.fullscreen,
+                        error: None,
+                    },
+                );
             }
         });
+        if standby_out.fullscreen || play_out.fullscreen {
+            self.set_fullscreen(ctx, !self.fullscreen);
+        }
+        if standby_out.pin_settings {
+            self.show_settings = true;
+            self.settings_tab = 1;
+        }
+        if play_out.end {
+            if let Some(v) = &self.viewer {
+                v.end_active();
+            }
+        }
         if let Some(src) = pending {
-            egui::Window::new(t("要接受投屏嗎？")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(tf("「{name}」想投到這台", &[("name", &src.name)]));
-                ui.horizontal(|ui| {
-                    if ui.button(t("接受")).clicked() {
-                        if let Some(v) = &self.viewer {
-                            v.answer_confirm(src.id, true);
-                        }
-                    }
-                    if ui.button(t("拒絕")).clicked() {
-                        if let Some(v) = &self.viewer {
-                            v.answer_confirm(src.id, false);
-                        }
-                    }
-                });
+            let (accept, decline) = views::dialog(ctx, "confirm", t("要接受投影嗎？"), |ui| {
+                ui.label(egui::RichText::new(tf("「{name}」想投影到這台", &[("name", &src.name)])).size(14.5).color(p.muted));
+                views::dialog_buttons(ui, t("接受"), t("拒絕"), false)
             });
+            if accept || decline {
+                if let Some(v) = &self.viewer {
+                    v.answer_confirm(src.id, accept);
+                }
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.fullscreen {
             self.set_fullscreen(ctx, false);
@@ -544,110 +602,6 @@ impl ZapApp {
         ctx.request_repaint();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// UxPlay is missing: one-click install where a package manager has it, steps otherwise.
-    fn uxplay_guide(&mut self, ui: &mut egui::Ui) {
-        use crate::uxplay_setup::{command_text, install_command, start_install, InstallState, GUIDE_URL};
-        let state = self.uxplay_install.lock().unwrap().clone();
-        match install_command() {
-            Some(cmd) => {
-                ui.small(tf("會執行：{cmd}", &[("cmd", &command_text(&cmd))]));
-                match &state {
-                    InstallState::Running => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(t("正在安裝 UxPlay…"));
-                        });
-                    }
-                    _ => {
-                        if ui.button(t("自動安裝 UxPlay")).clicked() {
-                            start_install(cmd, self.uxplay_install.clone(), ui.ctx().clone());
-                        }
-                    }
-                }
-            }
-            None => {
-                ui.small(t("Windows 版 UxPlay 要自己編譯，並需要 Apple 的 Bonjour 和 GStreamer。照 UxPlay 說明文件的 Windows 章節做完後，把 uxplay.exe 放在 ZapCast 同一個資料夾。"));
-            }
-        }
-        match &state {
-            InstallState::Done(Ok(())) => {
-                ui.colored_label(egui::Color32::from_rgb(80, 180, 110), t("UxPlay 安裝完成"));
-            }
-            InstallState::Done(Err(e)) => {
-                ui.colored_label(egui::Color32::from_rgb(230, 90, 80), tf("安裝失敗：{err}", &[("err", e)]));
-            }
-            _ => {}
-        }
-        ui.hyperlink_to(t("打開 UxPlay 說明文件"), GUIDE_URL);
-    }
-
-    fn standby(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, rect: egui::Rect, display: DisplayState, listen: &[SocketAddr], active: Option<String>, meta: &(Option<String>, Option<String>), pin: Option<&String>, airplay: &str) {
-        use crate::theme::*;
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Center)));
-        let ui = &mut child;
-        ui.add_space(rect.height() * 0.22);
-        ui.label(egui::RichText::new("⚡").size(46.0).color(ACCENT));
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(&self.settings.device_name).size(46.0).strong());
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let ips: Vec<String> = listen.iter().map(|a| a.ip().to_string()).collect();
-            let w = ips.iter().map(|s| s.len() as f32 * 8.0 + 34.0).sum::<f32>();
-            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-            for ip in ips {
-                chip(ui, &ip, MUTED);
-            }
-        });
-        ui.add_space(28.0);
-        match display {
-            DisplayState::Idle => {
-                ui.label(egui::RichText::new(t("等待投屏")).size(22.0).color(TEXT));
-                ui.label(egui::RichText::new(t("在另一台電腦開 ZapCast，選這台就能投過來")).size(14.0).color(MUTED));
-            }
-            DisplayState::AudioPlaying => {
-                ui.label(egui::RichText::new(tf("♪  {name} 正在播放", &[("name", &active.clone().unwrap_or_default())])).size(20.0).color(OK));
-                if let Some(t) = &meta.0 {
-                    ui.label(egui::RichText::new(t).size(30.0).strong());
-                }
-                if let Some(a) = &meta.1 {
-                    ui.label(egui::RichText::new(a).size(17.0).color(MUTED));
-                }
-            }
-            DisplayState::Casting => {
-                ui.label(egui::RichText::new(tf("{name} 投屏中", &[("name", &active.clone().unwrap_or_default())])).size(22.0).color(OK));
-            }
-        }
-        if let Some(p) = pin {
-            ui.add_space(26.0);
-            ui.label(egui::RichText::new(t("配對 PIN")).size(14.0).color(MUTED));
-            ui.horizontal(|ui| {
-                let n = p.chars().count() as f32;
-                ui.add_space(((ui.available_width() - n * 66.0) / 2.0).max(0.0));
-                for ch in p.chars() {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(56.0, 70.0), egui::Sense::hover());
-                    ui.painter().rect(r, egui::CornerRadius::same(12), SURFACE, egui::Stroke::new(1.5_f32, ACCENT), egui::StrokeKind::Inside);
-                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(38.0), TEXT);
-                }
-            });
-        }
-        if !self.fullscreen {
-            let bottom = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 84.0), rect.right_bottom());
-            let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bottom).layout(egui::Layout::top_down(egui::Align::Center)));
-            b.label(egui::RichText::new(airplay).size(12.5).color(MUTED));
-            b.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 330.0) / 2.0).max(0.0));
-                if ui.button(t("⛶ 全螢幕")).clicked() {
-                    self.set_fullscreen(ctx, true);
-                }
-                if ui.button(t("⚙ 設定")).clicked() {
-                    self.show_settings = true;
-                }
-                ui.label(egui::RichText::new(t("雙擊或 F11 也能切換")).size(12.5).color(MUTED));
-            });
-        }
-    }
-
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         self.fullscreen = on;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
@@ -656,175 +610,75 @@ impl ZapApp {
     // ---------- Settings ----------
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
-        if !self.show_settings {
-            return;
-        }
-        let mut open = true;
-        let mut restart = false;
-        let mut changed = false;
-        egui::Window::new(t("設定")).open(&mut open).collapsible(false).default_width(520.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
-            if let Some(i) = crate::theme::segmented(ui, &[t("一般"), t("接收"), t("投出去"), t("網路"), t("信任")], self.settings_tab) {
-                self.settings_tab = i;
-            }
-            ui.add_space(8.0);
-            let tab = self.settings_tab;
-            egui::ScrollArea::vertical().max_height(520.0).auto_shrink([false, true]).show(ui, |ui| {
-                if tab == 0 {
-                ui.horizontal(|ui| {
-                    ui.label(t("語言"));
-                    let cur = self.settings.language.clone();
-                    let name = |c: &Option<String>| match c.as_deref() {
-                        Some("zh-TW") => "繁體中文（台灣）",
-                        Some("zh-CN") => "简体中文",
-                        Some("en") => "English",
-                        _ => t("跟隨系統"),
-                    };
-                    egui::ComboBox::from_id_salt("lang").selected_text(name(&cur)).show_ui(ui, |ui| {
-                        for opt in [None, Some("zh-TW".to_string()), Some("zh-CN".to_string()), Some("en".to_string())] {
-                            let label = name(&opt);
-                            ui.selectable_value(&mut self.settings.language, opt, label);
-                        }
-                    });
-                    if cur != self.settings.language {
-                        crate::i18n::set(self.settings.language.as_deref().and_then(crate::i18n::Lang::from_code).unwrap_or_else(crate::i18n::Lang::system));
-                        changed = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t("裝置名稱"));
-                    restart |= ui.text_edit_singleline(&mut self.settings.device_name).lost_focus();
-                });
-                changed |= ui.checkbox(&mut self.settings.keep_awake_standby, t("待機時螢幕保持開啟")).changed();
-                changed |= ui.checkbox(&mut self.settings.allow_tearing, t("不等垂直同步（更低延遲，可能畫面撕裂；重開生效）")).changed();
-                changed |= ui.checkbox(&mut self.settings.show_stats, t("顯示延遲、碼率、fps")).changed();
-                }
-                if tab == 1 {
-                changed |= ui.checkbox(&mut self.settings.confirm_required, t("有人投過來時先問我")).changed();
-                ui.horizontal(|ui| {
-                    ui.label("PIN");
-                    let before = self.settings.pin_mode;
-                    ui.radio_value(&mut self.settings.pin_mode, PinMode::Off, t("關閉"));
-                    ui.radio_value(&mut self.settings.pin_mode, PinMode::Fixed, t("固定"));
-                    ui.radio_value(&mut self.settings.pin_mode, PinMode::Random, t("每次隨機"));
-                    restart |= before != self.settings.pin_mode;
-                });
-                if self.settings.pin_mode == PinMode::Fixed {
-                    ui.horizontal(|ui| {
-                        ui.label(t("固定 PIN（4 位數字）"));
-                        restart |= ui.add(egui::TextEdit::singleline(&mut self.settings.fixed_pin).desired_width(60.0)).lost_focus();
-                        if self.settings.effective_fixed_pin().is_none() {
-                            ui.colored_label(egui::Color32::RED, t("要 4 位數字，否則視同關閉"));
-                        }
-                    });
-                }
-                ui.small(t("PIN 同時用在電腦投屏和 iPhone AirPlay。"));
-                restart |= ui.checkbox(&mut self.settings.airplay_enabled, t("接收 AirPlay（iPhone / iPad / Mac）")).changed();
-                if self.settings.airplay_enabled {
-                    let found = self.settings.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay);
-                    match &found {
-                        Some(p) => ui.small(format!("UxPlay：{}", p.display())),
-                        None => ui.colored_label(egui::Color32::from_rgb(230, 160, 40), t("找不到 UxPlay。請把 uxplay.exe 放在 ZapCast 同一個資料夾，或加到 PATH。")),
-                    };
-                    if found.is_none() {
-                        self.uxplay_guide(ui);
-                    }
-                    ui.small(t("電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。"));
-                }
-                }
-                if tab == 2 {
-                changed |= ui.checkbox(&mut self.settings.show_cursor, t("顯示滑鼠游標")).changed();
-                changed |= ui.checkbox(&mut self.settings.allow_hardware_encoding, t("使用顯示卡硬體編碼（NVIDIA / AMD / Intel）")).changed();
-                }
-                if tab == 3 {
-                ui.small(t("搜尋和接收只用勾選的網卡。電腦開 Wi‑Fi 熱點時，熱點那張（常叫「區域連線* 數字」）也要勾。"));
-                let before = self.settings.nic.clone();
-                let mut auto = self.settings.nic == NicChoice::Auto;
-                if ui.checkbox(&mut auto, t("自動（全部實體網卡，略過 VPN 和虛擬網卡）")).changed() {
-                    self.settings.nic = if auto { NicChoice::Auto } else { NicChoice::Many(zapcast_net::selected_interfaces(&NicChoice::Auto).into_iter().map(|i| i.name).collect()) };
-                }
-                if !auto {
-                    let mut names: Vec<String> = match &self.settings.nic {
-                        NicChoice::Many(v) => v.clone(),
-                        NicChoice::Single(n) => vec![n.clone()],
-                        _ => vec![],
-                    };
-                    let mut seen = std::collections::BTreeSet::new();
-                    for i in zapcast_net::interfaces().into_iter().filter(|i| i.ip.is_ipv4() && !i.is_loopback) {
-                        if !seen.insert(i.name.clone()) {
-                            continue;
-                        }
-                        let mut on = names.contains(&i.name);
-                        if ui.checkbox(&mut on, format!("{}（{}）", i.name, i.ip)).changed() {
-                            if on {
-                                names.push(i.name.clone());
-                            } else {
-                                names.retain(|n| n != &i.name);
-                            }
-                        }
-                    }
-                    self.settings.nic = NicChoice::Many(names);
-                }
-                if before != self.settings.nic {
-                    restart = true;
-                    changed = true;
-                }
-                ui.add_space(8.0);
-                ui.collapsing(t("找不到裝置？"), |ui| {
-                    ui.label(t("Windows 第一次開 ZapCast 會問要不要允許網路存取，私人網路要打勾。沒跳出來或按錯的話，到「Windows 安全性 → 防火牆與網路保護 → 允許應用程式通過防火牆」把 ZapCast 勾起來。"));
-                    ui.label(t("兩台要在同一個網段。電腦開 Wi‑Fi 熱點時，把熱點那張網卡也勾起來。公司或飯店網路常會擋裝置互相發現，這時可以直接輸入對方 IP。"));
-                });
-                }
-                if tab == 4 {
-                ui.label(t("投到這台的電腦（接收端記住的）"));
-                let mut revoke = None;
-                for (id, p) in &self.settings.trusted_publishers.peers {
-                    ui.horizontal(|ui| {
-                        ui.label(&p.name);
-                        if ui.small_button(t("撤銷")).clicked() {
-                            revoke = Some(id.clone());
-                        }
-                    });
-                }
-                if let Some(id) = revoke {
-                    self.settings.trusted_publishers.revoke(&id);
-                    changed = true;
-                    if let Some(v) = &self.viewer {
-                        v.update(self.settings.confirm_required, self.settings.trusted_publishers.clone());
-                    }
-                }
-                ui.label(t("配對過的接收端（投出去時記住的）"));
-                let mut revoke = None;
-                for (id, p) in &self.settings.paired_viewers.peers {
-                    ui.horizontal(|ui| {
-                        ui.label(&p.name);
-                        if ui.small_button(t("忘記")).clicked() {
-                            revoke = Some(id.clone());
-                        }
-                    });
-                }
-                if let Some(id) = revoke {
-                    self.settings.paired_viewers.revoke(&id);
-                    changed = true;
-                }
-                if ui.small_button(t("清除 iPhone 的 AirPlay 配對紀錄")).clicked() {
-                    let _ = std::fs::remove_file(crate::settings::config_dir().join("uxplay-register.txt"));
-                    restart = true;
-                }
-                }
-            });
+        let p = pal(ctx);
+        let env = crate::settings_page::Env {
+            nics: {
+                let mut seen = std::collections::BTreeSet::new();
+                zapcast_net::interfaces().into_iter().filter(|i| i.ip.is_ipv4() && !i.is_loopback).filter(|i| seen.insert(i.name.clone())).map(|i| (i.name.clone(), i.ip.to_string())).collect()
+            },
+            auto_nics: zapcast_net::selected_interfaces(&zapcast_core::nic::NicChoice::Auto).into_iter().map(|i| i.name).collect(),
+            uxplay: self.settings.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay).map(|p| p.display().to_string()),
+            uxplay_install: self.uxplay_install.clone(),
+        };
+        let mut out = crate::settings_page::Out::default();
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 8 });
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            out = crate::settings_page::page(ui, &mut self.settings, &mut self.settings_tab, &env);
         });
-        if !open {
-            self.show_settings = false;
-            restart = restart || changed;
+        if out.language {
+            crate::i18n::set(lang_of(&self.settings));
+            crate::theme::install_fonts(ctx, crate::i18n::current() == crate::i18n::Lang::ZhCn);
         }
-        if changed || restart {
+        if out.appearance {
+            crate::theme::apply(ctx, self.settings.appearance.as_deref());
+        }
+        if out.clear_airplay_pairing {
+            let _ = std::fs::remove_file(crate::settings::config_dir().join("uxplay-register.txt"));
+        }
+        if out.changed || out.restart {
             self.settings.save();
             if let Some(v) = &self.viewer {
                 v.update(self.settings.confirm_required, self.settings.trusted_publishers.clone());
             }
         }
-        if restart && self.settings.mode == Mode::Viewer && !self.show_settings {
+        self.pending_restart |= out.restart;
+    }
+
+    /// Leave the settings page, restarting the receiver if a setting needs it.
+    fn close_settings(&mut self) {
+        self.show_settings = false;
+        if std::mem::take(&mut self.pending_restart) && self.settings.mode == Mode::Viewer {
             self.start_viewer();
+        }
+    }
+
+    fn title_status(&self, ctx: &egui::Context) -> Option<(egui::Color32, String)> {
+        let p = pal(ctx);
+        if self.show_settings {
+            return None;
+        }
+        match self.settings.mode {
+            Mode::Publisher => match self.cast_phase() {
+                Some(CastPhase::Casting) => {
+                    let name = self.cast.as_ref().map(|c| c.viewer_name.clone()).unwrap_or_default();
+                    let time = self.cast_started.map(|s| views::clock(s.elapsed())).unwrap_or_default();
+                    Some((p.ok, format!("{} · {} · {}", t("投影中"), name, time)))
+                }
+                Some(CastPhase::WaitingPin) => Some((p.warn, t("等你輸入 PIN").to_string())),
+                Some(CastPhase::WaitingAccept) => Some((p.warn, t("等對方接受…").to_string())),
+                Some(CastPhase::Connecting(_)) => Some((p.warn, t("連線中…").to_string())),
+                None => Some((p.faint, tf("這台：{name}", &[("name", &self.settings.device_name)]))),
+            },
+            Mode::Viewer => {
+                let Some(v) = &self.viewer else { return Some((p.danger, t("接收端沒有啟動").to_string())) };
+                let g = v.shared.lock().unwrap();
+                let name = g.active.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+                Some(match g.display.unwrap_or(DisplayState::Idle) {
+                    DisplayState::Idle => (p.ok, t("等待投影").to_string()),
+                    DisplayState::AudioPlaying => (p.ok, tf("{name} 正在播放", &[("name", &name)])),
+                    DisplayState::Casting => (p.ok, tf("{name} 投影中", &[("name", &name)])),
+                })
+            }
         }
     }
 }
@@ -832,39 +686,44 @@ impl ZapApp {
 impl eframe::App for ZapApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.fullscreen {
-            use crate::theme::*;
-            egui::TopBottomPanel::top("mode")
-                .frame(egui::Frame::new().fill(SURFACE).inner_margin(egui::Margin::symmetric(20, 10)).stroke(egui::Stroke::new(1.0_f32, BORDER)))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("⚡").size(22.0).color(ACCENT));
-                        ui.label(egui::RichText::new("ZapCast").size(19.0).strong());
-                        ui.label(egui::RichText::new(t("瞬投")).size(15.0).color(MUTED));
-                        ui.add_space(24.0);
-                        let cur = if self.settings.mode == Mode::Publisher { 0 } else { 1 };
-                        if let Some(i) = segmented(ui, &[t("投出去"), t("接收")], cur) {
-                            self.settings.mode = if i == 0 { Mode::Publisher } else { Mode::Viewer };
-                            self.settings.save();
-                            self.enter_mode();
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new(t("⚙ 設定")).size(14.5))).clicked() {
-                                self.show_settings = !self.show_settings;
-                            }
-                            ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(MUTED));
-                        });
-                    });
-                });
+            let bar = views::TitleBar {
+                logo: &self.logo,
+                mode: (!self.show_settings).then_some(if self.settings.mode == Mode::Publisher { 0 } else { 1 }),
+                status: self.title_status(ctx),
+                settings_open: self.show_settings,
+                chrome: self.chrome,
+            };
+            let out = views::title_bar(ctx, bar);
+            if out.toggle_settings {
+                if self.show_settings {
+                    self.close_settings();
+                } else {
+                    self.show_settings = true;
+                }
+            }
+            if let Some(i) = out.mode {
+                let mode = if i == 0 { Mode::Publisher } else { Mode::Viewer };
+                if self.show_settings {
+                    self.close_settings();
+                }
+                if mode != self.settings.mode {
+                    self.settings.mode = mode;
+                    self.settings.save();
+                    self.enter_mode();
+                }
+            }
+            if self.chrome == Chrome::Custom {
+                views::resize_edges(ctx);
+            }
         }
         if let Some(n) = self.notice.clone() {
-            egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(n);
-                    if ui.small_button(t("收起")).clicked() {
-                        self.notice = None;
-                    }
-                });
-            });
+            if views::notice_bar(ctx, &n) {
+                self.notice = None;
+            }
+        }
+        if self.show_settings && !self.fullscreen {
+            self.settings_ui(ctx);
+            return;
         }
         match self.settings.mode {
             Mode::Publisher => {
@@ -873,6 +732,5 @@ impl eframe::App for ZapApp {
             }
             Mode::Viewer => self.viewer_ui(ctx),
         }
-        self.settings_ui(ctx);
     }
 }

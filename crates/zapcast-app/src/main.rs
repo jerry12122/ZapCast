@@ -26,10 +26,26 @@ fn main() -> eframe::Result {
     }
     settings.save();
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_title("ZapCast 瞬投").with_inner_size([960.0, 600.0])
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/zapcast-256.png")).unwrap_or_default()),
+        viewport: viewport(),
         vsync: !settings.allow_tearing,
         ..Default::default()
     };
     eframe::run_native("ZapCast", options, Box::new(move |cc| Ok(Box::new(zapcast_app::ui::ZapApp::new(cc, settings)))))
+}
+
+/// Window setup: our own title bar on Windows, macOS keeps its traffic lights
+/// over our bar, Linux keeps the system frame.
+fn viewport() -> eframe::egui::ViewportBuilder {
+    let vp = eframe::egui::ViewportBuilder::default()
+        .with_title("ZapCast")
+        .with_inner_size([960.0, 600.0])
+        .with_min_inner_size([760.0, 520.0])
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/zapcast-256.png")).unwrap_or_default());
+    if cfg!(target_os = "windows") {
+        vp.with_decorations(false)
+    } else if cfg!(target_os = "macos") {
+        vp.with_fullsize_content_view(true).with_title_shown(false).with_titlebar_shown(false)
+    } else {
+        vp
+    }
 }

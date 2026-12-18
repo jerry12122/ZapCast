@@ -129,10 +129,40 @@ mod tests {
     #[test]
     fn translate_and_fill() {
         set(Lang::En);
-        assert_eq!(tf("投屏到 {name}", &[("name", &"TV")]), "Cast to TV");
+        assert_eq!(tf("投影到 {name}", &[("name", &"TV")]), "Cast to TV");
         set(Lang::ZhCn);
         assert_eq!(t("設定"), "设置");
         set(Lang::ZhTw);
         assert_eq!(t("設定"), "設定");
+    }
+
+    /// Every string literal passed to `t` or `tf` in this crate has a row, so no
+    /// screen silently falls back to Traditional Chinese.
+    #[test]
+    fn every_ui_string_has_a_row() {
+        let keys: std::collections::HashSet<&str> = include_str!("i18n.tsv").lines().filter_map(|l| l.split('\t').next()).collect();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            for call in ["t(\"", "tf(\""] {
+                for (at, _) in src.match_indices(call) {
+                    let before = src[..at].chars().next_back();
+                    if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let rest = &src[at + call.len()..];
+                    let key = &rest[..rest.find('"').unwrap()];
+                    if !keys.contains(key) {
+                        missing.push(format!("{}: {key}", path.file_name().unwrap().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "rows missing from i18n.tsv:\n{}", missing.join("\n"));
     }
 }

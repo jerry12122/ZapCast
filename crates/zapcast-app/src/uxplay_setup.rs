@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 /// UxPlay's official project page, which has the build guide for each platform.
 pub const GUIDE_URL: &str = "https://github.com/FDH2/UxPlay";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum InstallState {
+    #[default]
     Idle,
     Running,
     Done(Result<(), String>),
