@@ -23,7 +23,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config clang \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libavdevice-dev libavfilter-dev \
-            libasound2-dev libxkbcommon-dev libwayland-dev
+            libasound2-dev libxkbcommon-dev libwayland-dev libpipewire-0.3-dev libpulse-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
@@ -47,6 +47,42 @@ jobs:
         with:
           name: ffmpeg-slim-win64
           path: ffmpeg-slim/bin/*.dll
+
+  # Screen and system-audio capture against real servers: Xvfb, PulseAudio, PipeWire.
+  capture-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries and test servers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config clang \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libavdevice-dev libavfilter-dev \
+            libasound2-dev libxkbcommon-dev libwayland-dev libpipewire-0.3-dev libpulse-dev \
+            xvfb xauth pulseaudio pulseaudio-utils pipewire pipewire-bin \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-pipewire
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ci/capture-linux-test.sh
+
+  # ScreenCaptureKit capture and system audio only build on macOS.
+  # (macos-14 is refused for this account: "configuration 'macos-14-arm64-us-xl' is not supported".)
+  capture-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: FFmpeg 8 (ffmpeg-next 8 doesn't build against Homebrew's current FFmpeg)
+        run: |
+          brew install ffmpeg@8 pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix ffmpeg@8)/lib/pkgconfig" >> $GITHUB_ENV
+      - name: Xcode 26 (screencapturekit's Metal bridge needs the macOS 26 SDK)
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p zapcast-media --lib
+      - run: cargo build --locked -p zapcast-app
 
   windows:
     needs: ffmpeg-slim

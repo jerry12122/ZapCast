@@ -325,7 +325,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                                 break;
                             }
                             Message::Stop => {
-                                let _ = ev_tx.send(Ctrl::End(t("對方結束了投屏").into(), None));
+                                let _ = ev_tx.send(Ctrl::End(t("對方結束了投影").into(), None));
                                 break;
                             }
                             _ => {}

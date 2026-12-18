@@ -1,0 +1,36 @@
+# 畫面和系統聲音擷取
+
+Windows、macOS、Linux 共用一個擷取介面（`crates/zapcast-media/src/capture/`、`loopback.rs`）。每個平台都交出 CPU 上的 BGRA 畫面和 48 kHz 立體聲 10 ms 音訊，編碼器和 `publisher.rs` 不用分平台。
+
+| 平台 | 畫面 | 怎麼選來源 | 系統聲音 |
+|---|---|---|---|
+| Windows 10 1903+ | Windows.Graphics.Capture | ZapCast 列出螢幕和視窗 | WASAPI loopback（預設輸出） |
+| macOS 12.3+ | ScreenCaptureKit | ZapCast 列出螢幕和視窗 | ScreenCaptureKit 系統聲音（macOS 13+），不含 ZapCast 自己的聲音 |
+| Linux Wayland | xdg-desktop-portal ScreenCast + PipeWire | 桌面自己的系統對話框 | 預設輸出的 monitor（`@DEFAULT_MONITOR@`，PulseAudio 和 PipeWire 都適用） |
+| Linux X11 | MIT-SHM `GetImage`（RandR 列螢幕） | ZapCast 列出螢幕和視窗 | 同上 |
+
+系統聲音一律錄「電腦正在播的聲音」，不會再錄麥克風（之前 Mac 和 Linux 錄的是預設輸入裝置）。
+
+Linux 預設看 `WAYLAND_DISPLAY` 選 Wayland，否則用 X11；可以用環境變數 `ZAPCAST_CAPTURE=portal` 或 `ZAPCAST_CAPTURE=x11` 強制指定。
+
+## 在 Mac 上建置
+
+要 Xcode 26（macOS 26 SDK），因為 screencapturekit 的 Metal 橋接程式用到新 API；執行時只要 macOS 12.3 以上。FFmpeg 用 Homebrew 的 `ffmpeg@8`（`ffmpeg-next` 8 還不支援 Homebrew 目前的 FFmpeg）。
+
+## 權限
+
+- **macOS**：第一次投影時系統會問「螢幕與系統錄音」權限。允許後要重新開啟 ZapCast。還沒允許時來源清單只顯示一個「需要螢幕錄製權限」的螢幕。沒有簽章的版本每次更新後可能要重新允許。
+- **Linux Wayland**：每次開始投影都會跳出桌面的分享對話框（還沒記住上次的選擇）。
+- **Windows、Linux X11**：不需要權限。
+
+## 測過什麼
+
+- **Linux（雲端機器，CI 每次跑）**：`ci/capture-linux-test.sh` 在 Xvfb 上擷取 X11 螢幕；在 PulseAudio 播一段音，確認錄到的是輸出的聲音而不是（設成靜音的）麥克風；在 PipeWire 開一個測試畫面來源，確認收得到畫面（Wayland 對話框選完之後交給 ZapCast 的就是這種來源）。
+- **macOS**：CI 在 macOS 14 上編譯和跑單元測試，**沒有在真的 Mac 上投影過**。
+- **沒測過、要靠實機**：Wayland 的系統對話框本身（GNOME、KDE）、真實桌面上的 X11 視窗擷取、Mac 的畫面和系統聲音、Windows 實機（行為和之前一樣）。
+
+## 已知限制
+
+- X11 視窗擷取會把蓋在視窗上面的其他視窗一起拍進去（還沒用 Composite）。
+- PipeWire 只收得到可以對應到記憶體的畫面；只給 DMA-BUF 的合成器還不支援。PipeWire 的裁切資訊先忽略。
+- 畫面都先複製到 CPU 再編碼，零拷貝的 GPU 路徑之後再做。

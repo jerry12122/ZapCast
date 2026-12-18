@@ -41,6 +41,8 @@ pub struct Settings {
     pub screen_notice_seen: bool,
     /// Viewer: let phones and browsers cast in over WebRTC (default off).
     pub web_receive_enabled: bool,
+    /// "light" or "dark"; None follows the system.
+    pub appearance: Option<String>,
 }
 
 impl Default for Settings {
@@ -67,6 +69,7 @@ impl Default for Settings {
             paired_viewers: TrustStore::default(),
             screen_notice_seen: false,
             web_receive_enabled: false,
+            appearance: None,
         }
     }
 }

@@ -1,5 +1,5 @@
-//! Audio: Opus 48 kHz stereo 10 ms frames (§4.2), system-audio capture (WASAPI loopback
-//! on Windows through cpal), and playback where audio follows video (§6).
+//! Audio: Opus 48 kHz stereo 10 ms frames (§4.2), system-audio capture (see
+//! [`crate::loopback`]), and playback where audio follows video (§6).
 use crossbeam_channel::Sender;
 use ffmpeg_next as ff;
 use std::collections::VecDeque;
@@ -179,72 +179,11 @@ impl Drop for AudioCapture {
     }
 }
 
-/// Capture what the computer is playing (Windows: loopback of the default output).
-/// Elsewhere this records the default input device.
+/// Capture what the computer is playing, never the microphone: WASAPI loopback on
+/// Windows, the default output's monitor on Linux, ScreenCaptureKit on macOS 13+.
+/// See [`crate::loopback`].
 pub fn start_capture(tx: Sender<AudioChunk>) -> anyhow::Result<AudioCapture> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    let stop = Arc::new(AtomicBool::new(false));
-    let st = stop.clone();
-    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
-    std::thread::Builder::new().name("audio-capture".into()).spawn(move || {
-        let run = || -> anyhow::Result<cpal::Stream> {
-            let host = cpal::default_host();
-            let (device, config) = if cfg!(windows) {
-                let d = host.default_output_device().ok_or_else(|| anyhow::anyhow!("no output device"))?;
-                let c = d.default_output_config()?;
-                (d, c)
-            } else {
-                let d = host.default_input_device().ok_or_else(|| anyhow::anyhow!("no input device"))?;
-                let c = d.default_input_config()?;
-                (d, c)
-            };
-            let in_rate = config.sample_rate().0;
-            let channels = config.channels() as usize;
-            let mut resampler = Resampler::new(CHANNELS);
-            let mut chunker = Chunker::new();
-            let ratio = in_rate as f64 / RATE as f64;
-            let mut stereo = Vec::new();
-            let mut resampled = Vec::new();
-            let mut handle = move |data: &[f32]| {
-                stereo.clear();
-                resampled.clear();
-                to_stereo(data, channels, &mut stereo);
-                resampler.process(&stereo, ratio, &mut resampled);
-                for c in chunker.push(&resampled, zapcast_core::now_us()) {
-                    let _ = tx.try_send(c);
-                }
-            };
-            let err = |e| log::warn!("audio capture: {e}");
-            let stream = match config.sample_format() {
-                cpal::SampleFormat::F32 => device.build_input_stream(&config.config(), move |d: &[f32], _: &cpal::InputCallbackInfo| handle(d), err, None)?,
-                cpal::SampleFormat::I16 => {
-                    let mut tmp = Vec::new();
-                    device.build_input_stream(&config.config(), move |d: &[i16], _: &cpal::InputCallbackInfo| {
-                        tmp.clear();
-                        tmp.extend(d.iter().map(|s| *s as f32 / 32768.0));
-                        handle(&tmp)
-                    }, err, None)?
-                }
-                f => anyhow::bail!("unsupported capture format {f:?}"),
-            };
-            stream.play()?;
-            Ok(stream)
-        };
-        match run() {
-            Ok(stream) => {
-                let _ = ready_tx.send(Ok(()));
-                while !st.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                drop(stream);
-            }
-            Err(e) => {
-                let _ = ready_tx.send(Err(e));
-            }
-        }
-    })?;
-    ready_rx.recv()??;
-    Ok(AudioCapture { stop })
+    Ok(AudioCapture { stop: crate::loopback::start(tx)? })
 }
 
 /// Video reference for sync: which frame is on screen and when it was shown.
