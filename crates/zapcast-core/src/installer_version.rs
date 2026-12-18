@@ -1,79 +1,58 @@
-// Numeric installer version for a SemVer release (docs/plan/auto-update.md §3).
+// Installer version for a release (docs/PACKAGING.md §2).
 //
-// MSI versions must be numeric `major.minor.build`, and Windows Installer only
-// compares those three fields (major and minor ≤ 255, build ≤ 65535). Dropping the
-// pre-release tag made every `0.1.0-alpha.N` MSI read as `0.1.0`, so a newer alpha
-// never upgraded an older one. The pre-release goes into the third field instead:
+// ZapCast uses plain Semantic Versioning, `major.minor.patch`, with no
+// pre-release tag: the MSI and zapcast.exe carry exactly the same three numbers
+// (zapcast.exe as `major.minor.patch.0`). Windows Installer only compares those
+// three fields (major and minor at most 255, patch at most 65535), so every
+// release must raise one of them to upgrade the previous one:
 //
-// build = patch × 1000 + stage × 100 + number,
-// with stage alpha = 1, beta = 2, rc = 3, release = 9 and number 1–99.
+// - patch (0.2.0 → 0.2.1): fixes only;
+// - minor (0.2.1 → 0.3.0): new features, or anything incompatible while still 0.x;
+// - major (0.x → 1.0.0): first stable release, then incompatible changes.
 //
-// | version          | installer version |
-// |------------------|-------------------|
-// | 0.1.0-alpha.2    | 0.1.102           |
-// | 0.1.0-rc.1       | 0.1.301           |
-// | 0.1.0            | 0.1.900           |
-// | 0.1.1-alpha.1    | 0.1.1101          |
+// A pre-release such as `0.1.0-alpha.2` is refused: MSI can't tell alpha.1 and
+// alpha.2 apart, which is why every alpha MSI used to read 0.1.0. Pre-1.0
+// releases are marked as pre-releases on GitHub instead.
 //
 // This file has no dependencies: `zapcast-app`'s build script `include!`s it to
-// stamp the same numbers into zapcast.exe, and CI runs the `installer_version`
-// example to get them for the MSI.
+// stamp the version into zapcast.exe, and CI runs the `installer_version`
+// example to get it for the MSI.
 
-/// `(major, minor, build)` for a version such as `0.1.0-alpha.2`.
-/// Build metadata after `+` is ignored.
+/// `(major, minor, patch)` for a version such as `0.2.0`.
+/// Build metadata after `+` is ignored; a pre-release tag is an error.
 pub fn installer_version(version: &str) -> Result<(u16, u16, u16), String> {
     let bad = |why: &str| {
         Err(format!(
             "cannot make an installer version from {version:?}: {why}"
         ))
     };
-    let core_pre = version.split('+').next().unwrap_or(version);
-    let (core, pre) = match core_pre.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (core_pre, None),
-    };
+    let core = version.split('+').next().unwrap_or(version);
+    if core.contains('-') {
+        return bad("use plain major.minor.patch with no pre-release tag (MSI can't order them)");
+    }
     let nums: Vec<&str> = core.split('.').collect();
     if nums.len() != 3 {
         return bad("expected major.minor.patch");
     }
     let num = |s: &str| -> Option<u32> {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
             return None;
         }
         s.parse().ok()
     };
     let (Some(major), Some(minor), Some(patch)) = (num(nums[0]), num(nums[1]), num(nums[2])) else {
-        return bad("major, minor and patch must be numbers");
+        return bad("major, minor and patch must be numbers without leading zeros");
     };
-    if major > 255 || minor > 255 {
-        return bad("major and minor must be at most 255");
+    if major > 255 || minor > 255 || patch > 65535 {
+        return bad("major and minor must be at most 255, patch at most 65535");
     }
-    if patch > 64 {
-        return bad("patch must be at most 64 (the build field tops out at 65535)");
-    }
-    let (stage, number) = match pre {
-        None => (9, 0),
-        Some(pre) => {
-            let Some((label, n)) = pre.split_once('.') else {
-                return bad("pre-release must look like alpha.N, beta.N or rc.N");
-            };
-            let stage = match label {
-                "alpha" => 1,
-                "beta" => 2,
-                "rc" => 3,
-                _ => return bad("pre-release must be alpha, beta or rc"),
-            };
-            match num(n) {
-                Some(n @ 1..=99) => (stage, n),
-                _ => return bad("pre-release number must be 1 to 99"),
-            }
-        }
-    };
-    let build = patch * 1000 + stage * 100 + number;
-    Ok((major as u16, minor as u16, build as u16))
+    Ok((major as u16, minor as u16, patch as u16))
 }
 
-/// The installer version as text, e.g. `0.1.102`.
+/// The installer version as text, e.g. `0.2.0`.
 pub fn installer_version_string(version: &str) -> Result<String, String> {
     installer_version(version).map(|(a, b, c)| format!("{a}.{b}.{c}"))
 }
@@ -83,16 +62,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_table() {
+    fn same_numbers_as_the_version() {
         for (v, want) in [
-            ("0.1.0-alpha.1", "0.1.101"),
-            ("0.1.0-alpha.2", "0.1.102"),
-            ("0.1.0-beta.1", "0.1.201"),
-            ("0.1.0-rc.1", "0.1.301"),
-            ("0.1.0", "0.1.900"),
-            ("0.1.1-alpha.1", "0.1.1101"),
-            ("1.2.3-rc.12+build.5", "1.2.3312"),
-            ("255.255.64", "255.255.64900"),
+            ("0.2.0", "0.2.0"),
+            ("0.2.1", "0.2.1"),
+            ("1.0.0", "1.0.0"),
+            ("1.2.3+build.5", "1.2.3"),
+            ("255.255.65535", "255.255.65535"),
         ] {
             assert_eq!(installer_version_string(v).unwrap(), want, "{v}");
         }
@@ -100,17 +76,11 @@ mod tests {
 
     #[test]
     fn later_versions_sort_higher() {
+        // Also above every MSI built before this scheme: 0.1.0 (alpha.1, alpha.2)
+        // and 0.1.102 (develop CI builds of 2026-12-18).
         let order = [
-            "0.1.0-alpha.1",
-            "0.1.0-alpha.2",
-            "0.1.0-alpha.99",
-            "0.1.0-beta.1",
-            "0.1.0-rc.1",
-            "0.1.0",
-            "0.1.1-alpha.1",
-            "0.1.1",
-            "0.2.0-alpha.1",
-            "1.0.0",
+            "0.1.0", "0.1.102", "0.2.0", "0.2.1", "0.2.10", "0.3.0", "1.0.0", "1.0.1", "1.1.0",
+            "2.0.0",
         ];
         let v: Vec<_> = order
             .iter()
@@ -127,15 +97,16 @@ mod tests {
             "0.1",
             "0.1.0.1",
             "0.1.x",
-            "0.1.0-alpha",
-            "0.1.0-alpha.0",
-            "0.1.0-alpha.100",
-            "0.1.0-dev.1",
-            "0.1.65",
+            "0.1.0-alpha.2",
+            "0.2.0-rc.1",
+            "01.2.0",
+            "0.2.00",
             "256.0.0",
-            "0.1.0-alpha.+1",
+            "0.256.0",
+            "0.1.65536",
+            "",
         ] {
-            assert!(installer_version(v).is_err(), "{v} should be rejected");
+            assert!(installer_version(v).is_err(), "{v:?} should be rejected");
         }
     }
 
