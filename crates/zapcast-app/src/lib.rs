@@ -2,6 +2,7 @@
 pub mod power;
 pub mod publisher;
 pub mod settings;
+pub mod theme;
 pub mod ui;
 pub mod viewer;
 
