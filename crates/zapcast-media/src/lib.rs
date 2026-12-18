@@ -34,3 +34,21 @@ pub fn init() {
         ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Error);
     });
 }
+
+/// Packaging smoke test: the FFmpeg we ship has every codec ZapCast needs.
+pub fn self_check() -> Result<(), String> {
+    init();
+    use ffmpeg_next::codec::{decoder, encoder, Id};
+    for (id, name) in [(Id::H264, "H.264"), (Id::HEVC, "HEVC"), (Id::OPUS, "Opus")] {
+        if decoder::find(id).is_none() {
+            return Err(format!("no {name} decoder"));
+        }
+    }
+    if encoder::find_by_name("libopus").is_none() {
+        return Err("no libopus encoder".into());
+    }
+    if crate::encoder::available_encoders().is_empty() {
+        return Err("no video encoder".into());
+    }
+    Ok(())
+}

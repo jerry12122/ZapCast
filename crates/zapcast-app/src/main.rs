@@ -4,8 +4,13 @@ use zapcast_app::settings::{config_dir, Settings};
 fn main() -> eframe::Result {
     // Packaging smoke test: starting at all proves every DLL the exe imports is present.
     if std::env::args().any(|a| a == "--check") {
-        zapcast_media::init();
-        std::process::exit(0);
+        match zapcast_media::self_check() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2)
+            }
+        }
     }
     let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
