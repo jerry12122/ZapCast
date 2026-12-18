@@ -158,6 +158,9 @@ impl Inner {
         let cfg = self.cfg.lock().unwrap().clone();
         let ifaces = zapcast_net::selected_interfaces(&cfg.nic);
         let ips: Vec<IpAddr> = if ifaces.is_empty() { vec![IpAddr::from([127, 0, 0, 1])] } else { ifaces.iter().map(|i| i.ip).collect() };
+        // Publish the IP set before any accept loop starts: a loop whose IP isn't
+        // in the set exits at once, which left multi-adapter hosts unreachable.
+        *self.ips.lock().unwrap() = ips.iter().copied().collect();
         let mut listen = Vec::new();
         let mut port = DEFAULT_SIGNAL_PORT;
         for ip in &ips {
@@ -167,7 +170,6 @@ impl Inner {
             let me = self.clone();
             std::thread::Builder::new().name("viewer-accept".into()).spawn(move || me.accept_loop(l))?;
         }
-        *self.ips.lock().unwrap() = ips.iter().copied().collect();
         self.shared.lock().unwrap().listen = listen;
         if cfg.advertise {
             let mut adv = Advertiser::new(ifaces)?;
