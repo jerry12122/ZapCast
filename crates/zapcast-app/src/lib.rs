@@ -6,6 +6,8 @@ pub mod theme;
 pub mod i18n;
 pub mod ui;
 pub mod viewer;
+pub mod web_share;
+pub mod web_ui;
 
 /// Capabilities this build offers in `hello` / TXT (§4.1).
 pub fn local_caps() -> Vec<String> {

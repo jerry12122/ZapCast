@@ -29,6 +29,7 @@ pub struct ZapApp {
     manual_addr: String,
     send_audio: bool,
     cast: Option<CastSession>,
+    web_share: Option<crate::web_share::WebShare>,
     pin_input: String,
     pending_screen_cast: bool,
     // Viewer
@@ -81,6 +82,7 @@ impl ZapApp {
             manual_addr: String::new(),
             send_audio: true,
             cast: None,
+            web_share: None,
             pin_input: String::new(),
             pending_screen_cast: false,
             viewer: None,
@@ -97,6 +99,7 @@ impl ZapApp {
 
     fn enter_mode(&mut self) {
         self.cast = None;
+        self.web_share = None;
         self.viewer = None;
         self.browser = None;
         self.texture = None;
@@ -129,6 +132,7 @@ impl ZapApp {
             uxplay,
             advertise: true,
             play_audio: true,
+            web_receive: s.web_receive_enabled,
         };
         match Viewer::start(cfg) {
             Ok(v) => {
@@ -266,8 +270,14 @@ impl ZapApp {
                         self.start_cast();
                     }
                 }
+                if self.web_share.is_none() && ui.add_enabled(!self.sources.is_empty(), egui::Button::new(t("🌐 分享到瀏覽器"))).clicked() {
+                    self.start_web_share();
+                }
             });
         });
+        if self.web_share.as_ref().is_some_and(|w| crate::web_ui::share_window(ctx, w)) {
+            self.web_share = None;
+        }
         self.pin_dialog(ctx);
         if self.pending_screen_cast {
             egui::Window::new(t("投整個螢幕")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -317,6 +327,24 @@ impl ZapApp {
             allow_hardware: self.settings.allow_hardware_encoding,
             trusted: self.settings.paired_viewers.clone(),
         }));
+    }
+
+    fn start_web_share(&mut self) {
+        let Some(src) = self.sources.get(self.selected_source).cloned() else { return };
+        let req = crate::web_share::WebShareRequest {
+            device_name: self.settings.device_name.clone(),
+            source: src.kind,
+            source_label: src.label,
+            refresh_hz: src.refresh_hz,
+            audio: self.send_audio,
+            cursor: self.settings.show_cursor,
+            allow_hardware: self.settings.allow_hardware_encoding,
+            port: zapcast_web::WATCH_PORT,
+        };
+        match crate::web_share::WebShare::start(req) {
+            Ok(w) => self.web_share = Some(w),
+            Err(e) => self.notice = Some(tf("無法分享到瀏覽器：{e}", &[("e", &e)])),
+        }
     }
 
     fn cast_status(&mut self, ui: &mut egui::Ui) {
@@ -592,6 +620,11 @@ impl ZapApp {
                 }
             });
         }
+        if let Some(w) = self.viewer.as_ref().and_then(|v| v.shared.lock().unwrap().web.clone()) {
+            if !self.fullscreen && display == DisplayState::Idle {
+                crate::web_ui::standby_panel(ui, &w);
+            }
+        }
         if !self.fullscreen {
             let bottom = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 84.0), rect.right_bottom());
             let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bottom).layout(egui::Layout::top_down(egui::Align::Center)));
@@ -679,6 +712,10 @@ impl ZapApp {
                     });
                 }
                 ui.small(t("PIN 同時用在電腦投屏和 iPhone AirPlay。"));
+                restart |= ui.checkbox(&mut self.settings.web_receive_enabled, t("允許手機或瀏覽器投過來（螢幕或鏡頭）")).changed();
+                if self.settings.web_receive_enabled {
+                    ui.small(t("待機畫面會顯示網址和 QR 碼。固定 PIN 會當作網頁代碼。"));
+                }
                 restart |= ui.checkbox(&mut self.settings.airplay_enabled, t("接收 AirPlay（iPhone / iPad / Mac）")).changed();
                 if self.settings.airplay_enabled {
                     let found = self.settings.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay);

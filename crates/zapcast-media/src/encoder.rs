@@ -34,11 +34,13 @@ pub struct VideoEncoder {
     /// Why earlier candidates were skipped, for the log and the stats line.
     pub skipped: Vec<(String, String)>,
     force_key: bool,
+    /// Constrained baseline H.264 for browsers (zapcast-web).
+    browser: bool,
     src: ff::frame::Video,
     dst: ff::frame::Video,
 }
 
-fn options(c: &EncoderCandidate, cfg: &EncoderConfig) -> ff::Dictionary<'static> {
+fn options(c: &EncoderCandidate, cfg: &EncoderConfig, browser: bool) -> ff::Dictionary<'static> {
     let mut d = ff::Dictionary::new();
     let mut set = |k: &str, v: &str| d.set(k, v);
     match c.vendor {
@@ -79,11 +81,24 @@ fn options(c: &EncoderCandidate, cfg: &EncoderConfig) -> ff::Dictionary<'static>
             }
         }
     }
+    if browser {
+        // Every browser decodes constrained baseline, including Firefox's OpenH264.
+        let profile = match (c.vendor, c.ffmpeg_name) {
+            (Vendor::Nvidia, _) | (Vendor::Intel, _) => Some("baseline"),
+            (Vendor::Amd, _) => Some("constrained_baseline"),
+            (Vendor::Software, "libx264") => Some("baseline"),
+            (Vendor::Software, _) => Some("constrained_baseline"),
+            (Vendor::MediaFoundation, _) => None,
+        };
+        if let Some(p) = profile {
+            set("profile", p);
+        }
+    }
     let _ = cfg;
     d
 }
 
-fn open_one(c: &EncoderCandidate, cfg: &EncoderConfig) -> Result<(ff::encoder::Video, Pixel), String> {
+fn open_one(c: &EncoderCandidate, cfg: &EncoderConfig, browser: bool) -> Result<(ff::encoder::Video, Pixel), String> {
     let codec = ff::encoder::find_by_name(c.ffmpeg_name).ok_or("not built into this FFmpeg")?;
     let formats: Vec<Pixel> = codec.video().ok().and_then(|v| v.formats().map(|f| f.collect())).unwrap_or_default();
     let pix = if formats.is_empty() || formats.contains(&Pixel::NV12) { Pixel::NV12 } else if formats.contains(&Pixel::YUV420P) { Pixel::YUV420P } else { formats[0] };
@@ -106,7 +121,7 @@ fn open_one(c: &EncoderCandidate, cfg: &EncoderConfig) -> Result<(ff::encoder::V
         (*p).rc_buffer_size = (cfg.bitrate_kbps as i64 * 1000 / cfg.fps.max(1) as i64) as i32;
         (*p).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
     }
-    let opened = e.open_with(options(c, cfg)).map_err(|e| e.to_string())?;
+    let opened = e.open_with(options(c, cfg, browser)).map_err(|e| e.to_string())?;
     Ok((opened, pix))
 }
 
@@ -117,10 +132,19 @@ fn new_frame(fmt: Pixel, w: u32, h: u32) -> ff::frame::Video {
 impl VideoEncoder {
     /// Open the first encoder that works. `allow_hardware=false` forces software.
     pub fn open(cfg: EncoderConfig, viewer_hevc: bool, allow_hardware: bool) -> anyhow::Result<Self> {
+        Self::open_chain(cfg, viewer_hevc, allow_hardware, false)
+    }
+
+    /// H.264 constrained baseline for WebRTC in browsers (docs/plan/web-receiver.md §4).
+    pub fn open_for_browser(cfg: EncoderConfig, allow_hardware: bool) -> anyhow::Result<Self> {
+        Self::open_chain(cfg, false, allow_hardware, true)
+    }
+
+    fn open_chain(cfg: EncoderConfig, viewer_hevc: bool, allow_hardware: bool, browser: bool) -> anyhow::Result<Self> {
         crate::init();
         let mut skipped = Vec::new();
         for c in chain(viewer_hevc, allow_hardware) {
-            match Self::open_candidate(c, cfg) {
+            match Self::open_with(c, cfg, browser) {
                 Ok(mut me) => {
                     me.skipped = skipped;
                     log::info!("encoder: using {} ({}x{} @{} {} kbps)", c.ffmpeg_name, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps);
@@ -136,18 +160,28 @@ impl VideoEncoder {
     }
 
     pub fn open_candidate(c: EncoderCandidate, cfg: EncoderConfig) -> Result<Self, String> {
-        let (enc, pix) = open_one(&c, &cfg)?;
+        Self::open_with(c, cfg, false)
+    }
+
+    fn open_with(c: EncoderCandidate, cfg: EncoderConfig, browser: bool) -> Result<Self, String> {
+        let (enc, pix) = open_one(&c, &cfg, browser)?;
         let scaler = scaling::Context::get(Pixel::BGRA, cfg.src_width, cfg.src_height, pix, cfg.width, cfg.height, scaling::Flags::FAST_BILINEAR).map_err(|e| e.to_string())?;
         // Test one frame: some hardware encoders open fine and fail on the first frame
         // when the driver or GPU is missing.
-        let mut me = VideoEncoder { enc, scaler, pix, candidate: c, cfg, skipped: vec![], force_key: true, src: new_frame(Pixel::BGRA, cfg.src_width, cfg.src_height), dst: new_frame(pix, cfg.width, cfg.height) };
+        let mut me = VideoEncoder { enc, scaler, pix, candidate: c, cfg, skipped: vec![], force_key: true, browser, src: new_frame(Pixel::BGRA, cfg.src_width, cfg.src_height), dst: new_frame(pix, cfg.width, cfg.height) };
         let blank = VideoFrame { width: cfg.src_width, height: cfg.src_height, stride: cfg.src_width as usize * 4, data: vec![0; cfg.src_width as usize * cfg.src_height as usize * 4], pts_us: 0 };
         me.encode(&blank).map_err(|e| format!("first frame failed: {e}"))?;
         // Restart cleanly so the probe frame never reaches the viewer.
-        let (enc, _) = open_one(&c, &cfg)?;
+        let (enc, _) = open_one(&c, &cfg, browser)?;
         me.enc = enc;
         me.force_key = true;
         Ok(me)
+    }
+
+    /// Open the same encoder again with new settings (size change), keeping the
+    /// browser profile when this one has it.
+    pub fn reopen(&self, cfg: EncoderConfig) -> Result<Self, String> {
+        Self::open_with(self.candidate, cfg, self.browser)
     }
 
     pub fn codec(&self) -> VideoCodec {
@@ -173,7 +207,7 @@ impl VideoEncoder {
             }
             return Ok(());
         }
-        let (enc, _) = open_one(&self.candidate, &self.cfg).map_err(anyhow::Error::msg)?;
+        let (enc, _) = open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
         self.enc = enc;
         self.force_key = true;
         Ok(())

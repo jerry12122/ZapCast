@@ -5947,6 +5947,7 @@ dependencies = [
  "zapcast-core",
  "zapcast-media",
  "zapcast-net",
+ "zapcast-web",
 ]
 
 [[package]]

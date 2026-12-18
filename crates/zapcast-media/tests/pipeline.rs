@@ -53,6 +53,28 @@ fn fallback_chain_reaches_software_and_streams_over_udp() {
     assert!(!enc.encode(&frame(32, w, h)).unwrap().is_empty() || !enc.encode(&frame(33, w, h)).unwrap().is_empty());
 }
 
+/// Browsers get constrained-baseline H.264 in Annex B with SPS/PPS before each IDR.
+#[test]
+fn browser_encoder_is_baseline_annex_b() {
+    let (w, h) = (640, 360);
+    let cfg = EncoderConfig { src_width: w, src_height: h, width: w, height: h, fps: 30, bitrate_kbps: 2000 };
+    let mut enc = VideoEncoder::open_for_browser(cfg, false).unwrap();
+    assert_eq!(enc.codec(), zapcast_core::proto::VideoCodec::H264);
+    let first = enc.encode(&frame(0, w, h)).unwrap().into_iter().next().expect("a packet");
+    assert!(first.keyframe);
+    assert!(first.data.starts_with(&[0, 0, 0, 1]) || first.data.starts_with(&[0, 0, 1]), "Annex B");
+    // Find the SPS and check profile_idc 66 (baseline).
+    let sps = first.data.windows(5).position(|w| (w[..3] == [0, 0, 1]) && (w[3] & 0x1f) == 7).expect("SPS in keyframe");
+    assert_eq!(first.data[sps + 4], 66, "baseline profile");
+    let mut dec = VideoDecoder::new(enc.codec()).unwrap();
+    assert!(!dec.decode(&first.data, first.pts_us).unwrap().is_empty() || {
+        let p = enc.encode(&frame(1, w, h)).unwrap();
+        p.iter().any(|p| !dec.decode(&p.data, p.pts_us).unwrap().is_empty())
+    });
+    enc.request_keyframe();
+    assert!(enc.encode(&frame(2, w, h)).unwrap().iter().any(|p| p.keyframe));
+}
+
 #[test]
 fn resolution_cut_encodes_smaller_picture() {
     let cfg = EncoderConfig { src_width: 640, src_height: 360, width: 480, height: 270, fps: 30, bitrate_kbps: 2000 };
