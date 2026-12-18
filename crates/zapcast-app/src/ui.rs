@@ -635,23 +635,40 @@ impl ZapApp {
                 changed |= ui.checkbox(&mut self.settings.allow_hardware_encoding, "使用顯示卡硬體編碼（NVIDIA / AMD / Intel）").changed();
                 ui.separator();
                 changed |= ui.checkbox(&mut self.settings.show_stats, "顯示延遲、碼率、fps").changed();
-                ui.horizontal(|ui| {
-                    ui.label("網卡");
-                    let cur = match &self.settings.nic {
-                        NicChoice::Auto => "自動（有線優先）".to_string(),
-                        NicChoice::All => "全部".into(),
-                        NicChoice::Single(n) => n.clone(),
+                ui.separator();
+                ui.strong("網路介面卡");
+                ui.small("搜尋和接收只用勾選的網卡。電腦開 Wi‑Fi 熱點時，熱點那張（常叫「區域連線* 數字」）也要勾。");
+                let before = self.settings.nic.clone();
+                let mut auto = self.settings.nic == NicChoice::Auto;
+                if ui.checkbox(&mut auto, "自動（全部實體網卡，略過 VPN 和虛擬網卡）").changed() {
+                    self.settings.nic = if auto { NicChoice::Auto } else { NicChoice::Many(zapcast_net::selected_interfaces(&NicChoice::Auto).into_iter().map(|i| i.name).collect()) };
+                }
+                if !auto {
+                    let mut names: Vec<String> = match &self.settings.nic {
+                        NicChoice::Many(v) => v.clone(),
+                        NicChoice::Single(n) => vec![n.clone()],
+                        _ => vec![],
                     };
-                    egui::ComboBox::from_id_salt("nic").selected_text(cur).show_ui(ui, |ui| {
-                        let before = self.settings.nic.clone();
-                        ui.selectable_value(&mut self.settings.nic, NicChoice::Auto, "自動（有線優先）");
-                        ui.selectable_value(&mut self.settings.nic, NicChoice::All, "全部");
-                        for i in zapcast_net::interfaces() {
-                            ui.selectable_value(&mut self.settings.nic, NicChoice::Single(i.name.clone()), format!("{} ({})", i.name, i.ip));
+                    let mut seen = std::collections::BTreeSet::new();
+                    for i in zapcast_net::interfaces().into_iter().filter(|i| i.ip.is_ipv4() && !i.is_loopback) {
+                        if !seen.insert(i.name.clone()) {
+                            continue;
                         }
-                        restart |= before != self.settings.nic;
-                    });
-                });
+                        let mut on = names.contains(&i.name);
+                        if ui.checkbox(&mut on, format!("{}（{}）", i.name, i.ip)).changed() {
+                            if on {
+                                names.push(i.name.clone());
+                            } else {
+                                names.retain(|n| n != &i.name);
+                            }
+                        }
+                    }
+                    self.settings.nic = NicChoice::Many(names);
+                }
+                if before != self.settings.nic {
+                    restart = true;
+                    changed = true;
+                }
                 ui.separator();
                 ui.strong("信任清單");
                 ui.label("投到這台的電腦（接收端記住的）");

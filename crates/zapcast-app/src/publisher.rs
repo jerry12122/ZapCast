@@ -186,7 +186,8 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let viewer_hevc = caps.iter().any(|c| c == "hevc");
 
     // Capture first so we know the size.
-    let fps = req.refresh_hz.clamp(30, 120);
+    // 60 fps is plenty for mirroring and halves the load on Wi-Fi links.
+    let fps = req.refresh_hz.clamp(30, 60);
     let (ctx, crx) = bounded::<CaptureEvent>(4);
     let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, max_fps: fps }, ctx)?;
     let first = loop {
@@ -245,6 +246,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     };
     let local_ip = conn.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
     let sender = Arc::new(Mutex::new(MediaSender::new(local_ip, SocketAddr::new(req.addr.ip(), udp_port), session_id)?));
+    sender.lock().unwrap().set_pace_kbps(pace_for(kbps));
     set_state(&sh, PubState::Casting);
 
     // Control reader: everything the viewer says during the session.
@@ -338,6 +340,11 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let mut frames = 0u32;
     let mut fps_at = Instant::now();
     let mut pending: Option<zapcast_media::VideoFrame> = Some(first);
+    // Windows only delivers a captured frame when the screen changes. Keep the
+    // last one so a still screen still answers keyframe requests and refreshes
+    // the viewer, otherwise one lost packet freezes the picture until something moves.
+    let mut last_frame: Option<zapcast_media::VideoFrame> = None;
+    let mut last_sent = Instant::now();
     let reason = 'main: loop {
         if stop.load(Ordering::Relaxed) {
             let _ = writer.send(Message::Stop);
@@ -368,6 +375,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                                 log::warn!("set bitrate: {e}");
                             }
                             sh.lock().unwrap().stats.bitrate_kbps = k;
+                            sender.lock().unwrap().set_pace_kbps(pace_for(k));
                         }
                         d @ (AbrDecision::ReduceResolution | AbrDecision::RestoreResolution) => {
                             reduced = d == AbrDecision::ReduceResolution;
@@ -394,7 +402,20 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                     let _ = writer.send(Message::SourceEnded);
                     break "要投的視窗已經關閉".into();
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    let want_key = keyframe.load(Ordering::Relaxed);
+                    match last_frame.clone() {
+                        Some(mut f) if want_key || last_sent.elapsed() >= Duration::from_secs(1) => {
+                            if !want_key {
+                                // Periodic refresh of a still screen: send it whole.
+                                keyframe.store(true, Ordering::Relaxed);
+                            }
+                            f.pts_us = now_us();
+                            f
+                        }
+                        _ => continue,
+                    }
+                }
                 Err(_) => break "擷取已停止".into(),
             },
         };
@@ -417,7 +438,10 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         if keyframe.swap(false, Ordering::Relaxed) {
             enc.request_keyframe();
         }
-        match enc.encode(&frame) {
+        last_sent = Instant::now();
+        let encoded = enc.encode(&frame);
+        last_frame = Some(frame);
+        match encoded {
             Ok(pkts) => {
                 let mut s = sender.lock().unwrap();
                 for p in pkts {
@@ -440,6 +464,11 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     cap.stop();
     writer.shutdown();
     Ok(reason)
+}
+
+/// Keyframes may go out at three times the stream bitrate, never below 20 Mbps.
+fn pace_for(kbps: u32) -> u32 {
+    (kbps.saturating_mul(3)).max(20_000)
 }
 
 enum Ctrl {

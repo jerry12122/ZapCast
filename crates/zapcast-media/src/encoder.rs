@@ -97,8 +97,9 @@ fn open_one(c: &EncoderCandidate, cfg: &EncoderConfig) -> Result<(ff::encoder::V
     e.set_bit_rate(cfg.bitrate_kbps as usize * 1000);
     e.set_max_bit_rate(cfg.bitrate_kbps as usize * 1000);
     e.set_max_b_frames(0);
-    // Long GOP; recovery uses forced keyframes / intra refresh (§4.2, §12.5).
-    e.set_gop(cfg.fps.max(1) * 10);
+    // Recovery uses forced keyframes (§4.2, §12.5); a keyframe every 2 s is the
+    // safety net when a request is lost or an encoder ignores it.
+    e.set_gop(cfg.fps.max(1) * 2);
     unsafe {
         let p = e.as_mut_ptr();
         // One-frame VBV (§4.2).
