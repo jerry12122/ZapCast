@@ -2,7 +2,7 @@
   <img src="assets/zapcast-256.png" alt="ZapCast" width="128">
 </p>
 
-<h1 align="center">ZapCast（瞬投）</h1>
+<h1 align="center">ZapCast</h1>
 
 <p align="center">同一個區網裡，把畫面投到另一台電腦，或接收別人投過來的畫面。</p>
 
