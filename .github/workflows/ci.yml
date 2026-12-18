@@ -90,10 +90,22 @@ jobs:
           $p = Start-Process -FilePath "$out\zapcast.exe" -ArgumentList "--check" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "packaged zapcast.exe failed to start (exit $($p.ExitCode))" }
           Compress-Archive "$out\*" "dist\ZapCast-$ver-windows-x64.zip"
+      - name: Installer (per-user MSI, unsigned)
+        shell: pwsh
+        run: |
+          $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $out = "dist\ZapCast-$ver-windows-x64"
+          dotnet tool install --global wix --version 5.0.2
+          # MSI versions must be numeric, so drop the pre-release tag.
+          $msiver = ($ver -split '-')[0]
+          wix build installer\zapcast.wxs -arch x64 -d Version=$msiver -d Source=$out -o "dist\ZapCast-$ver-windows-x64.msi"
+          if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: zapcast-windows-x64
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.msi
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -111,6 +123,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.zip \
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.msi \
             --repo "$GITHUB_REPOSITORY" --prerelease \
             --title "ZapCast $GITHUB_REF_NAME" --notes-file docs/ALPHA.md
