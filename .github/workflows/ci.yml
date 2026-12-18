@@ -94,12 +94,15 @@ jobs:
         shell: pwsh
         run: |
           $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          $out = "dist\ZapCast-$ver-windows-x64"
+          $out = (Resolve-Path "dist\ZapCast-$ver-windows-x64").Path
           dotnet tool install --global wix --version 5.0.2
           # MSI versions must be numeric, so drop the pre-release tag.
           $msiver = ($ver -split '-')[0]
-          wix build installer\zapcast.wxs -arch x64 -d Version=$msiver -d Source=$out -o "dist\ZapCast-$ver-windows-x64.msi"
+          $msi = "dist\ZapCast-$ver-windows-x64.msi"
+          wix build installer\zapcast.wxs -wx -arch x64 -d Version=$msiver -d "Source=$out" -o $msi
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+          # An MSI without the app inside would be tiny: make sure the files went in.
+          if ((Get-Item $msi).Length -lt 3MB) { throw "MSI is missing the app files" }
       - uses: actions/upload-artifact@v4
         with:
           name: zapcast-windows-x64
