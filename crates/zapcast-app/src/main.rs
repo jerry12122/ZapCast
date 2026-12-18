@@ -26,7 +26,7 @@ fn main() -> eframe::Result {
     }
     settings.save();
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_title("ZapCast 瞬投").with_inner_size([960.0, 600.0])
+        viewport: eframe::egui::ViewportBuilder::default().with_title("ZapCast").with_inner_size([960.0, 600.0])
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/zapcast-256.png")).unwrap_or_default()),
         vsync: !settings.allow_tearing,
         ..Default::default()

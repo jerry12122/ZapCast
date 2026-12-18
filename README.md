@@ -127,7 +127,7 @@ Windows 版本的程式碼簽章政策、要簽的檔案、團隊角色與核准
 
 ## 隱私
 
-ZapCast 不會把任何資料傳到網際網路，只在區網內和你選的裝置溝通，沒有帳號、沒有雲端、沒有使用統計。詳細內容見 [docs/PRIVACY.md](docs/PRIVACY.md)。
+ZapCast 不會把任何資料傳到網際網路，只在區網內和你選的裝置溝通，沒有帳號、沒有雲端、沒有使用統計。設定與記錄檔只存在本機的 `%APPDATA%\ZapCast`。詳細內容見 [docs/PRIVACY.md](docs/PRIVACY.md)。
 
 ## 授權
 

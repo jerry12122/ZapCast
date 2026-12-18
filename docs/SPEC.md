@@ -1,6 +1,6 @@
-# ZapCast（瞬投）— 區網投屏應用規格
+# ZapCast — 區網投屏應用規格
 
-> 版本：v1.3（2026-12-18，追加 §12.15 裝置命名與 AirPlay 開關、§13 Android / Android TV；v1.2 追加 §12.10–12.14；產品名定為 ZapCast，中文名瞬投）
+> 版本：v1.3（2026-12-18，追加 §12.15 裝置命名與 AirPlay 開關、§13 Android / Android TV；v1.2 追加 §12.10–12.14；產品名定為 ZapCast，不另取中文名）
 > 定位：區網內 AirPlay 式投屏，極限效能，只投屏不控制。取代微軟無線顯示（Miracast）的慢與抖。
 > 參考對象：TailRemote（效能上限）、Screego（房間模型，已簡化）、UxPlay（AirPlay 接收）、Mirlow（音訊同步策略）。
 
