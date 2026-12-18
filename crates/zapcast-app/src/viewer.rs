@@ -135,6 +135,17 @@ impl Viewer {
         self.inner.shared.lock().unwrap().trusted = trusted;
     }
 
+    /// Stop showing the current cast; the sender is told this side ended it.
+    pub fn end_active(&self) {
+        let active = self.inner.manager.lock().unwrap().active().cloned();
+        if let Some(src) = active {
+            match src.protocol {
+                Protocol::Native => self.inner.send_conn(src.id, ConnCmd::Reject(t("對方結束了接收").into())),
+                Protocol::AirPlay => self.inner.kick_airplay(),
+            }
+        }
+    }
+
     pub fn listen_addrs(&self) -> Vec<SocketAddr> {
         self.shared.lock().unwrap().listen.clone()
     }
@@ -273,7 +284,7 @@ impl Inner {
                 }
                 Action::AskConfirm(src) => self.shared.lock().unwrap().pending_confirm = Some(src),
                 Action::Reject(src) => match src.protocol {
-                    Protocol::Native => self.send_conn(src.id, ConnCmd::Reject(t("對方拒絕投屏").into())),
+                    Protocol::Native => self.send_conn(src.id, ConnCmd::Reject(t("對方拒絕投影").into())),
                     Protocol::AirPlay => self.kick_airplay(),
                 },
                 Action::ShowStandby => {
