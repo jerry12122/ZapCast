@@ -83,6 +83,7 @@
 - Linux：PipeWire（透過 xdg-desktop-portal）擷取、VA-API／NVENC 編碼、PipeWire 擷取聲音。
 - 傳輸、協議、接收端全部沿用現有程式。
 - 工作量：每個平台約 2–3 週，加上各平台的權限與打包。
+- 擷取的部分先做成跨平台擷取層，見 [`capture-layer.md`](capture-layer.md)。
 
 ## 7. 工作量（粗估）
 
