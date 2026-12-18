@@ -1,0 +1,665 @@
+//! Viewer engine (§2.3, §5): advertises itself, accepts native casts and AirPlay, and
+//! lets the session manager decide who is on screen.
+use crossbeam_channel::{bounded, Receiver, Sender};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use zapcast_airplay::{AirPlayEvent, Supervisor, UxPlayConfig};
+use zapcast_core::clock::{sample, ClockSync};
+use zapcast_core::keyframe::KeyframeGate;
+use zapcast_core::nic::NicChoice;
+use zapcast_core::pairing::{self, PinMode, TrustStore};
+use zapcast_core::proto::{compat, Compat, ErrorCode, Message, VideoCodec, PROTO_MAJOR, PROTO_MINOR};
+use zapcast_core::session::{Action, DisplayState, MediaKind, Protocol, SessionManager, Source};
+use zapcast_core::{now_us, DEFAULT_SIGNAL_PORT};
+use zapcast_media::audio::{AudioPlayer, OpusDecoder};
+use zapcast_media::decoder::VideoDecoder;
+use zapcast_media::VideoFrame;
+use zapcast_net::discovery::{Advert, Advertiser};
+use zapcast_net::signaling::{Conn, SignalError};
+use zapcast_net::udp::MediaReceiver;
+
+#[derive(Debug, Clone)]
+pub struct ViewerConfig {
+    pub device_id: String,
+    pub name: String,
+    pub confirm_required: bool,
+    pub pin_mode: PinMode,
+    pub fixed_pin: String,
+    pub nic: NicChoice,
+    pub trusted: TrustStore,
+    /// UxPlay binary; None turns AirPlay off.
+    pub uxplay: Option<std::path::PathBuf>,
+    pub advertise: bool,
+    pub play_audio: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ViewerStats {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub kbps: u32,
+    pub loss_pct: f32,
+    pub latency_ms: Option<f32>,
+    pub drift_ms: Option<f32>,
+}
+
+#[derive(Default)]
+pub struct ViewerShared {
+    pub display: Option<DisplayState>,
+    pub active: Option<Source>,
+    pub pending_confirm: Option<Source>,
+    /// Latest decoded picture and a counter that changes with each new one.
+    pub frame: Option<VideoFrame>,
+    pub frame_seq: u64,
+    /// Source name shown briefly when a cast starts (§2.3).
+    pub overlay: Option<(String, Instant)>,
+    pub stats: ViewerStats,
+    pub listen: Vec<SocketAddr>,
+    /// PIN to show on the standby screen in random mode while someone pairs.
+    pub pairing_pin: Option<String>,
+    pub airplay_pin: Option<String>,
+    pub airplay_status: String,
+    pub airplay_meta: (Option<String>, Option<String>),
+    /// Set when a new publisher paired: the UI saves `trusted`.
+    pub trusted: TrustStore,
+    pub trust_changed: bool,
+    pub notice: Option<String>,
+}
+
+enum ConnCmd {
+    Present,
+    Reject(String),
+    Preempt(String),
+}
+
+struct Inner {
+    cfg: Mutex<ViewerConfig>,
+    manager: Mutex<SessionManager>,
+    shared: Arc<Mutex<ViewerShared>>,
+    conns: Mutex<HashMap<u64, Sender<ConnCmd>>>,
+    next_id: AtomicU64,
+    airplay: Mutex<Option<Supervisor>>,
+    airplay_source: Mutex<Option<u64>>,
+    advert: Mutex<Option<Advertiser>>,
+    audio: Mutex<Option<AudioPlayer>>,
+    ips: Mutex<HashSet<IpAddr>>,
+    stop: AtomicBool,
+}
+
+pub struct Viewer {
+    inner: Arc<Inner>,
+    pub shared: Arc<Mutex<ViewerShared>>,
+}
+
+impl Viewer {
+    pub fn start(cfg: ViewerConfig) -> anyhow::Result<Self> {
+        let shared = Arc::new(Mutex::new(ViewerShared { trusted: cfg.trusted.clone(), display: Some(DisplayState::Idle), ..Default::default() }));
+        let inner = Arc::new(Inner {
+            manager: Mutex::new(SessionManager::new(cfg.confirm_required)),
+            cfg: Mutex::new(cfg),
+            shared: shared.clone(),
+            conns: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            airplay: Mutex::new(None),
+            airplay_source: Mutex::new(None),
+            advert: Mutex::new(None),
+            audio: Mutex::new(None),
+            ips: Mutex::new(HashSet::new()),
+            stop: AtomicBool::new(false),
+        });
+        inner.bind()?;
+        let i2 = inner.clone();
+        std::thread::Builder::new().name("viewer-nic-watch".into()).spawn(move || i2.watch_interfaces())?;
+        inner.start_airplay();
+        Ok(Viewer { inner, shared })
+    }
+
+    pub fn answer_confirm(&self, id: u64, accept: bool) {
+        self.inner.shared.lock().unwrap().pending_confirm = None;
+        let acts = self.inner.manager.lock().unwrap().answer(id, accept);
+        self.inner.apply(acts);
+    }
+
+    /// Settings that can change without restarting the viewer.
+    pub fn update(&self, confirm_required: bool, trusted: TrustStore) {
+        self.inner.manager.lock().unwrap().confirm_required = confirm_required;
+        let mut c = self.inner.cfg.lock().unwrap();
+        c.confirm_required = confirm_required;
+        c.trusted = trusted.clone();
+        self.inner.shared.lock().unwrap().trusted = trusted;
+    }
+
+    pub fn listen_addrs(&self) -> Vec<SocketAddr> {
+        self.shared.lock().unwrap().listen.clone()
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.inner.stop.store(true, Ordering::Relaxed);
+        if let Some(a) = self.inner.airplay.lock().unwrap().take() {
+            a.stop();
+        }
+        for (_, tx) in self.inner.conns.lock().unwrap().drain() {
+            let _ = tx.send(ConnCmd::Reject("viewer closed".into()));
+        }
+        self.inner.advert.lock().unwrap().take();
+    }
+}
+
+impl Inner {
+    fn bind(self: &Arc<Self>) -> anyhow::Result<()> {
+        let cfg = self.cfg.lock().unwrap().clone();
+        let ifaces = zapcast_net::selected_interfaces(&cfg.nic);
+        let ips: Vec<IpAddr> = if ifaces.is_empty() { vec![IpAddr::from([127, 0, 0, 1])] } else { ifaces.iter().map(|i| i.ip).collect() };
+        let mut listen = Vec::new();
+        let mut port = DEFAULT_SIGNAL_PORT;
+        for ip in &ips {
+            let l = zapcast_net::signaling::listen(*ip, port)?;
+            port = l.local_addr()?.port();
+            listen.push(l.local_addr()?);
+            let me = self.clone();
+            std::thread::Builder::new().name("viewer-accept".into()).spawn(move || me.accept_loop(l))?;
+        }
+        *self.ips.lock().unwrap() = ips.iter().copied().collect();
+        self.shared.lock().unwrap().listen = listen;
+        if cfg.advertise {
+            let mut adv = Advertiser::new(ifaces)?;
+            adv.publish(&self.advert(port))?;
+            *self.advert.lock().unwrap() = Some(adv);
+        }
+        Ok(())
+    }
+
+    fn advert(&self, port: u16) -> Advert {
+        let cfg = self.cfg.lock().unwrap();
+        let busy_by = self.manager.lock().unwrap().active().map(|s| s.name.clone());
+        Advert {
+            device_id: cfg.device_id.clone(),
+            name: cfg.name.clone(),
+            port,
+            caps: crate::local_caps(),
+            busy_by,
+            pin_required: cfg.pin_mode != PinMode::Off,
+            airplay: cfg.uxplay.is_some(),
+        }
+    }
+
+    fn republish(&self) {
+        let port = self.shared.lock().unwrap().listen.first().map(|a| a.port()).unwrap_or(DEFAULT_SIGNAL_PORT);
+        let ad = self.advert(port);
+        if let Some(a) = self.advert.lock().unwrap().as_mut() {
+            let _ = a.publish(&ad);
+        }
+    }
+
+    /// Re-bind when the network changes (cable unplugged, Wi-Fi switched) (§12.1).
+    fn watch_interfaces(self: Arc<Self>) {
+        while !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(5));
+            let nic = self.cfg.lock().unwrap().nic.clone();
+            let now: HashSet<IpAddr> = zapcast_net::selected_interfaces(&nic).iter().map(|i| i.ip).collect();
+            let before = self.ips.lock().unwrap().clone();
+            if !now.is_empty() && now != before {
+                log::info!("network changed: {before:?} -> {now:?}");
+                self.advert.lock().unwrap().take();
+                *self.ips.lock().unwrap() = now; // accept loops on dropped IPs exit by themselves
+                if let Err(e) = self.bind() {
+                    self.shared.lock().unwrap().notice = Some(format!("網路變更後重新綁定失敗：{e}"));
+                }
+            }
+        }
+    }
+
+    fn accept_loop(self: Arc<Self>, l: TcpListener) {
+        let _ = l.set_nonblocking(true);
+        let ip = l.local_addr().map(|a| a.ip()).ok();
+        while !self.stop.load(Ordering::Relaxed) {
+            if let Some(ip) = ip {
+                if !self.ips.lock().unwrap().contains(&ip) {
+                    break;
+                }
+            }
+            match l.accept() {
+                Ok((s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let me = self.clone();
+                    std::thread::Builder::new().name("viewer-conn".into()).spawn(move || {
+                        if let Ok(c) = Conn::new(s) {
+                            if let Err(e) = me.clone().handle(c) {
+                                log::info!("connection ended: {e}");
+                            }
+                        }
+                    }).ok();
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+
+    fn apply(&self, acts: Vec<Action>) {
+        let mut changed = false;
+        for a in acts {
+            match a {
+                Action::Preempt { old, by } => {
+                    changed = true;
+                    match old.protocol {
+                        Protocol::Native => self.send_conn(old.id, ConnCmd::Preempt(by)),
+                        Protocol::AirPlay => self.kick_airplay(),
+                    }
+                }
+                Action::Present(src) => {
+                    changed = true;
+                    {
+                        let mut s = self.shared.lock().unwrap();
+                        s.overlay = Some((src.name.clone(), Instant::now()));
+                        s.frame = None;
+                        s.stats = ViewerStats::default();
+                    }
+                    if let Some(p) = self.audio.lock().unwrap().as_ref() {
+                        p.clear();
+                    }
+                    if src.protocol == Protocol::Native {
+                        self.send_conn(src.id, ConnCmd::Present);
+                    }
+                }
+                Action::AskConfirm(src) => self.shared.lock().unwrap().pending_confirm = Some(src),
+                Action::Reject(src) => match src.protocol {
+                    Protocol::Native => self.send_conn(src.id, ConnCmd::Reject("對方拒絕投屏".into())),
+                    Protocol::AirPlay => self.kick_airplay(),
+                },
+                Action::ShowStandby => {
+                    changed = true;
+                    let mut s = self.shared.lock().unwrap();
+                    s.frame = None;
+                    s.airplay_meta = (None, None);
+                }
+            }
+        }
+        {
+            let m = self.manager.lock().unwrap();
+            let mut s = self.shared.lock().unwrap();
+            s.display = Some(m.display_state());
+            s.active = m.active().cloned();
+            if !matches!(m.state(), zapcast_core::session::State::Pending { .. }) {
+                s.pending_confirm = None;
+            }
+        }
+        if changed {
+            self.republish();
+        }
+    }
+
+    fn send_conn(&self, id: u64, cmd: ConnCmd) {
+        if let Some(tx) = self.conns.lock().unwrap().get(&id) {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    fn audio_player(&self) -> Option<AudioPlayer> {
+        if !self.cfg.lock().unwrap().play_audio {
+            return None;
+        }
+        let mut g = self.audio.lock().unwrap();
+        if g.is_none() {
+            match AudioPlayer::start() {
+                Ok(p) => *g = Some(p),
+                Err(e) => log::warn!("audio output unavailable: {e}"),
+            }
+        }
+        g.clone()
+    }
+
+    /// Native protocol connection: handshake, pairing, then the session.
+    fn handle(self: Arc<Self>, mut conn: Conn) -> Result<(), SignalError> {
+        conn.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let Message::Hello { proto_major, proto_minor, device_id, name, caps } = conn.recv()? else {
+            return Err(SignalError::BadMessage("expected hello".into()));
+        };
+        if compat((PROTO_MAJOR, PROTO_MINOR), (proto_major, proto_minor)) == Compat::Incompatible {
+            conn.send(Message::Error { code: ErrorCode::VersionIncompatible, message: format!("viewer speaks v{PROTO_MAJOR}, publisher v{proto_major}") })?;
+            return Ok(());
+        }
+        let cfg = self.cfg.lock().unwrap().clone();
+        // Pairing / authentication (§12.13).
+        if cfg.pin_mode != PinMode::Off {
+            let known = if cfg.pin_mode == PinMode::Fixed { cfg.trusted.key(&device_id) } else { None };
+            if let Some(key) = known {
+                let nonce = pairing::random_nonce();
+                conn.send(Message::Welcome { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, name: cfg.name.clone(), caps: crate::local_caps(), pair_nonce: None, auth_nonce: Some(nonce.clone()) })?;
+                conn.set_auth(key, nonce);
+            } else {
+                let pin = if cfg.pin_mode == PinMode::Random { pairing::random_pin() } else { cfg.fixed_pin.clone() };
+                if cfg.pin_mode == PinMode::Random {
+                    self.shared.lock().unwrap().pairing_pin = Some(pin.clone());
+                }
+                let nonce = pairing::random_nonce();
+                conn.send(Message::Welcome { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, name: cfg.name.clone(), caps: crate::local_caps(), pair_nonce: Some(nonce.clone()), auth_nonce: None })?;
+                conn.set_read_timeout(Some(Duration::from_secs(120)))?;
+                let res = conn.recv();
+                self.shared.lock().unwrap().pairing_pin = None;
+                let Message::Pair { proof, .. } = res? else { return Err(SignalError::BadMessage("expected pair".into())) };
+                match pairing::verify_proof(&pin, &nonce, &device_id, &proof) {
+                    Some(key) => {
+                        conn.send(Message::PairResult { ok: true })?;
+                        conn.set_auth(key, nonce);
+                        if cfg.pin_mode == PinMode::Fixed {
+                            let mut s = self.shared.lock().unwrap();
+                            s.trusted.insert(&device_id, &name, &key);
+                            s.trust_changed = true;
+                            self.cfg.lock().unwrap().trusted = s.trusted.clone();
+                        }
+                    }
+                    None => {
+                        conn.send(Message::PairResult { ok: false })?;
+                        return Ok(());
+                    }
+                }
+            }
+        } else {
+            conn.send(Message::Welcome { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, name: cfg.name.clone(), caps: crate::local_caps(), pair_nonce: None, auth_nonce: None })?;
+        }
+        conn.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let (codec, audio) = loop {
+            match conn.recv()? {
+                Message::Start { codec, audio, .. } => break (codec, audio),
+                Message::Ping { t1 } => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+                Message::Stop => return Ok(()),
+                other => log::debug!("ignored before start: {other:?}"),
+            }
+        };
+        if !caps.iter().any(|c| c == codec.cap_name()) && !crate::local_caps().iter().any(|c| c == codec.cap_name()) {
+            conn.send(Message::Error { code: ErrorCode::CodecUnsupported, message: format!("{codec:?}") })?;
+            return Ok(());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = bounded::<ConnCmd>(8);
+        self.conns.lock().unwrap().insert(id, tx);
+        let result = self.clone().session(conn, id, name, codec, audio, rx);
+        self.conns.lock().unwrap().remove(&id);
+        let acts = self.manager.lock().unwrap().ended(id);
+        self.apply(acts);
+        result
+    }
+
+    fn session(self: Arc<Self>, mut conn: Conn, id: u64, name: String, codec: VideoCodec, audio: bool, rx: Receiver<ConnCmd>) -> Result<(), SignalError> {
+        let src = Source { id, protocol: Protocol::Native, kind: MediaKind::Mirror, name: name.clone() };
+        let acts = self.manager.lock().unwrap().request(src);
+        self.apply(acts);
+        // Wait for the decision (instant unless the user must confirm).
+        conn.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match rx.try_recv() {
+                Ok(ConnCmd::Present) => break,
+                Ok(ConnCmd::Reject(r)) => {
+                    conn.send(Message::Rejected { reason: r })?;
+                    return Ok(());
+                }
+                Ok(ConnCmd::Preempt(by)) => {
+                    conn.send(Message::Preempted { by })?;
+                    return Ok(());
+                }
+                Err(_) => {}
+            }
+            if Instant::now() > deadline {
+                conn.send(Message::Rejected { reason: "對方沒有回應".into() })?;
+                return Ok(());
+            }
+            match conn.recv() {
+                Ok(Message::Stop) => return Ok(()),
+                Ok(Message::Ping { t1 }) => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+                Ok(_) => {}
+                Err(SignalError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let local_ip = conn_local_ip(&conn);
+        let session_id: u32 = rand::random();
+        let media = MediaReceiver::bind(local_ip, session_id)?;
+        conn.send(Message::StartOk { udp_port: media.port, session_id })?;
+
+        let gate = Arc::new(Mutex::new(KeyframeGate::default()));
+        let codec_now = Arc::new(Mutex::new(codec));
+        let running = Arc::new(AtomicBool::new(true));
+        let clock = Arc::new(Mutex::new(ClockSync::default()));
+        let decoded = Arc::new(AtomicU64::new(0));
+        let player = if audio { self.audio_player() } else { None };
+        // Video decode thread.
+        {
+            let (vrx, shared, gate, codec_now, running, clock, decoded, player) = (media.video_rx.clone(), self.shared.clone(), gate.clone(), codec_now.clone(), running.clone(), clock.clone(), decoded.clone(), player.clone());
+            std::thread::Builder::new().name("viewer-decode".into()).spawn(move || {
+                let mut cur = *codec_now.lock().unwrap();
+                let mut dec = VideoDecoder::new(cur).ok();
+                while running.load(Ordering::Relaxed) {
+                    let Ok(f) = vrx.recv_timeout(Duration::from_millis(200)) else { continue };
+                    let want = *codec_now.lock().unwrap();
+                    if want != cur || dec.is_none() {
+                        cur = want;
+                        dec = VideoDecoder::new(cur).ok();
+                    }
+                    let Some(d) = dec.as_mut() else { continue };
+                    match d.decode(&f.data, f.pts_us) {
+                        Ok(pics) => {
+                            if f.keyframe && !pics.is_empty() {
+                                gate.lock().unwrap().on_keyframe();
+                            }
+                            if let Some(p) = pics.into_iter().last() {
+                                let lat = clock.lock().unwrap().to_local(p.pts_us).map(|l| (now_us() as i64 - l) as f32 / 1000.0);
+                                if let Some(pl) = &player {
+                                    pl.video_shown(p.pts_us);
+                                }
+                                decoded.fetch_add(1, Ordering::Relaxed);
+                                let mut s = shared.lock().unwrap();
+                                s.stats.width = p.width;
+                                s.stats.height = p.height;
+                                s.stats.latency_ms = lat;
+                                s.frame = Some(p);
+                                s.frame_seq += 1;
+                            }
+                        }
+                        Err(e) => {
+                            log::debug!("decode error: {e}");
+                            gate.lock().unwrap().on_damage(now_us() / 1000);
+                        }
+                    }
+                }
+            }).ok();
+        }
+        // Audio decode thread.
+        if let Some(pl) = player.clone() {
+            let (arx, running) = (media.audio_rx.clone(), running.clone());
+            std::thread::Builder::new().name("viewer-audio".into()).spawn(move || {
+                let Ok(mut dec) = OpusDecoder::new() else { return };
+                while running.load(Ordering::Relaxed) {
+                    let Ok(f) = arx.recv_timeout(Duration::from_millis(200)) else { continue };
+                    if let Ok(pcm) = dec.decode(&f.data) {
+                        pl.push(f.pts_us, pcm);
+                    }
+                }
+            }).ok();
+        }
+        self.shared.lock().unwrap().stats.codec = codec.cap_name().to_uppercase();
+
+        let mut last_stats = Instant::now();
+        let mut last_ping = Instant::now() - Duration::from_secs(10);
+        let mut last_heard = Instant::now();
+        let mut frames_at = 0u64;
+        let result = loop {
+            if self.stop.load(Ordering::Relaxed) {
+                break Ok(());
+            }
+            if let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    ConnCmd::Preempt(by) => {
+                        let _ = conn.send(Message::Preempted { by });
+                        break Ok(());
+                    }
+                    ConnCmd::Reject(r) => {
+                        let _ = conn.send(Message::Rejected { reason: r });
+                        break Ok(());
+                    }
+                    ConnCmd::Present => {}
+                }
+            }
+            if !self.ips.lock().unwrap().contains(&local_ip) && !local_ip.is_loopback() {
+                break Err(SignalError::BadMessage("network interface went away".into()));
+            }
+            let now = Instant::now();
+            if now.duration_since(last_ping) >= Duration::from_secs(2) {
+                last_ping = now;
+                conn.send(Message::Ping { t1: now_us() })?;
+            }
+            if now.duration_since(last_stats) >= Duration::from_secs(1) {
+                let dt = now.duration_since(last_stats).as_secs_f32();
+                last_stats = now;
+                let st = media.take_stats();
+                let total = decoded.load(Ordering::Relaxed);
+                let fps = (total - frames_at) as f32 / dt;
+                frames_at = total;
+                let kbps = (st.bytes as f32 * 8.0 / 1000.0 / dt) as u32;
+                let loss = st.video_loss.loss_pct();
+                {
+                    let mut g = gate.lock().unwrap();
+                    if st.frames_dropped > 0 {
+                        g.on_damage(now_us() / 1000);
+                    }
+                    if g.poll(now_us() / 1000, st.keyframe_lost) {
+                        conn.send(Message::KeyframeRequest)?;
+                    }
+                }
+                conn.send(Message::Stats { loss_pct: loss, recv_kbps: kbps, fps })?;
+                let drift = player.as_ref().map(|p| p.drift_us() as f32 / 1000.0);
+                let mut s = self.shared.lock().unwrap();
+                s.stats.fps = fps;
+                s.stats.kbps = kbps;
+                s.stats.loss_pct = loss;
+                s.stats.drift_ms = drift;
+            } else {
+                // KeyframeGate also fires between stats ticks when a picture stays broken.
+                let mut g = gate.lock().unwrap();
+                if g.poll(now_us() / 1000, false) {
+                    drop(g);
+                    conn.send(Message::KeyframeRequest)?;
+                }
+            }
+            match conn.recv() {
+                Ok(msg) => {
+                    last_heard = Instant::now();
+                    match msg {
+                        Message::Stop | Message::SourceEnded => break Ok(()),
+                        Message::Ping { t1 } => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+                        Message::Pong { t1, t2, t3 } => {
+                            let mut c = clock.lock().unwrap();
+                            c.add(sample(t1, t2, t3, now_us()));
+                            c.tick(2.0);
+                        }
+                        Message::Reconfigure { codec, .. } => {
+                            *codec_now.lock().unwrap() = codec;
+                            self.shared.lock().unwrap().stats.codec = codec.cap_name().to_uppercase();
+                        }
+                        other => log::debug!("viewer ignored {other:?}"),
+                    }
+                }
+                Err(SignalError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    // Publisher pings every second; 5 s of silence means it slept or left (§12.7).
+                    if last_heard.elapsed() > Duration::from_secs(5) {
+                        break Err(SignalError::Closed);
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        running.store(false, Ordering::Relaxed);
+        result
+    }
+
+    fn start_airplay(self: &Arc<Self>) {
+        let cfg = self.cfg.lock().unwrap().clone();
+        let Some(bin) = cfg.uxplay.clone() else {
+            self.shared.lock().unwrap().airplay_status = "AirPlay 未啟用".into();
+            return;
+        };
+        let mut ux = UxPlayConfig::new(bin, cfg.name.clone());
+        ux.register_file = Some(crate::settings::config_dir().join("uxplay-register.txt"));
+        ux.pin = match cfg.pin_mode {
+            PinMode::Off => None,
+            PinMode::Fixed => Some(cfg.fixed_pin.clone()),
+            PinMode::Random => Some(pairing::random_pin()),
+        };
+        self.shared.lock().unwrap().airplay_pin = if cfg.pin_mode == PinMode::Random { ux.pin.clone() } else { None };
+        let sup = Supervisor::new(ux);
+        let events = sup.events();
+        match sup.start() {
+            Ok(()) => self.shared.lock().unwrap().airplay_status = "AirPlay 等待連線".into(),
+            Err(e) => {
+                self.shared.lock().unwrap().airplay_status = format!("AirPlay 無法啟動：{e}");
+                return;
+            }
+        }
+        *self.airplay.lock().unwrap() = Some(sup);
+        let me = self.clone();
+        std::thread::Builder::new().name("airplay-events".into()).spawn(move || me.airplay_loop(events)).ok();
+    }
+
+    fn kick_airplay(&self) {
+        if let Some(a) = self.airplay.lock().unwrap().as_ref() {
+            let _ = a.kick();
+        }
+    }
+
+    fn airplay_loop(self: Arc<Self>, events: Receiver<AirPlayEvent>) {
+        let mut client_name: Option<String> = None;
+        while !self.stop.load(Ordering::Relaxed) {
+            let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) else { continue };
+            let current = *self.airplay_source.lock().unwrap();
+            match ev {
+                AirPlayEvent::ClientConnected { name } => client_name = name.or(client_name),
+                AirPlayEvent::MirrorStarted | AirPlayEvent::AudioOnlyStarted => {
+                    let kind = if matches!(ev, AirPlayEvent::MirrorStarted) { MediaKind::Mirror } else { MediaKind::AudioOnly };
+                    let id = current.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
+                    *self.airplay_source.lock().unwrap() = Some(id);
+                    let src = Source { id, protocol: Protocol::AirPlay, kind, name: client_name.clone().unwrap_or_else(|| "iPhone".into()) };
+                    self.shared.lock().unwrap().airplay_status = if kind == MediaKind::Mirror { "AirPlay 鏡像中".into() } else { "AirPlay 音樂播放中".into() };
+                    let acts = self.manager.lock().unwrap().request(src);
+                    self.apply(acts);
+                }
+                AirPlayEvent::Metadata { title, artist } => {
+                    let mut s = self.shared.lock().unwrap();
+                    if title.is_some() {
+                        s.airplay_meta.0 = title;
+                    }
+                    if artist.is_some() {
+                        s.airplay_meta.1 = artist;
+                    }
+                }
+                AirPlayEvent::ClientDisconnected | AirPlayEvent::ProcessExited { .. } => {
+                    if let Some(id) = self.airplay_source.lock().unwrap().take() {
+                        let acts = self.manager.lock().unwrap().ended(id);
+                        self.apply(acts);
+                    }
+                    client_name = None;
+                    self.shared.lock().unwrap().airplay_status = "AirPlay 等待連線".into();
+                    if matches!(ev, AirPlayEvent::ProcessExited { .. }) && !self.stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_secs(2));
+                        if let Some(a) = self.airplay.lock().unwrap().as_ref() {
+                            if !a.is_running() {
+                                let _ = a.start();
+                            }
+                        }
+                    }
+                }
+                AirPlayEvent::Log(_) => {}
+            }
+        }
+    }
+}
+
+fn conn_local_ip(conn: &Conn) -> IpAddr {
+    conn.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]))
+}

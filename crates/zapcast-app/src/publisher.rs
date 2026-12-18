@@ -1,0 +1,453 @@
+//! Publisher engine (§2.2, §4): one cast session from this PC to a viewer.
+use crossbeam_channel::{bounded, Sender};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use zapcast_core::abr::{start_kbps, Abr, AbrDecision};
+use zapcast_core::clock::{sample, ClockSync};
+use zapcast_core::layout::reduced_size;
+use zapcast_core::packet::StreamKind;
+use zapcast_core::pairing::{self, TrustStore};
+use zapcast_core::proto::{compat, Compat, Message, PROTO_MAJOR, PROTO_MINOR};
+use zapcast_core::now_us;
+use zapcast_media::audio::{start_capture, AudioChunk, OpusEncoder};
+use zapcast_media::capture::{self, CaptureEvent, CaptureOptions, SourceKind};
+use zapcast_media::encoder::{EncoderConfig, VideoEncoder};
+use zapcast_net::signaling::{Conn, SignalError};
+use zapcast_net::udp::MediaSender;
+
+#[derive(Debug, Clone)]
+pub struct CastRequest {
+    pub device_id: String,
+    pub device_name: String,
+    /// Viewer's device id (from mDNS) or "ip:port" for manual targets; key for pairing trust.
+    pub viewer_id: String,
+    pub viewer_name: String,
+    pub addr: SocketAddr,
+    pub source: SourceKind,
+    pub source_label: String,
+    pub refresh_hz: u32,
+    pub audio: bool,
+    pub cursor: bool,
+    pub allow_hardware: bool,
+    pub trusted: TrustStore,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PubState {
+    Connecting,
+    WaitingPin,
+    WaitingAccept,
+    Casting,
+    Ended(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PubStats {
+    pub encoder: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub bitrate_kbps: u32,
+    pub loss_pct: f32,
+    pub rtt_ms: Option<f32>,
+    pub skipped: Vec<(String, String)>,
+}
+
+pub struct PubShared {
+    pub state: PubState,
+    pub stats: PubStats,
+    /// Set while the viewer wants a PIN; the UI sends the PIN (or None to cancel).
+    pub pin_reply: Option<Sender<Option<String>>>,
+    pub pin_wrong: bool,
+    /// A newly paired viewer's key for the UI to save: (viewer_id, name, key).
+    pub new_trust: Option<(String, String, [u8; 32])>,
+    /// True when a newer cast took this viewer away (§5.1).
+    pub preempted_by: Option<String>,
+}
+
+pub struct CastSession {
+    stop: Arc<AtomicBool>,
+    pub shared: Arc<Mutex<PubShared>>,
+    pub viewer_name: String,
+}
+
+impl CastSession {
+    pub fn start(req: CastRequest) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(PubShared { state: PubState::Connecting, stats: PubStats::default(), pin_reply: None, pin_wrong: false, new_trust: None, preempted_by: None }));
+        let (s2, sh2) = (stop.clone(), shared.clone());
+        let viewer_name = req.viewer_name.clone();
+        std::thread::Builder::new()
+            .name("publisher".into())
+            .spawn(move || {
+                let reason = match run(req, s2.clone(), sh2.clone()) {
+                    Ok(r) => r,
+                    Err(e) => format!("{e}"),
+                };
+                log::info!("cast ended: {reason}");
+                let mut g = sh2.lock().unwrap();
+                g.state = PubState::Ended(reason);
+                g.pin_reply = None;
+            })
+            .expect("spawn publisher");
+        CastSession { stop, shared, viewer_name }
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn state(&self) -> PubState {
+        self.shared.lock().unwrap().state.clone()
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state(), PubState::Ended(_))
+    }
+}
+
+impl Drop for CastSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn set_state(sh: &Mutex<PubShared>, s: PubState) {
+    sh.lock().unwrap().state = s;
+}
+
+fn is_timeout(e: &SignalError) -> bool {
+    matches!(e, SignalError::Io(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+}
+
+/// Ask the UI for a PIN; None means cancelled or stopped.
+fn ask_pin(sh: &Mutex<PubShared>, stop: &AtomicBool, wrong: bool) -> Option<String> {
+    let (tx, rx) = bounded(1);
+    {
+        let mut g = sh.lock().unwrap();
+        g.state = PubState::WaitingPin;
+        g.pin_reply = Some(tx);
+        g.pin_wrong = wrong;
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let out = loop {
+        if stop.load(Ordering::Relaxed) || Instant::now() > deadline {
+            break None;
+        }
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(v) => break v,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(_) => break None,
+        }
+    };
+    sh.lock().unwrap().pin_reply = None;
+    out
+}
+
+fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> anyhow::Result<String> {
+    let mut conn = Conn::connect(req.addr, Duration::from_secs(5)).map_err(|e| anyhow::anyhow!("連不上 {}：{e}", req.viewer_name))?;
+    conn.set_read_timeout(Some(Duration::from_secs(10)))?;
+    conn.send(Message::Hello { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, device_id: req.device_id.clone(), name: req.device_name.clone(), caps: crate::local_caps() })?;
+    let (caps, pair_nonce, auth_nonce) = match conn.recv()? {
+        Message::Welcome { proto_major, proto_minor, caps, pair_nonce, auth_nonce, .. } => {
+            if compat((PROTO_MAJOR, PROTO_MINOR), (proto_major, proto_minor)) == Compat::Incompatible {
+                anyhow::bail!("版本不相容：對方是 v{proto_major}.{proto_minor}，請兩邊都更新到同一版");
+            }
+            (caps, pair_nonce, auth_nonce)
+        }
+        Message::Error { message, .. } => anyhow::bail!("對方拒絕連線：{message}"),
+        other => anyhow::bail!("對方回應不正確：{other:?}"),
+    };
+    // Pairing (§12.13).
+    if let Some(nonce) = pair_nonce {
+        let pin = ask_pin(&sh, &stop, false).ok_or_else(|| anyhow::anyhow!("已取消配對"))?;
+        let key = pairing::derive_key(pin.trim(), &nonce, &req.device_id);
+        conn.send(Message::Pair { nonce: nonce.clone(), proof: pairing::proof(&key, &nonce) })?;
+        match conn.recv()? {
+            Message::PairResult { ok: true } => {
+                conn.set_auth(key, nonce);
+                sh.lock().unwrap().new_trust = Some((req.viewer_id.clone(), req.viewer_name.clone(), key));
+            }
+            _ => {
+                sh.lock().unwrap().pin_wrong = true;
+                anyhow::bail!("PIN 不正確");
+            }
+        }
+    } else if let Some(nonce) = auth_nonce {
+        let key = req.trusted.key(&req.viewer_id).ok_or_else(|| anyhow::anyhow!("對方記得這台電腦，但這台沒有配對紀錄。請在對方設定裡撤銷信任後重新配對"))?;
+        conn.set_auth(key, nonce);
+    }
+    if stop.load(Ordering::Relaxed) {
+        let _ = conn.send(Message::Stop);
+        return Ok("已停止".into());
+    }
+    let viewer_hevc = caps.iter().any(|c| c == "hevc");
+
+    // Capture first so we know the size.
+    let fps = req.refresh_hz.clamp(30, 120);
+    let (ctx, crx) = bounded::<CaptureEvent>(4);
+    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, max_fps: fps }, ctx)?;
+    let first = loop {
+        match crx.recv_timeout(Duration::from_secs(5)) {
+            Ok(CaptureEvent::Frame(f)) => break f,
+            Ok(CaptureEvent::Ended) => anyhow::bail!("要投的畫面已經關閉"),
+            Err(_) => anyhow::bail!("擷取不到畫面"),
+        }
+    };
+    let (sw, sh_px) = (first.width & !1, first.height & !1);
+    let kbps = start_kbps(sw, sh_px, fps);
+    let mut cfg = EncoderConfig { src_width: first.width, src_height: first.height, width: sw, height: sh_px, fps, bitrate_kbps: kbps };
+    let mut enc = VideoEncoder::open(cfg, viewer_hevc, req.allow_hardware)?;
+    {
+        let mut g = sh.lock().unwrap();
+        g.stats.encoder = enc.candidate.label();
+        g.stats.skipped = enc.skipped.clone();
+        g.stats.width = sw;
+        g.stats.height = sh_px;
+        g.stats.bitrate_kbps = kbps;
+        g.state = PubState::WaitingAccept;
+    }
+    conn.send(Message::Start { codec: enc.codec(), width: sw, height: sh_px, fps, bitrate_kbps: kbps, audio: req.audio, source_label: req.source_label.clone() })?;
+    conn.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let deadline = Instant::now() + Duration::from_secs(70);
+    let (udp_port, session_id) = loop {
+        if stop.load(Ordering::Relaxed) {
+            let _ = conn.send(Message::Stop);
+            return Ok("已停止".into());
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("對方沒有回應");
+        }
+        // Keep the capture queue drained while the viewer decides.
+        while crx.try_recv().is_ok() {}
+        match conn.recv() {
+            Ok(Message::StartOk { udp_port, session_id }) => break (udp_port, session_id),
+            Ok(Message::Rejected { reason }) => anyhow::bail!("對方拒絕：{reason}"),
+            Ok(Message::Preempted { by }) => {
+                sh.lock().unwrap().preempted_by = Some(by.clone());
+                return Ok(format!("已被 {by} 搶佔"));
+            }
+            Ok(Message::Error { code, message }) => anyhow::bail!("對方錯誤 {code:?}：{message}"),
+            Ok(Message::Ping { t1 }) => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+            Ok(_) => {}
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let local_ip = conn.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    let sender = Arc::new(Mutex::new(MediaSender::new(local_ip, SocketAddr::new(req.addr.ip(), udp_port), session_id)?));
+    set_state(&sh, PubState::Casting);
+
+    // Control reader: everything the viewer says during the session.
+    let keyframe = Arc::new(AtomicBool::new(true));
+    let (ev_tx, ev_rx) = bounded::<Ctrl>(64);
+    let mut writer = conn.writer()?;
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let (keyframe, running, mut w2) = (keyframe.clone(), running.clone(), conn.writer()?);
+        std::thread::Builder::new().name("publisher-ctrl".into()).spawn(move || {
+            let mut last_heard = Instant::now();
+            while running.load(Ordering::Relaxed) {
+                match conn.recv() {
+                    Ok(m) => {
+                        last_heard = Instant::now();
+                        match m {
+                            Message::KeyframeRequest => keyframe.store(true, Ordering::Relaxed),
+                            Message::Ping { t1 } => {
+                                let _ = w2.send(Message::Pong { t1, t2: now_us(), t3: now_us() });
+                            }
+                            Message::Pong { t1, t2, t3 } => {
+                                let _ = ev_tx.send(Ctrl::Clock(sample(t1, t2, t3, now_us())));
+                            }
+                            Message::Stats { loss_pct, recv_kbps, fps } => {
+                                let _ = ev_tx.send(Ctrl::Stats(loss_pct, recv_kbps, fps));
+                            }
+                            Message::Preempted { by } => {
+                                let _ = ev_tx.send(Ctrl::End(format!("已被 {by} 搶佔"), Some(by)));
+                                break;
+                            }
+                            Message::Rejected { reason } | Message::Error { message: reason, .. } => {
+                                let _ = ev_tx.send(Ctrl::End(reason, None));
+                                break;
+                            }
+                            Message::Stop => {
+                                let _ = ev_tx.send(Ctrl::End("對方結束了投屏".into(), None));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(e) if is_timeout(&e) => {
+                        if last_heard.elapsed() > Duration::from_secs(5) {
+                            let _ = ev_tx.send(Ctrl::End("和對方的連線中斷".into(), None));
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = ev_tx.send(Ctrl::End("和對方的連線中斷".into(), None));
+                        break;
+                    }
+                }
+            }
+        })?;
+    }
+
+    // Audio (§2.2): system loopback → Opus → UDP.
+    let _audio = if req.audio {
+        let (atx, arx) = bounded::<AudioChunk>(64);
+        match start_capture(atx) {
+            Ok(capt) => {
+                let (sender, running) = (sender.clone(), running.clone());
+                std::thread::Builder::new().name("publisher-audio".into()).spawn(move || {
+                    let Ok(mut opus) = OpusEncoder::new(128_000) else { return };
+                    while running.load(Ordering::Relaxed) {
+                        let Ok(c) = arx.recv_timeout(Duration::from_millis(200)) else { continue };
+                        if let Ok(pkts) = opus.encode(&c) {
+                            let mut s = sender.lock().unwrap();
+                            for (i, p) in pkts.iter().enumerate() {
+                                let _ = s.send(StreamKind::Audio, c.pts_us + i as u64 * 10_000, false, p);
+                            }
+                        }
+                    }
+                })?;
+                Some(capt)
+            }
+            Err(e) => {
+                log::warn!("audio capture unavailable: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut abr = Abr::new(kbps, now_us() / 1000);
+    let mut clock = ClockSync::default();
+    let mut reduced = false;
+    let mut src_size = (first.width, first.height);
+    let mut last_ping = Instant::now() - Duration::from_secs(5);
+    let mut frames = 0u32;
+    let mut fps_at = Instant::now();
+    let mut pending: Option<zapcast_media::VideoFrame> = Some(first);
+    let reason = 'main: loop {
+        if stop.load(Ordering::Relaxed) {
+            let _ = writer.send(Message::Stop);
+            break "已停止".to_string();
+        }
+        if last_ping.elapsed() >= Duration::from_secs(1) {
+            last_ping = Instant::now();
+            if writer.send(Message::Ping { t1: now_us() }).is_err() {
+                break "和對方的連線中斷".into();
+            }
+        }
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                Ctrl::End(r, by) => {
+                    sh.lock().unwrap().preempted_by = by;
+                    break 'main r;
+                }
+                Ctrl::Clock(s) => {
+                    clock.add(s);
+                    sh.lock().unwrap().stats.rtt_ms = clock.rtt_us().map(|r| r as f32 / 1000.0);
+                }
+                Ctrl::Stats(loss, _kbps, _fps) => {
+                    sh.lock().unwrap().stats.loss_pct = loss;
+                    match abr.on_report(loss, now_us() / 1000) {
+                        AbrDecision::Keep => {}
+                        AbrDecision::SetBitrate(k) => {
+                            if let Err(e) = enc.set_bitrate(k) {
+                                log::warn!("set bitrate: {e}");
+                            }
+                            sh.lock().unwrap().stats.bitrate_kbps = k;
+                        }
+                        d @ (AbrDecision::ReduceResolution | AbrDecision::RestoreResolution) => {
+                            reduced = d == AbrDecision::ReduceResolution;
+                            let (w, h) = if reduced { reduced_size(src_size.0 & !1, src_size.1 & !1) } else { (src_size.0 & !1, src_size.1 & !1) };
+                            cfg.width = w & !1;
+                            cfg.height = h & !1;
+                            cfg.bitrate_kbps = abr.current_kbps();
+                            enc = reopen(&enc, cfg)?;
+                            let _ = writer.send(Message::Reconfigure { codec: enc.codec(), width: cfg.width, height: cfg.height, fps: cfg.fps });
+                            keyframe.store(true, Ordering::Relaxed);
+                            let mut g = sh.lock().unwrap();
+                            g.stats.width = cfg.width;
+                            g.stats.height = cfg.height;
+                        }
+                    }
+                }
+            }
+        }
+        let frame = match pending.take() {
+            Some(f) => f,
+            None => match crx.recv_timeout(Duration::from_millis(100)) {
+                Ok(CaptureEvent::Frame(f)) => f,
+                Ok(CaptureEvent::Ended) => {
+                    let _ = writer.send(Message::SourceEnded);
+                    break "要投的視窗已經關閉".into();
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break "擷取已停止".into(),
+            },
+        };
+        // Window resized: keep the session, reconfigure the stream (§12.4).
+        if (frame.width, frame.height) != src_size {
+            src_size = (frame.width, frame.height);
+            let (w, h) = if reduced { reduced_size(src_size.0 & !1, src_size.1 & !1) } else { (src_size.0 & !1, src_size.1 & !1) };
+            cfg.src_width = frame.width;
+            cfg.src_height = frame.height;
+            cfg.width = (w & !1).max(2);
+            cfg.height = (h & !1).max(2);
+            cfg.bitrate_kbps = abr.current_kbps();
+            enc = reopen(&enc, cfg)?;
+            let _ = writer.send(Message::Reconfigure { codec: enc.codec(), width: cfg.width, height: cfg.height, fps: cfg.fps });
+            keyframe.store(true, Ordering::Relaxed);
+            let mut g = sh.lock().unwrap();
+            g.stats.width = cfg.width;
+            g.stats.height = cfg.height;
+        }
+        if keyframe.swap(false, Ordering::Relaxed) {
+            enc.request_keyframe();
+        }
+        match enc.encode(&frame) {
+            Ok(pkts) => {
+                let mut s = sender.lock().unwrap();
+                for p in pkts {
+                    if let Err(e) = s.send(StreamKind::Video, p.pts_us, p.keyframe, &p.data) {
+                        log::debug!("udp send: {e}");
+                    }
+                }
+            }
+            Err(e) => log::warn!("encode: {e}"),
+        }
+        frames += 1;
+        if fps_at.elapsed() >= Duration::from_secs(1) {
+            let mut g = sh.lock().unwrap();
+            g.stats.fps = frames as f32 / fps_at.elapsed().as_secs_f32();
+            frames = 0;
+            fps_at = Instant::now();
+        }
+    };
+    running.store(false, Ordering::Relaxed);
+    cap.stop();
+    writer.shutdown();
+    Ok(reason)
+}
+
+enum Ctrl {
+    Clock(zapcast_core::clock::Sample),
+    Stats(f32, u32, f32),
+    End(String, Option<String>),
+}
+
+/// Reopen with the same encoder family that worked, falling back to the whole chain.
+fn reopen(old: &VideoEncoder, cfg: EncoderConfig) -> anyhow::Result<VideoEncoder> {
+    match VideoEncoder::open_candidate(old.candidate, cfg) {
+        Ok(e) => Ok(e),
+        Err(e) => {
+            log::warn!("reopen {} failed: {e}; trying the full chain", old.candidate.ffmpeg_name);
+            VideoEncoder::open(cfg, old.codec() == zapcast_core::proto::VideoCodec::Hevc, true)
+        }
+    }
+}
