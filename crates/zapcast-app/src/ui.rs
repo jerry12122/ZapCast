@@ -344,7 +344,10 @@ impl ZapApp {
         ui.vertical_centered(|ui| {
             ui.add_space(h * 0.12);
             let (title, col) = match state {
-                PubState::Connecting => ("連線中…".to_string(), MUTED),
+                PubState::Connecting => match c.shared.lock().unwrap().reconnect_attempt {
+                    0 => ("連線中…".to_string(), MUTED),
+                    n => (format!("連線中斷，正在重新連線（第 {n} 次）…"), WARN),
+                },
                 PubState::WaitingPin => ("等你輸入對方螢幕上的 PIN".to_string(), WARN),
                 PubState::WaitingAccept => ("等對方接受…".to_string(), MUTED),
                 _ => (format!("正在投屏到 {viewer_name}"), DANGER),

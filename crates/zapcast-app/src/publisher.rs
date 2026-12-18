@@ -65,7 +65,14 @@ pub struct PubShared {
     pub new_trust: Option<(String, String, [u8; 32])>,
     /// True when a newer cast took this viewer away (§5.1).
     pub preempted_by: Option<String>,
+    /// Non-zero while reconnecting after the link dropped mid-cast.
+    pub reconnect_attempt: u32,
+    /// The cast reached Casting at least once (only then do we auto-reconnect).
+    pub was_casting: bool,
 }
+
+/// Reconnect tries after a dropped link, with these waits in between.
+const RECONNECT_WAITS_S: &[u64] = &[1, 2, 3, 5, 5, 10];
 
 pub struct CastSession {
     stop: Arc<AtomicBool>,
@@ -76,15 +83,43 @@ pub struct CastSession {
 impl CastSession {
     pub fn start(req: CastRequest) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(PubShared { state: PubState::Connecting, stats: PubStats::default(), pin_reply: None, pin_wrong: false, new_trust: None, preempted_by: None }));
+        let shared = Arc::new(Mutex::new(PubShared { state: PubState::Connecting, stats: PubStats::default(), pin_reply: None, pin_wrong: false, new_trust: None, preempted_by: None, reconnect_attempt: 0, was_casting: false }));
         let (s2, sh2) = (stop.clone(), shared.clone());
         let viewer_name = req.viewer_name.clone();
         std::thread::Builder::new()
             .name("publisher".into())
             .spawn(move || {
-                let reason = match run(req, s2.clone(), sh2.clone()) {
-                    Ok(r) => r,
-                    Err(e) => format!("{e}"),
+                let mut req = req;
+                let mut attempt = 0usize;
+                let reason = loop {
+                    let res = run(req.clone(), s2.clone(), sh2.clone());
+                    let lost = match &res {
+                        Ok(r) => r == LINK_LOST,
+                        // While reconnecting, any failure (refused, timeout) counts as still lost.
+                        Err(_) => attempt > 0 || sh2.lock().unwrap().was_casting,
+                    };
+                    let reason = match res {
+                        Ok(r) => r,
+                        Err(e) => format!("{e}"),
+                    };
+                    if !lost || s2.load(Ordering::Relaxed) || attempt >= RECONNECT_WAITS_S.len() || sh2.lock().unwrap().preempted_by.is_some() {
+                        break if lost && attempt > 0 { format!("{LINK_LOST}，重試 {attempt} 次都沒連上") } else { reason };
+                    }
+                    log::info!("link lost ({reason}); reconnect try {}", attempt + 1);
+                    // A PIN paired during this cast: reuse the key instead of asking again.
+                    if let Some((vid, name, key)) = sh2.lock().unwrap().new_trust.clone() {
+                        req.trusted.insert(&vid, &name, &key);
+                    }
+                    {
+                        let mut g = sh2.lock().unwrap();
+                        g.state = PubState::Connecting;
+                        g.reconnect_attempt = attempt as u32 + 1;
+                    }
+                    let until = Instant::now() + Duration::from_secs(RECONNECT_WAITS_S[attempt]);
+                    while Instant::now() < until && !s2.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    attempt += 1;
                 };
                 log::info!("cast ended: {reason}");
                 let mut g = sh2.lock().unwrap();
@@ -114,8 +149,15 @@ impl Drop for CastSession {
     }
 }
 
+const LINK_LOST: &str = "和對方的連線中斷";
+
 fn set_state(sh: &Mutex<PubShared>, s: PubState) {
-    sh.lock().unwrap().state = s;
+    let mut g = sh.lock().unwrap();
+    if s == PubState::Casting {
+        g.was_casting = true;
+        g.reconnect_attempt = 0;
+    }
+    g.state = s;
 }
 
 fn is_timeout(e: &SignalError) -> bool {
@@ -290,12 +332,12 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                     }
                     Err(e) if is_timeout(&e) => {
                         if last_heard.elapsed() > Duration::from_secs(5) {
-                            let _ = ev_tx.send(Ctrl::End("和對方的連線中斷".into(), None));
+                            let _ = ev_tx.send(Ctrl::End(LINK_LOST.into(), None));
                             break;
                         }
                     }
                     Err(_) => {
-                        let _ = ev_tx.send(Ctrl::End("和對方的連線中斷".into(), None));
+                        let _ = ev_tx.send(Ctrl::End(LINK_LOST.into(), None));
                         break;
                     }
                 }
@@ -353,7 +395,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         if last_ping.elapsed() >= Duration::from_secs(1) {
             last_ping = Instant::now();
             if writer.send(Message::Ping { t1: now_us() }).is_err() {
-                break "和對方的連線中斷".into();
+                break LINK_LOST.into();
             }
         }
         while let Ok(ev) = ev_rx.try_recv() {
