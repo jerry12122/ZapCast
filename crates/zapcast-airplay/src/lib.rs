@@ -195,7 +195,9 @@ impl Drop for Supervisor {
     }
 }
 
-/// Look for `uxplay` next to the ZapCast executable, then on PATH.
+/// Look for `uxplay` next to the ZapCast executable, then on PATH, then where
+/// Homebrew and Linux packages put programs (an app opened from Finder or a desktop
+/// menu may not have those folders on its PATH).
 pub fn find_uxplay() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "uxplay.exe" } else { "uxplay" };
     if let Ok(me) = std::env::current_exe() {
@@ -206,7 +208,19 @@ pub fn find_uxplay() -> Option<PathBuf> {
             }
         }
     }
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(exe)).find(|p| p.is_file()))
+    let on_path = std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(exe)).find(|p| p.is_file()));
+    on_path.or_else(|| well_known_dirs().iter().map(|d| PathBuf::from(d).join(exe)).find(|p| p.is_file()))
+}
+
+/// Folders package managers install programs into, checked after PATH.
+pub fn well_known_dirs() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["/opt/homebrew/bin", "/usr/local/bin"]
+    } else if cfg!(windows) {
+        &[]
+    } else {
+        &["/usr/bin", "/usr/local/bin"]
+    }
 }
 
 #[cfg(test)]

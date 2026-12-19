@@ -2,6 +2,12 @@
 use zapcast_app::settings::{config_dir, Settings};
 
 fn main() -> eframe::Result {
+    // The macOS/Linux launcher runs this first: getting here at all proves the FFmpeg
+    // libraries loaded, so it can explain a missing FFmpeg instead of failing silently.
+    if std::env::args().any(|a| a == "--version") {
+        println!("ZapCast {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
     // Packaging smoke test: starting at all proves every DLL the exe imports is present.
     if std::env::args().any(|a| a == "--check") {
         match zapcast_media::self_check() {

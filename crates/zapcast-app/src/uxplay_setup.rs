@@ -17,10 +17,14 @@ pub enum InstallState {
 
 /// The command that installs UxPlay on this machine, if there is a package manager for it.
 pub fn install_command() -> Option<(String, Vec<String>)> {
-    let has = |p: &str| which(p);
+    let has = |p: &str| find_program(p).is_some();
     let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    if cfg!(target_os = "macos") && has("brew") {
-        return Some(("brew".into(), v(&["install", "uxplay"])));
+    if cfg!(target_os = "macos") {
+        if let Some(brew) = find_program("brew") {
+            // Plain "brew" when it is on PATH; the full path when only Homebrew's own folder has it.
+            let name = if which("brew") { "brew".to_string() } else { brew.display().to_string() };
+            return Some((name, v(&["install", "uxplay"])));
+        }
     }
     if cfg!(target_os = "linux") && has("pkexec") {
         if has("apt-get") {
@@ -63,6 +67,12 @@ fn which(prog: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|d| d.join(prog).is_file()))
         .unwrap_or(false)
+}
+
+/// A program on PATH or in the folders Homebrew and Linux packages use.
+fn find_program(prog: &str) -> Option<std::path::PathBuf> {
+    let on_path = std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(prog)).find(|p| p.is_file()));
+    on_path.or_else(|| zapcast_airplay::well_known_dirs().iter().map(|d| std::path::Path::new(d).join(prog)).find(|p| p.is_file()))
 }
 
 #[cfg(test)]

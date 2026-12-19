@@ -619,6 +619,8 @@ pub struct Standby<'a> {
     pub airplay_on: bool,
     /// Dot colour and text of the AirPlay chip; hover text for details.
     pub airplay: (Color32, String, Option<String>),
+    /// UxPlay is missing: clicking the AirPlay chip opens the install steps.
+    pub airplay_fix: bool,
     pub fullscreen: bool,
     /// Error from starting the receiver, if it failed.
     pub error: Option<&'a str>,
@@ -629,6 +631,8 @@ pub struct StandbyOut {
     pub fullscreen: bool,
     pub pin_settings: bool,
     pub retry: bool,
+    /// The AirPlay chip was clicked to see how to install UxPlay.
+    pub airplay_setup: bool,
 }
 
 pub fn standby(ui: &mut Ui, v: Standby) -> StandbyOut {
@@ -701,8 +705,14 @@ pub fn standby(ui: &mut Ui, v: Standby) -> StandbyOut {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0 * k;
             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-            for (dot, text, hover) in &chips {
-                let r = theme::pill(ui, text, Some(*dot), 13.5 * k);
+            for (i, (dot, text, hover)) in chips.iter().enumerate() {
+                let mut r = theme::pill(ui, text, Some(*dot), 13.5 * k);
+                if i == 1 && v.airplay_fix {
+                    r = r.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if r.clicked() {
+                        out.airplay_setup = true;
+                    }
+                }
                 if let Some(h) = hover {
                     r.on_hover_text(h);
                 }

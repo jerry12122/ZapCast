@@ -43,6 +43,8 @@ pub struct Settings {
     pub web_receive_enabled: bool,
     /// "light" or "dark"; None follows the system.
     pub appearance: Option<String>,
+    /// The first-run checklist was closed with "start using"; it then only opens from settings.
+    pub setup_seen: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +72,7 @@ impl Default for Settings {
             screen_notice_seen: false,
             web_receive_enabled: false,
             appearance: None,
+            setup_seen: false,
         }
     }
 }
@@ -122,5 +125,7 @@ mod tests {
         assert!(partial.keep_awake_standby);
         assert!(!partial.confirm_required);
         assert_eq!(partial.pin_mode, PinMode::Off);
+        // People upgrading from a version without the checklist see it once.
+        assert!(!partial.setup_seen);
     }
 }

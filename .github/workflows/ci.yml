@@ -27,12 +27,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      - name: Launcher (explains a missing FFmpeg)
+        run: ci/launcher-test.sh
       - name: Package (receiver; uses the system FFmpeg)
         run: |
           cargo build --release --locked -p zapcast-app
           ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           out=dist/ZapCast-$ver-linux-x64
-          mkdir -p $out && cp target/release/zapcast README.md docs/ALPHA.md docs/THIRD_PARTY.md $out/
+          mkdir -p $out && cp README.md docs/ALPHA.md docs/THIRD_PARTY.md $out/
+          # `zapcast` is the launcher: it explains a missing FFmpeg instead of failing silently.
+          cp target/release/zapcast $out/zapcast-bin
+          install -m 755 installer/zapcast-launcher.sh $out/zapcast
+          $out/zapcast --version
           tar -C dist -czf $out.tar.gz ZapCast-$ver-linux-x64
       - uses: actions/upload-artifact@v4
         with:
@@ -100,7 +106,11 @@ jobs:
           ./target/release/zapcast --check
           ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           out=dist/ZapCast-$ver-macos-arm64
-          mkdir -p $out && cp target/release/zapcast README.md docs/ALPHA.md docs/THIRD_PARTY.md $out/
+          mkdir -p $out && cp README.md docs/ALPHA.md docs/THIRD_PARTY.md $out/
+          # `zapcast` is the launcher: it explains a missing FFmpeg instead of failing silently.
+          cp target/release/zapcast $out/zapcast-bin
+          install -m 755 installer/zapcast-launcher.sh $out/zapcast
+          $out/zapcast --version
           tar -C dist -czf $out.tar.gz ZapCast-$ver-macos-arm64
       - uses: actions/upload-artifact@v4
         with:

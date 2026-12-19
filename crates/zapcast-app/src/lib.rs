@@ -4,6 +4,7 @@ pub mod power;
 pub mod publisher;
 pub mod settings;
 pub mod settings_page;
+pub mod setup_page;
 pub mod theme;
 pub mod i18n;
 pub mod ui;
