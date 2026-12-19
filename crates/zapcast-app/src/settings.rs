@@ -31,6 +31,8 @@ pub struct Settings {
     /// "zh-TW", "en" or "zh-CN"; None follows the system language.
     pub language: Option<String>,
     pub allow_hardware_encoding: bool,
+    /// Enable hardware video decoding (D3D11VA on Windows).
+    pub allow_hardware_decoding: bool,
     pub airplay_enabled: bool,
     pub uxplay_path: Option<PathBuf>,
     /// Viewer side: publishers that paired with our PIN.
@@ -65,6 +67,7 @@ impl Default for Settings {
             show_stats: false,
             language: None,
             allow_hardware_encoding: true,
+            allow_hardware_decoding: true,
             airplay_enabled: true,
             uxplay_path: None,
             trusted_publishers: TrustStore::default(),

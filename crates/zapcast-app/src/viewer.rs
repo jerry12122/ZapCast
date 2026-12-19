@@ -17,7 +17,7 @@ use zapcast_core::proto::{compat, supports_encryption, Compat, ErrorCode, Messag
 use zapcast_core::session::{Action, DisplayState, MediaKind, Protocol, SessionManager, Source};
 use zapcast_core::{now_us, DEFAULT_SIGNAL_PORT};
 use zapcast_media::audio::{AudioPlayer, OpusDecoder};
-use zapcast_media::decoder::VideoDecoder;
+use zapcast_media::decoder::{DecoderConfig, VideoDecoder};
 use zapcast_media::VideoFrame;
 use zapcast_net::discovery::{Advert, Advertiser};
 use zapcast_net::signaling::{Conn, SignalError};
@@ -39,6 +39,8 @@ pub struct ViewerConfig {
     pub play_audio: bool,
     /// Take casts and phone cameras from browsers (docs/plan/web-receiver.md §11–§12).
     pub web_receive: bool,
+    /// Enable hardware video decoding (D3D11VA on Windows).
+    pub allow_hardware_decoding: bool,
 }
 
 /// What the standby screen shows for casting from a browser.
@@ -60,6 +62,10 @@ pub struct ViewerStats {
     pub loss_pct: f32,
     pub latency_ms: Option<f32>,
     pub drift_ms: Option<f32>,
+    /// Decoder mode: "SW" for software, "D3D11VA" for hardware.
+    pub decoder_mode: String,
+    /// Reason hardware decoding was skipped, if applicable.
+    pub decoder_hw_skip: Option<String>,
 }
 
 #[derive(Default)]
@@ -527,18 +533,32 @@ impl Inner {
         let clock = Arc::new(Mutex::new(ClockSync::default()));
         let decoded = Arc::new(AtomicU64::new(0));
         let player = if audio { self.audio_player() } else { None };
+        let allow_hw_decode = self.cfg.lock().unwrap().allow_hardware_decoding;
         // Video decode thread.
         {
             let (vrx, shared, gate, codec_now, running, clock, decoded, player) = (media.video_rx.clone(), self.shared.clone(), gate.clone(), codec_now.clone(), running.clone(), clock.clone(), decoded.clone(), player.clone());
             std::thread::Builder::new().name("viewer-decode".into()).spawn(move || {
                 let mut cur = *codec_now.lock().unwrap();
-                let mut dec = VideoDecoder::new(cur).ok();
+                let dec_cfg = DecoderConfig { allow_hardware: allow_hw_decode };
+                let mut dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
+                // Report initial decoder mode.
+                if let Some(d) = &dec {
+                    let mut s = shared.lock().unwrap();
+                    s.stats.decoder_mode = d.mode.short_name().to_string();
+                    s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
+                }
                 while running.load(Ordering::Relaxed) {
                     let Ok(f) = vrx.recv_timeout(Duration::from_millis(200)) else { continue };
                     let want = *codec_now.lock().unwrap();
                     if want != cur || dec.is_none() {
                         cur = want;
-                        dec = VideoDecoder::new(cur).ok();
+                        dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
+                        // Report decoder mode change.
+                        if let Some(d) = &dec {
+                            let mut s = shared.lock().unwrap();
+                            s.stats.decoder_mode = d.mode.short_name().to_string();
+                            s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
+                        }
                     }
                     let Some(d) = dec.as_mut() else { continue };
                     match d.decode(&f.data, f.pts_us) {
@@ -766,10 +786,17 @@ impl Inner {
         *cast.state.lock().unwrap() = CastState::Live;
         cast.ingest.request_keyframe();
         let player = if cast.audio { self.audio_player() } else { None };
-        let mut dec = match VideoDecoder::new(VideoCodec::H264) {
+        let allow_hw_decode = self.cfg.lock().unwrap().allow_hardware_decoding;
+        let dec_cfg = DecoderConfig { allow_hardware: allow_hw_decode };
+        let mut dec = match VideoDecoder::with_config(VideoCodec::H264, &dec_cfg) {
             Ok(d) => d,
             Err(e) => return ended(&e.to_string()),
         };
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.stats.decoder_mode = dec.mode.short_name().to_string();
+            s.stats.decoder_hw_skip = dec.hw_skip_reason.clone();
+        }
         let mut opus = if player.is_some() { OpusDecoder::new().ok() } else { None };
         self.shared.lock().unwrap().stats.codec = "H264 (WebRTC)".into();
         let (mut frames, mut bytes) = (0u32, 0usize);
