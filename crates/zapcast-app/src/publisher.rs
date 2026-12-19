@@ -55,6 +55,8 @@ pub struct PubStats {
     pub loss_pct: f32,
     pub rtt_ms: Option<f32>,
     pub skipped: Vec<(String, String)>,
+    /// GPU path status (Windows) or the CPU fallback reason.
+    pub gpu_path: String,
 }
 
 pub struct PubShared {
@@ -237,7 +239,8 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     // 60 fps is plenty for mirroring and halves the load on Wi-Fi links.
     let fps = req.refresh_hz.clamp(30, 60);
     let (ctx, crx) = bounded::<CaptureEvent>(4);
-    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, max_fps: fps }, ctx)?;
+    let want_gpu = req.allow_hardware && !matches!(req.source, SourceKind::TestPattern);
+    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, max_fps: fps, gpu_frames: want_gpu }, ctx)?;
     let first = loop {
         match crx.recv_timeout(Duration::from_secs(5)) {
             Ok(CaptureEvent::Frame(f)) => break f,
@@ -245,10 +248,12 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             Err(_) => anyhow::bail!("{}", t("擷取不到畫面")),
         }
     };
-    let (sw, sh_px) = (first.width & !1, first.height & !1);
+    let (first_w, first_h) = (first.width(), first.height());
+    let (sw, sh_px) = (first_w & !1, first_h & !1);
     let kbps = start_kbps(sw, sh_px, fps);
-    let mut cfg = EncoderConfig { src_width: first.width, src_height: first.height, width: sw, height: sh_px, fps, bitrate_kbps: kbps };
-    let mut enc = VideoEncoder::open(cfg, viewer_hevc, req.allow_hardware)?;
+    let mut cfg = EncoderConfig { src_width: first_w, src_height: first_h, width: sw, height: sh_px, fps, bitrate_kbps: kbps };
+    let mut enc = open_encoder(cfg, viewer_hevc, req.allow_hardware, &first)?;
+    log::info!("publisher: capture/encode path {}", enc.gpu_status);
     {
         let mut g = sh.lock().unwrap();
         g.stats.encoder = enc.candidate.label();
@@ -256,6 +261,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         g.stats.width = sw;
         g.stats.height = sh_px;
         g.stats.bitrate_kbps = kbps;
+        g.stats.gpu_path = format!("{}", enc.gpu_status);
         g.state = PubState::WaitingAccept;
     }
     conn.send(Message::Start { codec: enc.codec(), width: sw, height: sh_px, fps, bitrate_kbps: kbps, audio: req.audio, source_label: req.source_label.clone() })?;
@@ -409,15 +415,15 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let mut abr = Abr::new(kbps, now_us() / 1000);
     let mut clock = ClockSync::default();
     let mut reduced = false;
-    let mut src_size = (first.width, first.height);
+    let mut src_size = (first.width(), first.height());
     let mut last_ping = Instant::now() - Duration::from_secs(5);
     let mut frames = 0u32;
     let mut fps_at = Instant::now();
-    let mut pending: Option<zapcast_media::VideoFrame> = Some(first);
+    let mut pending: Option<zapcast_media::CapturedFrame> = Some(first);
     // Windows only delivers a captured frame when the screen changes. Keep the
     // last one so a still screen still answers keyframe requests and refreshes
     // the viewer, otherwise one lost packet freezes the picture until something moves.
-    let mut last_frame: Option<zapcast_media::VideoFrame> = None;
+    let mut last_frame: Option<zapcast_media::CapturedFrame> = None;
     let mut last_sent = Instant::now();
     let reason = 'main: loop {
         if stop.load(Ordering::Relaxed) {
@@ -463,6 +469,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                             let mut g = sh.lock().unwrap();
                             g.stats.width = cfg.width;
                             g.stats.height = cfg.height;
+                            g.stats.gpu_path = format!("{}", enc.gpu_status);
                         }
                     }
                 }
@@ -484,7 +491,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                                 // Periodic refresh of a still screen: send it whole.
                                 keyframe.store(true, Ordering::Relaxed);
                             }
-                            f.pts_us = now_us();
+                            f.set_pts_us(now_us());
                             f
                         }
                         _ => continue,
@@ -494,11 +501,11 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             },
         };
         // Window resized: keep the session, reconfigure the stream (§12.4).
-        if (frame.width, frame.height) != src_size {
-            src_size = (frame.width, frame.height);
+        if (frame.width(), frame.height()) != src_size {
+            src_size = (frame.width(), frame.height());
             let (w, h) = if reduced { reduced_size(src_size.0 & !1, src_size.1 & !1) } else { (src_size.0 & !1, src_size.1 & !1) };
-            cfg.src_width = frame.width;
-            cfg.src_height = frame.height;
+            cfg.src_width = frame.width();
+            cfg.src_height = frame.height();
             cfg.width = (w & !1).max(2);
             cfg.height = (h & !1).max(2);
             cfg.bitrate_kbps = abr.current_kbps();
@@ -508,13 +515,14 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             let mut g = sh.lock().unwrap();
             g.stats.width = cfg.width;
             g.stats.height = cfg.height;
+            g.stats.gpu_path = format!("{}", enc.gpu_status);
         }
         if keyframe.swap(false, Ordering::Relaxed) {
             enc.request_keyframe();
         }
         last_sent = Instant::now();
-        let encoded = enc.encode(&frame);
-        last_frame = Some(frame);
+        last_frame = Some(frame.clone());
+        let encoded = enc.encode_captured(frame);
         match encoded {
             Ok(pkts) => {
                 let mut s = sender.lock().unwrap();
@@ -551,13 +559,42 @@ enum Ctrl {
     End(String, Option<String>),
 }
 
+fn open_encoder(cfg: EncoderConfig, viewer_hevc: bool, allow_hardware: bool, first: &zapcast_media::CapturedFrame) -> anyhow::Result<VideoEncoder> {
+    #[cfg(windows)]
+    {
+        let pipeline = match first {
+            zapcast_media::CapturedFrame::Gpu(f) => match zapcast_media::d3d11::GpuPipeline::from_frame(f) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    log::warn!("publisher: GPU pipeline setup failed: {e}");
+                    None
+                }
+            },
+            zapcast_media::CapturedFrame::Cpu(_) => None,
+        };
+        VideoEncoder::open_with_gpu(cfg, viewer_hevc, allow_hardware, false, pipeline)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = first;
+        VideoEncoder::open_with_gpu(cfg, viewer_hevc, allow_hardware, false, None)
+    }
+}
+
 /// Reopen with the same encoder family that worked, falling back to the whole chain.
 fn reopen(old: &VideoEncoder, cfg: EncoderConfig) -> anyhow::Result<VideoEncoder> {
-    match VideoEncoder::open_candidate(old.candidate, cfg) {
+    match old.reopen(cfg) {
         Ok(e) => Ok(e),
         Err(e) => {
             log::warn!("reopen {} failed: {e}; trying the full chain", old.candidate.ffmpeg_name);
-            VideoEncoder::open(cfg, old.codec() == zapcast_core::proto::VideoCodec::Hevc, true)
+            #[cfg(windows)]
+            {
+                VideoEncoder::open_with_gpu(cfg, old.codec() == zapcast_core::proto::VideoCodec::Hevc, true, false, old.gpu_pipeline())
+            }
+            #[cfg(not(windows))]
+            {
+                VideoEncoder::open(cfg, old.codec() == zapcast_core::proto::VideoCodec::Hevc, true)
+            }
         }
     }
 }

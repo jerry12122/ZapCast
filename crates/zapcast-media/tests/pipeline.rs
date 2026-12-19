@@ -6,7 +6,7 @@ use zapcast_media::audio::{AudioChunk, Chunker, OpusDecoder, OpusEncoder, FRAME}
 use zapcast_media::capture::draw_pattern;
 use zapcast_media::decoder::VideoDecoder;
 use zapcast_media::encoder::{EncoderConfig, VideoEncoder};
-use zapcast_media::VideoFrame;
+use zapcast_media::{CapturedFrame, GpuPathStatus, VideoFrame};
 use zapcast_net::udp::{MediaReceiver, MediaSender};
 
 fn frame(n: u64, w: u32, h: u32) -> VideoFrame {
@@ -114,4 +114,43 @@ fn chunker_cuts_10ms_with_continuous_pts() {
     assert_eq!(out.len(), 2);
     assert_eq!(out[1].pts_us - out[0].pts_us, 10_000);
     assert!(out.iter().all(|c| c.samples.len() == FRAME * 2));
+}
+
+#[test]
+fn captured_frame_cpu_accessors() {
+    let f = frame(0, 640, 480);
+    let mut captured = CapturedFrame::Cpu(f.clone());
+    assert_eq!(captured.width(), 640);
+    assert_eq!(captured.height(), 480);
+    assert_eq!(captured.pts_us(), f.pts_us);
+    assert!(!captured.is_gpu());
+    captured.set_pts_us(42);
+    assert_eq!(captured.pts_us(), 42);
+    let back = captured.to_cpu().unwrap();
+    assert_eq!(back.width, f.width);
+    assert_eq!(back.data, f.data);
+}
+
+#[test]
+fn gpu_path_status_display_and_check() {
+    let active = GpuPathStatus::Active { detail: "D3D11 hardware frames".into() };
+    assert!(active.is_active());
+    assert_eq!(format!("{active}"), "GPU: D3D11 hardware frames");
+
+    let fallback = GpuPathStatus::Fallback("test reason".into());
+    assert!(!fallback.is_active());
+    assert!(format!("{fallback}").contains("test reason"));
+}
+
+#[test]
+fn encode_captured_uses_cpu_fallback_on_linux() {
+    let (w, h) = (320, 240);
+    let cfg = EncoderConfig { src_width: w, src_height: h, width: w, height: h, fps: 30, bitrate_kbps: 2000 };
+    let mut enc = VideoEncoder::open(cfg, false, false).expect("software encoder");
+    assert!(!enc.gpu_status.is_active(), "unexpected GPU path on Linux: {:?}", enc.gpu_status);
+
+    let captured = CapturedFrame::Cpu(frame(0, w, h));
+    let pkts = enc.encode_captured(captured).unwrap();
+    assert!(!pkts.is_empty());
+    assert!(pkts[0].keyframe);
 }

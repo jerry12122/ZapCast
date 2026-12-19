@@ -1,5 +1,7 @@
-//! Windows: Windows.Graphics.Capture for monitors and windows. Frames are copied to
-//! CPU memory for the encoder; handing the D3D11 texture to the encoder is future work.
+//! Windows: Windows.Graphics.Capture for monitors and windows. When `gpu_frames`
+//! is set, frames stay on the GPU as D3D11 textures; otherwise they are copied to
+//! CPU memory. A later DXGI Desktop Duplication backend can reuse
+//! [`crate::d3d11::gpu_frame_from_texture`] for the same zero-copy path.
 //! No permission needed.
 use super::*;
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
@@ -47,7 +49,7 @@ impl CaptureBackend for Wgc {
     fn start(&self, kind: &SourceKind, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
         let cursor = if opts.cursor { CursorCaptureSettings::WithCursor } else { CursorCaptureSettings::WithoutCursor };
         let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_micros(1_000_000 / opts.max_fps.clamp(1, 240) as u64));
-        let flags = (tx, stop);
+        let flags = (tx, stop, opts.gpu_frames);
         match kind {
             SourceKind::Monitor { index } => {
                 let m = Monitor::from_index(index + 1).or_else(|_| Monitor::primary()).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -70,14 +72,15 @@ impl CaptureBackend for Wgc {
 struct Handler {
     tx: Sender<CaptureEvent>,
     stop: Arc<AtomicBool>,
+    gpu_frames: bool,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
-    type Flags = (Sender<CaptureEvent>, Arc<AtomicBool>);
+    type Flags = (Sender<CaptureEvent>, Arc<AtomicBool>, bool);
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Handler { tx: ctx.flags.0, stop: ctx.flags.1 })
+        Ok(Handler { tx: ctx.flags.0, stop: ctx.flags.1, gpu_frames: ctx.flags.2 })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Result<(), Self::Error> {
@@ -89,10 +92,20 @@ impl GraphicsCaptureApiHandler for Handler {
             return Ok(()); // encoder busy: skip this frame rather than queue latency
         }
         let pts = zapcast_core::now_us();
+        if self.gpu_frames {
+            let src = unsafe { frame.as_raw_texture() };
+            match crate::d3d11::gpu_frame_from_texture(src, frame.width(), frame.height(), pts) {
+                Ok(gpu) => {
+                    let _ = self.tx.try_send(CaptureEvent::Frame(CapturedFrame::Gpu(gpu)));
+                    return Ok(());
+                }
+                Err(e) => log::warn!("capture: GPU texture copy failed, falling back to CPU: {e}"),
+            }
+        }
         let (w, h) = (frame.width(), frame.height());
         let mut buf = frame.buffer()?;
         let data = buf.as_nopadding_buffer()?.to_vec();
-        let _ = self.tx.try_send(CaptureEvent::Frame(VideoFrame { width: w, height: h, stride: w as usize * 4, data, pts_us: pts }));
+        let _ = self.tx.try_send(CaptureEvent::Frame(CapturedFrame::Cpu(VideoFrame { width: w, height: h, stride: w as usize * 4, data, pts_us: pts })));
         Ok(())
     }
 
