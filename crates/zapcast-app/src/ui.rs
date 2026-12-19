@@ -269,6 +269,11 @@ impl ZapApp {
             }
         }
         self.poll_cast();
+        if let Some(c) = &self.cast {
+            if c.shared.lock().unwrap().udp_blocked {
+                self.notice = Some(t("TCP 已連上，但一直沒收到畫面資料。UDP 媒體流量可能被 Windows 防火牆或路由器擋住了。請在接收端允許 ZapCast 的 UDP，並確認兩台在同一個區網。").into());
+            }
+        }
         let p = pal(ctx);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 24 });
         if let Some(phase) = self.cast_phase() {
@@ -732,6 +737,37 @@ impl ZapApp {
             self.close_settings();
             self.show_setup = true;
         }
+        if out.export_diagnostics {
+            let current = self.current_encoder_name();
+            let allow_probe = self.cast.is_none() && self.web_share.is_none();
+            match crate::diagnostics::export_bundle(&self.settings, current.as_deref(), allow_probe) {
+                Ok(path) => self.notice = Some(tf("診斷資訊已匯出到 {path}", &[("path", &path.display())])),
+                Err(e) => self.notice = Some(tf("無法匯出診斷資訊：{e}", &[("e", &e)])),
+            }
+        }
+        if out.open_log_folder {
+            if let Err(e) = crate::logs::open_log_folder(&crate::settings::config_dir()) {
+                self.notice = Some(tf("無法開啟記錄檔資料夾：{e}", &[("e", &e)]));
+            }
+        }
+    }
+
+    /// Encoder already open for a cast or browser share, if any. Diagnostics must
+    /// not open a second hardware encoder while one of those is running.
+    fn current_encoder_name(&self) -> Option<String> {
+        if let Some(c) = &self.cast {
+            let name = c.shared.lock().unwrap().stats.encoder.clone();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        if let Some(w) = &self.web_share {
+            let name = w.status.lock().unwrap().encoder.clone();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        None
     }
 
     // ---------- First-run checklist ----------

@@ -21,7 +21,7 @@ fn main() -> eframe::Result {
     let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    if let Ok(f) = std::fs::File::create(dir.join("zapcast.log")) {
+    if let Ok(f) = zapcast_app::logs::rotate_and_open(&dir) {
         builder.target(env_logger::Target::Pipe(Box::new(f)));
     }
     builder.init();

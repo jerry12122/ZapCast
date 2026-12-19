@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use zapcast_airplay::{AirPlayEvent, Supervisor, UxPlayConfig};
 use zapcast_core::clock::{sample, ClockSync};
 use zapcast_core::crypto::{pubkey_from_hex, pubkey_to_hex, KeyPair, SessionCrypto};
+use zapcast_core::diagnose::UdpWatch;
 use zapcast_core::keyframe::KeyframeGate;
 use zapcast_core::nic::NicChoice;
 use zapcast_core::pairing::{self, PinMode, TrustStore};
@@ -84,6 +85,8 @@ pub struct ViewerShared {
     pub trust_changed: bool,
     pub notice: Option<String>,
     pub web: Option<WebReceiveInfo>,
+    /// TCP StartOk went out but no UDP media arrived within a short window.
+    pub udp_blocked: bool,
 }
 
 enum ConnCmd {
@@ -201,9 +204,10 @@ impl Inner {
             let me = self.clone();
             std::thread::Builder::new().name("viewer-accept".into()).spawn(move || me.accept_loop(l))?;
         }
-        self.shared.lock().unwrap().listen = listen;
+        self.shared.lock().unwrap().listen = listen.clone();
         if cfg.advertise {
-            let mut adv = Advertiser::new(ifaces)?;
+            let bound: Vec<IpAddr> = listen.iter().map(|a| a.ip()).collect();
+            let mut adv = Advertiser::with_bound(ifaces, bound)?;
             adv.publish(&self.advert(port))?;
             *self.advert.lock().unwrap() = Some(adv);
         }
@@ -294,6 +298,7 @@ impl Inner {
                         s.overlay = Some((src.name.clone(), Instant::now()));
                         s.frame = None;
                         s.stats = ViewerStats::default();
+                        s.udp_blocked = false;
                     }
                     if let Some(p) = self.audio.lock().unwrap().as_ref() {
                         p.clear();
@@ -312,6 +317,7 @@ impl Inner {
                     let mut s = self.shared.lock().unwrap();
                     s.frame = None;
                     s.airplay_meta = (None, None);
+                    s.udp_blocked = false;
                 }
             }
         }
@@ -520,6 +526,8 @@ impl Inner {
         } else {
             conn.send(Message::StartOk { udp_port: media.port, session_id, enc_pubkey: None })?;
         }
+        let mut udp_watch = UdpWatch::start(Instant::now());
+        let mut udp_warned = false;
 
         let gate = Arc::new(Mutex::new(KeyframeGate::default()));
         let codec_now = Arc::new(Mutex::new(codec));
@@ -608,6 +616,20 @@ impl Inner {
                 break Err(SignalError::BadMessage("network interface went away".into()));
             }
             let now = Instant::now();
+            if media.packets_received() > 0 {
+                udp_watch.on_media();
+                if udp_warned {
+                    udp_warned = false;
+                    self.shared.lock().unwrap().udp_blocked = false;
+                }
+            } else if !udp_warned && udp_watch.udp_blocked(now) {
+                udp_warned = true;
+                let hint = t("TCP 已連上，但一直沒收到畫面資料。UDP 媒體流量可能被 Windows 防火牆或路由器擋住了。請在接收端允許 ZapCast 的 UDP，並確認兩台在同一個區網。");
+                log::warn!("no UDP media after StartOk; possible firewall or router block");
+                let mut s = self.shared.lock().unwrap();
+                s.udp_blocked = true;
+                s.notice = Some(hint.into());
+            }
             if now.duration_since(last_ping) >= Duration::from_secs(2) {
                 last_ping = now;
                 conn.send(Message::Ping { t1: now_us() })?;

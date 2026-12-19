@@ -153,6 +153,7 @@ pub struct MediaReceiver {
     /// When true, packets are dropped until `set_crypto` attaches the session key.
     require_crypto: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    packets: Arc<std::sync::atomic::AtomicU64>,
     pub video_rx: Receiver<Frame>,
     pub audio_rx: Receiver<Frame>,
 }
@@ -186,9 +187,10 @@ impl MediaReceiver {
         let crypto = Arc::new(Mutex::new(initial_crypto));
         let require = Arc::new(AtomicBool::new(require_crypto));
         let stop = Arc::new(AtomicBool::new(false));
+        let packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (vtx, vrx): (Sender<Frame>, Receiver<Frame>) = bounded(8);
         let (atx, arx) = bounded(64);
-        let (s2, st2, cr2, req2) = (shared.clone(), stop.clone(), crypto.clone(), require.clone());
+        let (s2, st2, cr2, req2, pk2) = (shared.clone(), stop.clone(), crypto.clone(), require.clone(), packets.clone());
         std::thread::Builder::new().name("udp-recv".into()).spawn(move || {
             let mut buf = vec![0u8; 2048];
             while !st2.load(Ordering::Relaxed) {
@@ -225,7 +227,7 @@ impl MediaReceiver {
 
                 let parse_len = HEADER_LEN + plain_len;
                 let Ok((h, payload)) = Header::parse(&buf[..parse_len]) else { continue };
-
+                pk2.fetch_add(1, Ordering::Relaxed);
                 let frame = {
                     let mut g = s2.lock().unwrap();
                     if h.flags & FLAG_ENCRYPTED != 0 {
@@ -250,7 +252,7 @@ impl MediaReceiver {
                 }
             }
         })?;
-        Ok(MediaReceiver { port, shared, crypto, require_crypto: require, stop, video_rx: vrx, audio_rx: arx })
+        Ok(MediaReceiver { port, shared, crypto, require_crypto: require, stop, packets, video_rx: vrx, audio_rx: arx })
     }
 
     /// Attach the session key after key exchange. Safe to call from the signaling thread
@@ -262,6 +264,11 @@ impl MediaReceiver {
 
     pub fn is_encrypted(&self) -> bool {
         self.crypto.lock().unwrap().is_some()
+    }
+
+    /// Parsed media packets received since bind. Used to detect a UDP black hole after StartOk.
+    pub fn packets_received(&self) -> u64 {
+        self.packets.load(Ordering::Relaxed)
     }
 
     /// Loss and throughput since the last call.
@@ -321,6 +328,14 @@ mod tests {
         let st = r.take_stats();
         assert_eq!(st.video_loss.loss_pct(), 0.0);
         assert!(st.bytes > 100_000);
+        assert!(r.packets_received() >= 2);
+    }
+
+    #[test]
+    fn packets_received_starts_at_zero() {
+        let lo: IpAddr = Ipv4Addr::LOCALHOST.into();
+        let r = MediaReceiver::bind(lo, 3).unwrap();
+        assert_eq!(r.packets_received(), 0);
     }
 
     #[test]
