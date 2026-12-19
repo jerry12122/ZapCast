@@ -10,6 +10,7 @@
 
 use crate::cursor_shape::{convert_masked_color, convert_monochrome, copy_color};
 use crate::VideoFrame;
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -20,11 +21,13 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
-    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use zapcast_core::cursor::{CursorPosition, CursorShape};
 
@@ -62,18 +65,29 @@ pub struct DxgiCapture {
     last_frame: Option<VideoFrame>,
     last_shape_id: u64,
     last_shape: Option<CursorShape>,
+    last_position: CursorPosition,
+    last_full_shape_at: Instant,
     pointer_shape_buffer: Vec<u8>,
-    monitor_index: usize,
+    /// Raw `HMONITOR` bits so the capture struct stays usable if moved.
+    hmonitor: usize,
     frame_held: bool,
 }
 
+/// Resend the full cursor bitmap this often so a lost UDP shape packet recovers.
+const FULL_SHAPE_INTERVAL: Duration = Duration::from_secs(1);
+
 impl DxgiCapture {
-    pub fn new(monitor_index: usize) -> Result<Self, DxgiError> {
+    /// Duplicate the DXGI output whose `DXGI_OUTPUT_DESC.Monitor` matches `hmonitor`.
+    /// `hmonitor` comes from the same `Monitor::enumerate()` list the UI uses.
+    pub fn new(hmonitor: usize) -> Result<Self, DxgiError> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| DxgiError::InitFailed(format!("CreateDXGIFactory1: {e}")))?;
-            let (adapter, output) = output_at_index(&factory, monitor_index)?;
-            let output1: IDXGIOutput1 = output.cast().map_err(|e| DxgiError::InitFailed(format!("IDXGIOutput1: {e}")))?;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()
+                .map_err(|e| DxgiError::InitFailed(format!("CreateDXGIFactory1: {e}")))?;
+            let (adapter, output) = output_for_hmonitor(&factory, HMONITOR(hmonitor as *mut _))?;
+            let output1: IDXGIOutput1 = output
+                .cast()
+                .map_err(|e| DxgiError::InitFailed(format!("IDXGIOutput1: {e}")))?;
 
             let mut device = None;
             let mut context = None;
@@ -90,7 +104,8 @@ impl DxgiCapture {
             )
             .map_err(|e| DxgiError::InitFailed(format!("D3D11CreateDevice: {e}")))?;
             let device = device.ok_or_else(|| DxgiError::InitFailed("no D3D11 device".into()))?;
-            let context = context.ok_or_else(|| DxgiError::InitFailed("no D3D11 context".into()))?;
+            let context =
+                context.ok_or_else(|| DxgiError::InitFailed("no D3D11 context".into()))?;
 
             let duplication = output1.DuplicateOutput(&device).map_err(|e| {
                 if e.code() == DXGI_ERROR_ACCESS_LOST {
@@ -101,7 +116,9 @@ impl DxgiCapture {
             })?;
             let desc: DXGI_OUTDUPL_DESC = duplication.GetDesc();
             if desc.ModeDesc.Width == 0 || desc.ModeDesc.Height == 0 {
-                return Err(DxgiError::InitFailed("desktop duplication reported an empty mode".into()));
+                return Err(DxgiError::InitFailed(
+                    "desktop duplication reported an empty mode".into(),
+                ));
             }
             Ok(DxgiCapture {
                 device,
@@ -111,18 +128,32 @@ impl DxgiCapture {
                 last_frame: None,
                 last_shape_id: 0,
                 last_shape: None,
+                last_position: CursorPosition {
+                    x: 0,
+                    y: 0,
+                    visible: false,
+                },
+                last_full_shape_at: Instant::now() - FULL_SHAPE_INTERVAL,
                 pointer_shape_buffer: vec![0u8; 256 * 256 * 4],
-                monitor_index,
+                hmonitor,
                 frame_held: false,
             })
         }
     }
 
-    pub fn acquire_frame(&mut self, timeout_ms: u32, want_cursor: bool) -> Result<(VideoFrame, Option<DxgiCursor>), DxgiError> {
+    pub fn acquire_frame(
+        &mut self,
+        timeout_ms: u32,
+        want_cursor: bool,
+    ) -> Result<(VideoFrame, Option<DxgiCursor>), DxgiError> {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            if let Err(e) = self.duplication.AcquireNextFrame(timeout_ms, &mut frame_info as *mut _, &mut resource as *mut _) {
+            if let Err(e) = self.duplication.AcquireNextFrame(
+                timeout_ms,
+                &mut frame_info as *mut _,
+                &mut resource as *mut _,
+            ) {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Err(DxgiError::Timeout);
                 }
@@ -145,7 +176,11 @@ impl DxgiCapture {
         resource: Option<IDXGIResource>,
         want_cursor: bool,
     ) -> Result<(VideoFrame, Option<DxgiCursor>), DxgiError> {
-        let cursor = if want_cursor { Some(self.read_cursor(frame_info)?) } else { None };
+        let cursor = if want_cursor {
+            Some(self.read_cursor(frame_info)?)
+        } else {
+            None
+        };
         // LastPresentTime == 0 means only the pointer moved. Reuse the last desktop image.
         if frame_info.LastPresentTime == 0 {
             if let Some(prev) = &self.last_frame {
@@ -161,8 +196,11 @@ impl DxgiCapture {
 
     fn copy_desktop(&mut self, resource: Option<IDXGIResource>) -> Result<VideoFrame, DxgiError> {
         unsafe {
-            let resource = resource.ok_or_else(|| DxgiError::Other("no desktop resource".into()))?;
-            let texture: ID3D11Texture2D = resource.cast().map_err(|e| DxgiError::Other(format!("texture cast: {e}")))?;
+            let resource =
+                resource.ok_or_else(|| DxgiError::Other("no desktop resource".into()))?;
+            let texture: ID3D11Texture2D = resource
+                .cast()
+                .map_err(|e| DxgiError::Other(format!("texture cast: {e}")))?;
             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut tex_desc as *mut _);
             let staging = self.get_or_create_staging(&tex_desc)?;
@@ -179,16 +217,28 @@ impl DxgiCapture {
             let mut data = vec![0u8; stride * h as usize];
             if !mapped.pData.is_null() {
                 for y in 0..h as usize {
-                    let src = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * row_pitch), stride.min(row_pitch));
+                    let src = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y * row_pitch),
+                        stride.min(row_pitch),
+                    );
                     data[y * stride..y * stride + src.len()].copy_from_slice(src);
                 }
             }
             self.context.Unmap(&staging, 0);
-            Ok(VideoFrame { width: w, height: h, stride, data, pts_us: zapcast_core::now_us() })
+            Ok(VideoFrame {
+                width: w,
+                height: h,
+                stride,
+                data,
+                pts_us: zapcast_core::now_us(),
+            })
         }
     }
 
-    fn get_or_create_staging(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D, DxgiError> {
+    fn get_or_create_staging(
+        &mut self,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<ID3D11Texture2D, DxgiError> {
         if let Some(ref staging) = self.staging {
             let mut existing = D3D11_TEXTURE2D_DESC::default();
             unsafe { staging.GetDesc(&mut existing as *mut _) };
@@ -202,7 +252,10 @@ impl DxgiCapture {
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -211,7 +264,11 @@ impl DxgiCapture {
         let mut staging: Option<ID3D11Texture2D> = None;
         unsafe {
             self.device
-                .CreateTexture2D(&staging_desc as *const _, None, Some(&mut staging as *mut Option<ID3D11Texture2D>))
+                .CreateTexture2D(
+                    &staging_desc as *const _,
+                    None,
+                    Some(&mut staging as *mut Option<ID3D11Texture2D>),
+                )
                 .map_err(|e| DxgiError::Other(format!("CreateTexture2D: {e}")))?;
         }
         let staging = staging.ok_or_else(|| DxgiError::Other("no staging texture".into()))?;
@@ -219,67 +276,127 @@ impl DxgiCapture {
         Ok(staging)
     }
 
-    fn read_cursor(&mut self, frame_info: &DXGI_OUTDUPL_FRAME_INFO) -> Result<DxgiCursor, DxgiError> {
+    fn read_cursor(
+        &mut self,
+        frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+    ) -> Result<DxgiCursor, DxgiError> {
         let visible = frame_info.PointerPosition.Visible.as_bool();
         let position = CursorPosition {
             x: frame_info.PointerPosition.Position.x,
             y: frame_info.PointerPosition.Position.y,
             visible,
         };
-        let shape = if frame_info.PointerShapeBufferSize > 0 {
-            self.read_shape(frame_info.PointerShapeBufferSize)?
+        self.last_position = position;
+        let mut shape = if frame_info.PointerShapeBufferSize > 0 {
+            self.read_shape(frame_info.PointerShapeBufferSize)
         } else {
-            self.last_shape.as_ref().map(|s| CursorShape::reference(s.shape_id, s.width, s.height, s.hotspot_x, s.hotspot_y))
+            self.last_shape.as_ref().map(|s| {
+                CursorShape::reference(s.shape_id, s.width, s.height, s.hotspot_x, s.hotspot_y)
+            })
         };
+        if self.last_full_shape_at.elapsed() >= FULL_SHAPE_INTERVAL {
+            if let Some(full) = self.last_shape.clone() {
+                shape = Some(full);
+                self.last_full_shape_at = Instant::now();
+            }
+        } else if shape.as_ref().is_some_and(|s| !s.is_reference()) {
+            self.last_full_shape_at = Instant::now();
+        }
         Ok(DxgiCursor { position, shape })
     }
 
-    fn read_shape(&mut self, buffer_size: u32) -> Result<Option<CursorShape>, DxgiError> {
+    /// Read the pointer bitmap. Shape failures keep the last good shape so a
+    /// transient `GetFramePointerShape` error does not tear down duplication.
+    fn read_shape(&mut self, buffer_size: u32) -> Option<CursorShape> {
         if buffer_size as usize > self.pointer_shape_buffer.len() {
             self.pointer_shape_buffer.resize(buffer_size as usize, 0);
         }
         let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
         let mut required = 0u32;
-        unsafe {
-            self.duplication
-                .GetFramePointerShape(
+        let mut attempts = 0u8;
+        loop {
+            attempts += 1;
+            let result = unsafe {
+                self.duplication.GetFramePointerShape(
                     self.pointer_shape_buffer.len() as u32,
                     self.pointer_shape_buffer.as_mut_ptr() as *mut _,
                     &mut required as *mut _,
                     &mut shape_info as *mut _,
                 )
-                .map_err(|e| DxgiError::Other(format!("GetFramePointerShape: {e}")))?;
+            };
+            match result {
+                Ok(()) => break,
+                Err(e) if e.code() == DXGI_ERROR_MORE_DATA && attempts < 4 => {
+                    let need = (required as usize)
+                        .max(self.pointer_shape_buffer.len().saturating_mul(2))
+                        .max(1);
+                    self.pointer_shape_buffer.resize(need, 0);
+                }
+                Err(e) => {
+                    log::debug!("GetFramePointerShape: {e}");
+                    return self.last_shape.clone();
+                }
+            }
         }
         let used = required.min(self.pointer_shape_buffer.len() as u32) as usize;
         let raw = &self.pointer_shape_buffer[..used];
         let kind = shape_info.Type as i32;
         let (pixels, height) = if kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 {
-            (convert_monochrome(shape_info.Width, shape_info.Height, shape_info.Pitch, raw), shape_info.Height / 2)
+            (
+                convert_monochrome(shape_info.Width, shape_info.Height, shape_info.Pitch, raw),
+                shape_info.Height / 2,
+            )
         } else if kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 {
-            (copy_color(shape_info.Width, shape_info.Height, shape_info.Pitch, raw), shape_info.Height)
+            (
+                copy_color(shape_info.Width, shape_info.Height, shape_info.Pitch, raw),
+                shape_info.Height,
+            )
         } else if kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 {
-            (convert_masked_color(shape_info.Width, shape_info.Height, shape_info.Pitch, raw), shape_info.Height)
+            (
+                convert_masked_color(shape_info.Width, shape_info.Height, shape_info.Pitch, raw),
+                shape_info.Height,
+            )
         } else {
-            return Ok(self.last_shape.clone());
+            return self.last_shape.clone();
         };
         if height == 0 || shape_info.Width == 0 {
-            return Ok(self.last_shape.clone());
+            return self.last_shape.clone();
         }
         let hotspot_x = shape_info.HotSpot.x.max(0) as u32;
         let hotspot_y = shape_info.HotSpot.y.max(0) as u32;
         let shape = CursorShape::new(shape_info.Width, height, hotspot_x, hotspot_y, pixels);
         let out = if shape.shape_id == self.last_shape_id {
-            CursorShape::reference(shape.shape_id, shape.width, shape.height, shape.hotspot_x, shape.hotspot_y)
+            CursorShape::reference(
+                shape.shape_id,
+                shape.width,
+                shape.height,
+                shape.hotspot_x,
+                shape.hotspot_y,
+            )
         } else {
             self.last_shape_id = shape.shape_id;
             self.last_shape = Some(shape.clone());
             shape
         };
-        Ok(Some(out))
+        Some(out)
     }
 
     pub fn last_shape(&self) -> Option<&CursorShape> {
         self.last_shape.as_ref()
+    }
+
+    /// Full cursor update for a still desktop, so a dropped shape packet recovers
+    /// even when DXGI reports no new pointer frame.
+    pub fn overlay_keepalive(&mut self) -> Option<DxgiCursor> {
+        if self.last_full_shape_at.elapsed() < FULL_SHAPE_INTERVAL {
+            return None;
+        }
+        let shape = self.last_shape.clone()?;
+        self.last_full_shape_at = Instant::now();
+        Some(DxgiCursor {
+            position: self.last_position,
+            shape: Some(shape),
+        })
     }
 
     pub fn reacquire(&mut self) -> Result<(), DxgiError> {
@@ -289,7 +406,7 @@ impl DxgiCapture {
             }
             self.frame_held = false;
         }
-        *self = Self::new(self.monitor_index)?;
+        *self = Self::new(self.hmonitor)?;
         Ok(())
     }
 }
@@ -304,9 +421,11 @@ impl Drop for DxgiCapture {
     }
 }
 
-fn output_at_index(factory: &IDXGIFactory1, monitor_index: usize) -> Result<(IDXGIAdapter1, IDXGIOutput), DxgiError> {
+fn output_for_hmonitor(
+    factory: &IDXGIFactory1,
+    hmonitor: HMONITOR,
+) -> Result<(IDXGIAdapter1, IDXGIOutput), DxgiError> {
     unsafe {
-        let mut seen = 0usize;
         for adapter_i in 0.. {
             let adapter = match factory.EnumAdapters1(adapter_i) {
                 Ok(a) => a,
@@ -317,16 +436,16 @@ fn output_at_index(factory: &IDXGIFactory1, monitor_index: usize) -> Result<(IDX
                     Ok(o) => o,
                     Err(_) => break,
                 };
-                let desc = output.GetDesc().map_err(|e| DxgiError::InitFailed(format!("output desc: {e}")))?;
-                if !desc.AttachedToDesktop.as_bool() {
-                    continue;
-                }
-                if seen == monitor_index {
+                let desc = output
+                    .GetDesc()
+                    .map_err(|e| DxgiError::InitFailed(format!("output desc: {e}")))?;
+                if desc.Monitor == hmonitor {
                     return Ok((adapter, output));
                 }
-                seen += 1;
             }
         }
-        Err(DxgiError::InitFailed(format!("no desktop output at index {monitor_index}")))
+        Err(DxgiError::InitFailed(
+            "no DXGI output matches the selected monitor".into(),
+        ))
     }
 }

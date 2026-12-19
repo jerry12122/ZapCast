@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 pub const PROTO_MAJOR: u16 = 1;
 pub const PROTO_MINOR: u16 = 1;
 
+/// Capability name for media encryption (X25519 + ChaCha20-Poly1305).
+pub const CAP_ENCRYPTION: &str = "enc-v1";
+
 /// Capability name for the cursor overlay channel (§12.3).
 /// When both sides advertise this, cursor data is sent separately from video.
 pub const CAP_CURSOR_OVERLAY: &str = "cursor-overlay";
@@ -47,8 +50,13 @@ pub enum Message {
         auth_nonce: Option<String>,
     },
     /// Publisher -> Viewer: proof that the user typed the right PIN.
-    Pair { nonce: String, proof: String },
-    PairResult { ok: bool },
+    Pair {
+        nonce: String,
+        proof: String,
+    },
+    PairResult {
+        ok: bool,
+    },
     /// Publisher -> Viewer: start casting.
     Start {
         codec: VideoCodec,
@@ -61,22 +69,58 @@ pub enum Message {
         source_label: String,
     },
     /// Viewer -> Publisher: accepted, send media to this UDP port.
-    StartOk { udp_port: u16, session_id: u32 },
+    /// If `enc_pubkey` is present, the viewer requests encryption and provides its X25519 public key.
+    StartOk {
+        udp_port: u16,
+        session_id: u32,
+        /// Viewer's ephemeral X25519 public key (hex, 64 chars) for media encryption.
+        /// Present when both sides advertise "enc-v1" capability.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        enc_pubkey: Option<String>,
+    },
+    /// Publisher -> Viewer: encryption key exchange reply.
+    /// Sent after StartOk when encryption is negotiated.
+    EncryptionReady {
+        /// Publisher's ephemeral X25519 public key (hex, 64 chars).
+        pubkey: String,
+    },
     /// Viewer -> Publisher: user rejected or pairing missing.
-    Rejected { reason: String },
+    Rejected {
+        reason: String,
+    },
     /// Publisher -> Viewer: stream parameters changed (resolution, fps, codec) without ending the session (§12.4).
-    Reconfigure { codec: VideoCodec, width: u32, height: u32, fps: u32 },
+    Reconfigure {
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
     Stop,
     /// Viewer -> Publisher: another source took over (§5.1).
-    Preempted { by: String },
+    Preempted {
+        by: String,
+    },
     /// Publisher -> Viewer: the window being cast was closed (§12.4).
     SourceEnded,
     KeyframeRequest,
-    Ping { t1: u64 },
-    Pong { t1: u64, t2: u64, t3: u64 },
+    Ping {
+        t1: u64,
+    },
+    Pong {
+        t1: u64,
+        t2: u64,
+        t3: u64,
+    },
     /// Viewer -> Publisher, about once per second (§12.10).
-    Stats { loss_pct: f32, recv_kbps: u32, fps: f32 },
-    Error { code: ErrorCode, message: String },
+    Stats {
+        loss_pct: f32,
+        recv_kbps: u32,
+        fps: f32,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,9 +187,16 @@ pub fn negotiate_codec(publisher_caps: &[String], viewer_caps: &[String]) -> Opt
     })
 }
 
+/// Check if both sides support media encryption.
+pub fn supports_encryption(publisher_caps: &[String], viewer_caps: &[String]) -> bool {
+    publisher_caps.iter().any(|c| c == CAP_ENCRYPTION)
+        && viewer_caps.iter().any(|c| c == CAP_ENCRYPTION)
+}
+
 /// Both sides advertise the cursor overlay channel (§12.3).
 pub fn supports_cursor_overlay(publisher_caps: &[String], viewer_caps: &[String]) -> bool {
-    publisher_caps.iter().any(|c| c == CAP_CURSOR_OVERLAY) && viewer_caps.iter().any(|c| c == CAP_CURSOR_OVERLAY)
+    publisher_caps.iter().any(|c| c == CAP_CURSOR_OVERLAY)
+        && viewer_caps.iter().any(|c| c == CAP_CURSOR_OVERLAY)
 }
 
 #[cfg(test)]
@@ -158,7 +209,14 @@ mod tests {
         let line = e.to_line();
         assert_eq!(line, "{\"msg\":{\"type\":\"keyframe-request\"}}\n");
         assert_eq!(Envelope::from_line(&line).unwrap(), e);
-        let s = Envelope { msg: Message::Stats { loss_pct: 1.5, recv_kbps: 15000, fps: 60.0 }, mac: Some("ab".into()) };
+        let s = Envelope {
+            msg: Message::Stats {
+                loss_pct: 1.5,
+                recv_kbps: 15000,
+                fps: 60.0,
+            },
+            mac: Some("ab".into()),
+        };
         assert_eq!(Envelope::from_line(&s.to_line()).unwrap(), s);
     }
 
@@ -180,11 +238,59 @@ mod tests {
 
     #[test]
     fn cursor_overlay_negotiation() {
-        let with_cursor = vec!["hevc".to_string(), "h264".to_string(), CAP_CURSOR_OVERLAY.to_string()];
+        let with_cursor = vec![
+            "hevc".to_string(),
+            "h264".to_string(),
+            CAP_CURSOR_OVERLAY.to_string(),
+        ];
         let without_cursor = vec!["hevc".to_string(), "h264".to_string()];
         assert!(supports_cursor_overlay(&with_cursor, &with_cursor));
         assert!(!supports_cursor_overlay(&with_cursor, &without_cursor));
         assert!(!supports_cursor_overlay(&without_cursor, &with_cursor));
         assert!(!supports_cursor_overlay(&without_cursor, &without_cursor));
+    }
+
+    #[test]
+    fn encryption_negotiation() {
+        let with_enc = vec!["hevc".to_string(), CAP_ENCRYPTION.to_string()];
+        let without_enc = vec!["hevc".to_string()];
+        assert!(supports_encryption(&with_enc, &with_enc));
+        assert!(!supports_encryption(&with_enc, &without_enc));
+        assert!(!supports_encryption(&without_enc, &with_enc));
+        assert!(!supports_encryption(&without_enc, &without_enc));
+    }
+
+    #[test]
+    fn start_ok_with_encryption_serializes() {
+        let msg = Message::StartOk {
+            udp_port: 12345,
+            session_id: 999,
+            enc_pubkey: Some("abcd".into()),
+        };
+        let env = Envelope::plain(msg.clone());
+        let line = env.to_line();
+        assert!(line.contains("enc_pubkey"));
+        assert!(line.contains("abcd"));
+        let back = Envelope::from_line(&line).unwrap();
+        assert_eq!(back.msg, msg);
+
+        // Without enc_pubkey
+        let msg_no_enc = Message::StartOk {
+            udp_port: 1,
+            session_id: 2,
+            enc_pubkey: None,
+        };
+        let line2 = Envelope::plain(msg_no_enc).to_line();
+        assert!(!line2.contains("enc_pubkey"));
+    }
+
+    #[test]
+    fn encryption_ready_roundtrip() {
+        let msg = Message::EncryptionReady {
+            pubkey: "deadbeef".into(),
+        };
+        let env = Envelope::plain(msg.clone());
+        let back = Envelope::from_line(&env.to_line()).unwrap();
+        assert_eq!(back.msg, msg);
     }
 }

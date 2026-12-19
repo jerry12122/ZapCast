@@ -8,7 +8,10 @@ use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
-use windows_capture::settings::{ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings};
+use windows_capture::settings::{
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+};
 use windows_capture::window::Window;
 use zapcast_core::cursor::{CursorPosition, CursorUpdate};
 
@@ -16,7 +19,7 @@ pub struct Wgc;
 
 impl CaptureBackend for Wgc {
     fn name(&self) -> &'static str {
-        "dxgi"
+        "wgc"
     }
 
     fn picker(&self) -> Picker {
@@ -29,7 +32,11 @@ impl CaptureBackend for Wgc {
             for (i, m) in ms.iter().enumerate() {
                 let (w, h) = (m.width().unwrap_or(0), m.height().unwrap_or(0));
                 let hz = m.refresh_rate().unwrap_or(60);
-                v.push(SourceInfo { kind: SourceKind::Monitor { index: i }, label: format!("螢幕 {}（{}x{} {}Hz）", i + 1, w, h, hz), refresh_hz: hz });
+                v.push(SourceInfo {
+                    kind: SourceKind::Monitor { index: i },
+                    label: format!("螢幕 {}（{}x{} {}Hz）", i + 1, w, h, hz),
+                    refresh_hz: hz,
+                });
             }
         }
         if let Ok(ws) = Window::enumerate() {
@@ -41,13 +48,26 @@ impl CaptureBackend for Wgc {
                     continue;
                 }
                 let proc_name = w.process_name().unwrap_or_default();
-                v.push(SourceInfo { kind: SourceKind::Window { id: w.as_raw_hwnd() as usize as u64, pid }, label: format!("視窗：{title}（{proc_name}）"), refresh_hz: 60 });
+                v.push(SourceInfo {
+                    kind: SourceKind::Window {
+                        id: w.as_raw_hwnd() as usize as u64,
+                        pid,
+                    },
+                    label: format!("視窗：{title}（{proc_name}）"),
+                    refresh_hz: 60,
+                });
             }
         }
         v
     }
 
-    fn start(&self, kind: &SourceKind, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+    fn start(
+        &self,
+        kind: &SourceKind,
+        opts: CaptureOptions,
+        tx: Sender<CaptureEvent>,
+        stop: Arc<AtomicBool>,
+    ) -> anyhow::Result<()> {
         match kind {
             SourceKind::Monitor { index } => {
                 if start_dxgi(*index, opts, tx.clone(), stop.clone()).is_ok() {
@@ -60,7 +80,9 @@ impl CaptureBackend for Wgc {
                 start_wgc(kind, bake_opts(opts), tx, stop)
             }
             SourceKind::Window { .. } => start_wgc(kind, bake_opts(opts), tx, stop),
-            SourceKind::SystemPicker => anyhow::bail!("Windows lists its sources; there is no system picker"),
+            SourceKind::SystemPicker => {
+                anyhow::bail!("Windows lists its sources; there is no system picker")
+            }
             SourceKind::TestPattern => unreachable!(),
         }
     }
@@ -68,22 +90,46 @@ impl CaptureBackend for Wgc {
 
 /// WGC always bakes the cursor when the user asked to show it. Overlay is DXGI-only.
 fn bake_opts(opts: CaptureOptions) -> CaptureOptions {
-    CaptureOptions { cursor: opts.cursor || opts.cursor_overlay, cursor_overlay: false, max_fps: opts.max_fps }
+    CaptureOptions {
+        cursor: opts.cursor || opts.cursor_overlay,
+        cursor_overlay: false,
+        max_fps: opts.max_fps,
+    }
 }
 
 fn hide_overlay(tx: &Sender<CaptureEvent>) {
     let _ = tx.try_send(CaptureEvent::Cursor(CursorUpdate {
         pts_us: zapcast_core::now_us(),
-        position: CursorPosition { x: 0, y: 0, visible: false },
+        position: CursorPosition {
+            x: 0,
+            y: 0,
+            visible: false,
+        },
         shape: None,
     }));
 }
 
-fn start_dxgi(index: usize, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+fn monitor_hmonitor(index: usize) -> anyhow::Result<usize> {
+    // Same order as `list()`: `Monitor::enumerate()`, not DXGI adapter order.
+    // Pass the handle as usize so the capture thread can take it (`HMONITOR` is not `Send`).
+    let m = Monitor::from_index(index + 1)
+        .or_else(|_| Monitor::primary())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(m.as_raw_hmonitor() as usize)
+}
+
+fn start_dxgi(
+    index: usize,
+    opts: CaptureOptions,
+    tx: Sender<CaptureEvent>,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let hmonitor = monitor_hmonitor(index)?;
     // Duplicate on the capture thread and wait for the result so start() can fall back to WGC.
     let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
-    std::thread::Builder::new().name("dxgi-capture".into()).spawn(move || {
-        match DxgiCapture::new(index) {
+    std::thread::Builder::new()
+        .name("dxgi-capture".into())
+        .spawn(move || match DxgiCapture::new(hmonitor) {
             Ok(cap) => {
                 let _ = ready_tx.send(Ok(()));
                 dxgi_loop(index, cap, opts, tx, stop);
@@ -91,8 +137,7 @@ fn start_dxgi(index: usize, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop
             Err(e) => {
                 let _ = ready_tx.send(Err(e.to_string()));
             }
-        }
-    })?;
+        })?;
     match ready_rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => anyhow::bail!("{e}"),
@@ -100,26 +145,83 @@ fn start_dxgi(index: usize, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop
     }
 }
 
-fn dxgi_loop(index: usize, mut cap: DxgiCapture, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) {
+fn cursor_has_full_shape(update: &CursorUpdate) -> bool {
+    update.shape.as_ref().is_some_and(|s| !s.is_reference())
+}
+
+/// Send a cursor update. A full bitmap that does not fit is kept in `pending`
+/// so a later loop can retry; position-only updates may be dropped.
+fn offer_cursor(
+    tx: &Sender<CaptureEvent>,
+    pending: &mut Option<CursorUpdate>,
+    update: CursorUpdate,
+) -> bool {
+    if let Some(prev) = pending.take() {
+        match tx.try_send(CaptureEvent::Cursor(prev)) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(CaptureEvent::Cursor(u))) => {
+                *pending = Some(u);
+                if cursor_has_full_shape(&update) {
+                    *pending = Some(update);
+                }
+                return true;
+            }
+            Err(crossbeam_channel::TrySendError::Full(_)) => {}
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    match tx.try_send(CaptureEvent::Cursor(update)) {
+        Ok(()) => true,
+        Err(crossbeam_channel::TrySendError::Full(CaptureEvent::Cursor(u))) => {
+            if cursor_has_full_shape(&u) {
+                *pending = Some(u);
+            }
+            true
+        }
+        Err(crossbeam_channel::TrySendError::Full(_)) => true,
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+fn dxgi_loop(
+    index: usize,
+    mut cap: DxgiCapture,
+    opts: CaptureOptions,
+    tx: Sender<CaptureEvent>,
+    stop: Arc<AtomicBool>,
+) {
     let fps = opts.max_fps.clamp(1, 240);
     let timeout_ms = (1000 / fps).max(1);
     let want_pointer = opts.cursor || opts.cursor_overlay;
     let overlay = opts.cursor_overlay && opts.cursor;
     let mut lost = 0u32;
+    let mut pending_cursor: Option<CursorUpdate> = None;
     while !stop.load(Ordering::Relaxed) {
         match cap.acquire_frame(timeout_ms, want_pointer) {
             Ok((mut frame, cursor)) => {
                 lost = 0;
                 if let Some(cur) = cursor {
                     if overlay {
-                        let update = CursorUpdate { pts_us: frame.pts_us, position: cur.position, shape: cur.shape };
-                        match tx.try_send(CaptureEvent::Cursor(update)) {
-                            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+                        let update = CursorUpdate {
+                            pts_us: frame.pts_us,
+                            position: cur.position,
+                            shape: cur.shape,
+                        };
+                        if !offer_cursor(&tx, &mut pending_cursor, update) {
+                            return;
                         }
                     } else if opts.cursor && cur.position.visible {
                         if let Some(shape) = cap.last_shape() {
-                            blend_cursor(&mut frame, &shape.pixels, shape.width, shape.height, shape.hotspot_x, shape.hotspot_y, cur.position.x, cur.position.y);
+                            blend_cursor(
+                                &mut frame,
+                                &shape.pixels,
+                                shape.width,
+                                shape.height,
+                                shape.hotspot_x,
+                                shape.hotspot_y,
+                                cur.position.x,
+                                cur.position.y,
+                            );
                         }
                     }
                 }
@@ -127,8 +229,27 @@ fn dxgi_loop(index: usize, mut cap: DxgiCapture, opts: CaptureOptions, tx: Sende
                     return;
                 }
             }
-            Err(DxgiError::Timeout) => {}
-            Err(DxgiError::AccessLost) | Err(DxgiError::Other(_)) | Err(DxgiError::InitFailed(_)) => {
+            Err(DxgiError::Timeout) => {
+                if overlay {
+                    if let Some(cur) = cap.overlay_keepalive() {
+                        let update = CursorUpdate {
+                            pts_us: zapcast_core::now_us(),
+                            position: cur.position,
+                            shape: cur.shape,
+                        };
+                        if !offer_cursor(&tx, &mut pending_cursor, update) {
+                            return;
+                        }
+                    } else if let Some(update) = pending_cursor.take() {
+                        if !offer_cursor(&tx, &mut pending_cursor, update) {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(DxgiError::AccessLost)
+            | Err(DxgiError::Other(_))
+            | Err(DxgiError::InitFailed(_)) => {
                 lost += 1;
                 log::info!("DXGI duplication lost ({lost}); reacquiring");
                 std::thread::sleep(Duration::from_millis(50));
@@ -142,33 +263,78 @@ fn dxgi_loop(index: usize, mut cap: DxgiCapture, opts: CaptureOptions, tx: Sende
     }
 }
 
-fn fallback_wgc(index: usize, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) {
+fn fallback_wgc(
+    index: usize,
+    opts: CaptureOptions,
+    tx: Sender<CaptureEvent>,
+    stop: Arc<AtomicBool>,
+) {
     if opts.cursor_overlay {
         hide_overlay(&tx);
     }
-    if let Err(e) = start_wgc(&SourceKind::Monitor { index }, bake_opts(opts), tx.clone(), stop) {
+    if let Err(e) = start_wgc(
+        &SourceKind::Monitor { index },
+        bake_opts(opts),
+        tx.clone(),
+        stop,
+    ) {
         log::warn!("WGC fallback failed: {e}");
         let _ = tx.send(CaptureEvent::Ended);
     }
 }
 
-fn start_wgc(kind: &SourceKind, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
-    let cursor = if opts.cursor { CursorCaptureSettings::WithCursor } else { CursorCaptureSettings::WithoutCursor };
-    let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_micros(1_000_000 / opts.max_fps.clamp(1, 240) as u64));
+fn start_wgc(
+    kind: &SourceKind,
+    opts: CaptureOptions,
+    tx: Sender<CaptureEvent>,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let cursor = if opts.cursor {
+        CursorCaptureSettings::WithCursor
+    } else {
+        CursorCaptureSettings::WithoutCursor
+    };
+    let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_micros(
+        1_000_000 / opts.max_fps.clamp(1, 240) as u64,
+    ));
     let flags = (tx, stop);
     match kind {
         SourceKind::Monitor { index } => {
-            let m = Monitor::from_index(index + 1).or_else(|_| Monitor::primary()).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let s = Settings::new(m, cursor, DrawBorderSettings::Default, SecondaryWindowSettings::Default, interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, flags);
-            Handler::start_free_threaded(s).map_err(|e| anyhow::anyhow!("capture start failed: {e}"))?;
+            let m = Monitor::from_index(index + 1)
+                .or_else(|_| Monitor::primary())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let s = Settings::new(
+                m,
+                cursor,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                interval,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                flags,
+            );
+            Handler::start_free_threaded(s)
+                .map_err(|e| anyhow::anyhow!("capture start failed: {e}"))?;
         }
         SourceKind::Window { id, .. } => {
             let w = Window::from_raw_hwnd(*id as usize as *mut std::ffi::c_void);
             anyhow::ensure!(w.is_valid(), "window is gone");
-            let s = Settings::new(w, cursor, DrawBorderSettings::Default, SecondaryWindowSettings::Default, interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, flags);
-            Handler::start_free_threaded(s).map_err(|e| anyhow::anyhow!("capture start failed: {e}"))?;
+            let s = Settings::new(
+                w,
+                cursor,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                interval,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                flags,
+            );
+            Handler::start_free_threaded(s)
+                .map_err(|e| anyhow::anyhow!("capture start failed: {e}"))?;
         }
-        SourceKind::SystemPicker => anyhow::bail!("Windows lists its sources; there is no system picker"),
+        SourceKind::SystemPicker => {
+            anyhow::bail!("Windows lists its sources; there is no system picker")
+        }
         SourceKind::TestPattern => unreachable!(),
     }
     Ok(())
@@ -184,10 +350,17 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Handler { tx: ctx.flags.0, stop: ctx.flags.1 })
+        Ok(Handler {
+            tx: ctx.flags.0,
+            stop: ctx.flags.1,
+        })
     }
 
-    fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Result<(), Self::Error> {
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut Frame,
+        control: InternalCaptureControl,
+    ) -> Result<(), Self::Error> {
         if self.stop.load(Ordering::Relaxed) {
             control.stop();
             return Ok(());
@@ -199,7 +372,13 @@ impl GraphicsCaptureApiHandler for Handler {
         let (w, h) = (frame.width(), frame.height());
         let mut buf = frame.buffer()?;
         let data = buf.as_nopadding_buffer()?.to_vec();
-        let _ = self.tx.try_send(CaptureEvent::Frame(VideoFrame { width: w, height: h, stride: w as usize * 4, data, pts_us: pts }));
+        let _ = self.tx.try_send(CaptureEvent::Frame(VideoFrame {
+            width: w,
+            height: h,
+            stride: w as usize * 4,
+            data,
+            pts_us: pts,
+        }));
         Ok(())
     }
 
