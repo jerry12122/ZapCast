@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zapcast_core::abr::{start_kbps, Abr, AbrDecision};
 use zapcast_core::clock::{sample, ClockSync};
+use zapcast_core::crypto::{pubkey_from_hex, pubkey_to_hex, KeyPair, SessionCrypto};
 use zapcast_core::layout::reduced_size;
 use zapcast_core::packet::StreamKind;
 use zapcast_core::pairing::{self, TrustStore};
-use zapcast_core::proto::{compat, Compat, Message, PROTO_MAJOR, PROTO_MINOR};
+use zapcast_core::proto::{compat, supports_encryption, Compat, Message, PROTO_MAJOR, PROTO_MINOR};
 use zapcast_core::now_us;
 use zapcast_media::audio::{start_capture, AudioChunk, OpusEncoder};
 use zapcast_media::capture::{self, CaptureEvent, CaptureOptions, SourceKind};
@@ -203,7 +204,8 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         Message::Error { message, .. } => anyhow::bail!("{}", tf("對方拒絕連線：{message}", &[("message", &message)])),
         other => anyhow::bail!("{}", tf("對方回應不正確：{other}", &[("other", &format!("{other:?}"))])),
     };
-    // Pairing (§12.13).
+    // Pairing (§12.13). The pairing key, when present, is mixed into the media key.
+    let mut pairing_key: Option<[u8; 32]> = None;
     if let Some(nonce) = pair_nonce {
         let pin = ask_pin(&sh, &stop, false).ok_or_else(|| anyhow::anyhow!("{}", t("已取消配對")))?;
         let key = pairing::derive_key(pin.trim(), &nonce, &req.device_id);
@@ -211,6 +213,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         match conn.recv()? {
             Message::PairResult { ok: true } => {
                 conn.set_auth(key, nonce);
+                pairing_key = Some(key);
                 sh.lock().unwrap().new_trust = Some((req.viewer_id.clone(), req.viewer_name.clone(), key));
             }
             _ => {
@@ -221,12 +224,14 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     } else if let Some(nonce) = auth_nonce {
         let key = req.trusted.key(&req.viewer_id).ok_or_else(|| anyhow::anyhow!("{}", t("對方記得這台電腦，但這台沒有配對紀錄。請在對方設定裡撤銷信任後重新配對")))?;
         conn.set_auth(key, nonce);
+        pairing_key = Some(key);
     }
     if stop.load(Ordering::Relaxed) {
         let _ = conn.send(Message::Stop);
         return Ok(t("已停止").into());
     }
     let viewer_hevc = caps.iter().any(|c| c == "hevc");
+    let use_encryption = supports_encryption(&crate::local_caps(), &caps);
 
     // Capture first so we know the size.
     // 60 fps is plenty for mirroring and halves the load on Wi-Fi links.
@@ -257,7 +262,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     conn.set_read_timeout(Some(Duration::from_millis(200)))?;
     let deadline = Instant::now() + Duration::from_secs(70);
     let mut last_ping = Instant::now();
-    let (udp_port, session_id) = loop {
+    let (udp_port, session_id, viewer_enc_pubkey) = loop {
         if stop.load(Ordering::Relaxed) {
             let _ = conn.send(Message::Stop);
             return Ok(t("已停止").into());
@@ -274,7 +279,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             last_ping = Instant::now();
         }
         match conn.recv() {
-            Ok(Message::StartOk { udp_port, session_id }) => break (udp_port, session_id),
+            Ok(Message::StartOk { udp_port, session_id, enc_pubkey }) => break (udp_port, session_id, enc_pubkey),
             Ok(Message::Rejected { reason }) => anyhow::bail!("{}", tf("對方拒絕：{reason}", &[("reason", &reason)])),
             Ok(Message::Preempted { by }) => {
                 sh.lock().unwrap().preempted_by = Some(by.clone());
@@ -288,7 +293,33 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         }
     };
     let local_ip = conn.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    let sender = Arc::new(Mutex::new(MediaSender::new(local_ip, SocketAddr::new(req.addr.ip(), udp_port), session_id)?));
+
+    // Key exchange for media encryption. If both sides advertised enc-v1, a missing
+    // or invalid viewer key is fatal: do not fall back to a plaintext stream.
+    let session_crypto: Option<SessionCrypto> = if use_encryption {
+        let Some(viewer_pubkey_hex) = viewer_enc_pubkey else {
+            anyhow::bail!("對方要求媒體加密，但沒有提供公鑰");
+        };
+        let Some(viewer_pubkey) = pubkey_from_hex(&viewer_pubkey_hex) else {
+            anyhow::bail!("對方的媒體加密公鑰無效");
+        };
+        let our_keypair = KeyPair::generate();
+        let our_pubkey_hex = pubkey_to_hex(&our_keypair.public_bytes());
+        let shared_secret = our_keypair
+            .diffie_hellman(&viewer_pubkey)
+            .map_err(|e| anyhow::anyhow!("媒體金鑰交換失敗：{e}"))?;
+        conn.send(Message::EncryptionReady { pubkey: our_pubkey_hex })?;
+        Some(SessionCrypto::derive(&shared_secret, session_id, pairing_key.as_ref()))
+    } else {
+        None
+    };
+
+    let sender = Arc::new(Mutex::new(if let Some(crypto) = session_crypto {
+        log::info!("media encryption enabled (ChaCha20-Poly1305)");
+        MediaSender::new_encrypted(local_ip, SocketAddr::new(req.addr.ip(), udp_port), session_id, crypto)?
+    } else {
+        MediaSender::new(local_ip, SocketAddr::new(req.addr.ip(), udp_port), session_id)?
+    }));
     sender.lock().unwrap().set_pace_kbps(pace_for(kbps));
     set_state(&sh, PubState::Casting);
 

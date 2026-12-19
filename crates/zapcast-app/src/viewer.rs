@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zapcast_airplay::{AirPlayEvent, Supervisor, UxPlayConfig};
 use zapcast_core::clock::{sample, ClockSync};
+use zapcast_core::crypto::{pubkey_from_hex, pubkey_to_hex, KeyPair, SessionCrypto};
 use zapcast_core::keyframe::KeyframeGate;
 use zapcast_core::nic::NicChoice;
 use zapcast_core::pairing::{self, PinMode, TrustStore};
-use zapcast_core::proto::{compat, Compat, ErrorCode, Message, VideoCodec, PROTO_MAJOR, PROTO_MINOR};
+use zapcast_core::proto::{compat, supports_encryption, Compat, ErrorCode, Message, VideoCodec, PROTO_MAJOR, PROTO_MINOR};
 use zapcast_core::session::{Action, DisplayState, MediaKind, Protocol, SessionManager, Source};
 use zapcast_core::{now_us, DEFAULT_SIGNAL_PORT};
 use zapcast_media::audio::{AudioPlayer, OpusDecoder};
@@ -359,13 +360,15 @@ impl Inner {
             return Ok(());
         }
         let cfg = self.cfg.lock().unwrap().clone();
-        // Pairing / authentication (§12.13).
+        // Pairing / authentication (§12.13). Keep the pairing key for media-key binding.
+        let mut pairing_key: Option<[u8; 32]> = None;
         if cfg.pin_mode != PinMode::Off {
             let known = if cfg.pin_mode == PinMode::Fixed { cfg.trusted.key(&device_id) } else { None };
             if let Some(key) = known {
                 let nonce = pairing::random_nonce();
                 conn.send(Message::Welcome { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, name: cfg.name.clone(), caps: crate::local_caps(), pair_nonce: None, auth_nonce: Some(nonce.clone()) })?;
                 conn.set_auth(key, nonce);
+                pairing_key = Some(key);
             } else {
                 let pin = if cfg.pin_mode == PinMode::Random { pairing::random_pin() } else { cfg.fixed_pin.clone() };
                 if cfg.pin_mode == PinMode::Random {
@@ -381,6 +384,7 @@ impl Inner {
                     Some(key) => {
                         conn.send(Message::PairResult { ok: true })?;
                         conn.set_auth(key, nonce);
+                        pairing_key = Some(key);
                         if cfg.pin_mode == PinMode::Fixed {
                             let mut s = self.shared.lock().unwrap();
                             s.trusted.insert(&device_id, &name, &key);
@@ -410,17 +414,28 @@ impl Inner {
             conn.send(Message::Error { code: ErrorCode::CodecUnsupported, message: format!("{codec:?}") })?;
             return Ok(());
         }
+        let use_encryption = supports_encryption(&caps, &crate::local_caps());
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = bounded::<ConnCmd>(8);
         self.conns.lock().unwrap().insert(id, tx);
-        let result = self.clone().session(conn, id, name, codec, audio, rx);
+        let result = self.clone().session(conn, id, name, codec, audio, rx, use_encryption, pairing_key);
         self.conns.lock().unwrap().remove(&id);
         let acts = self.manager.lock().unwrap().ended(id);
         self.apply(acts);
         result
     }
 
-    fn session(self: Arc<Self>, mut conn: Conn, id: u64, name: String, codec: VideoCodec, audio: bool, rx: Receiver<ConnCmd>) -> Result<(), SignalError> {
+    fn session(
+        self: Arc<Self>,
+        mut conn: Conn,
+        id: u64,
+        name: String,
+        codec: VideoCodec,
+        audio: bool,
+        rx: Receiver<ConnCmd>,
+        use_encryption: bool,
+        pairing_key: Option<[u8; 32]>,
+    ) -> Result<(), SignalError> {
         let src = Source { id, protocol: Protocol::Native, kind: MediaKind::Mirror, name: name.clone() };
         let acts = self.manager.lock().unwrap().request(src);
         self.apply(acts);
@@ -454,8 +469,57 @@ impl Inner {
         }
         let local_ip = conn_local_ip(&conn);
         let session_id: u32 = rand::random();
-        let media = MediaReceiver::bind(local_ip, session_id)?;
-        conn.send(Message::StartOk { udp_port: media.port, session_id })?;
+        // When encryption is negotiated, drop UDP until the session key is attached
+        // so early ciphertext is never treated as plaintext.
+        let media = if use_encryption {
+            MediaReceiver::bind_awaiting_crypto(local_ip, session_id)
+        } else {
+            MediaReceiver::bind(local_ip, session_id)
+        }
+        .map_err(SignalError::Io)?;
+
+        if use_encryption {
+            let our_keypair = KeyPair::generate();
+            let our_pubkey_hex = pubkey_to_hex(&our_keypair.public_bytes());
+            conn.send(Message::StartOk { udp_port: media.port, session_id, enc_pubkey: Some(our_pubkey_hex) })?;
+
+            conn.set_read_timeout(Some(Duration::from_millis(500)))?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut attached = false;
+            while Instant::now() < deadline {
+                match conn.recv() {
+                    Ok(Message::EncryptionReady { pubkey }) => {
+                        let Some(pub_pubkey) = pubkey_from_hex(&pubkey) else {
+                            conn.send(Message::Error { code: ErrorCode::AuthFailed, message: "invalid encryption public key".into() })?;
+                            return Ok(());
+                        };
+                        let shared_secret = match our_keypair.diffie_hellman(&pub_pubkey) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                conn.send(Message::Error { code: ErrorCode::AuthFailed, message: "weak encryption public key".into() })?;
+                                return Ok(());
+                            }
+                        };
+                        let crypto = SessionCrypto::derive(&shared_secret, session_id, pairing_key.as_ref());
+                        media.set_crypto(crypto);
+                        log::info!("media encryption enabled (ChaCha20-Poly1305)");
+                        attached = true;
+                        break;
+                    }
+                    Ok(Message::Stop) => return Ok(()),
+                    Ok(Message::Ping { t1 }) => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+                    Ok(_) => {}
+                    Err(SignalError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if !attached {
+                conn.send(Message::Error { code: ErrorCode::AuthFailed, message: "media encryption handshake timed out".into() })?;
+                return Ok(());
+            }
+        } else {
+            conn.send(Message::StartOk { udp_port: media.port, session_id, enc_pubkey: None })?;
+        }
 
         let gate = Arc::new(Mutex::new(KeyframeGate::default()));
         let codec_now = Arc::new(Mutex::new(codec));

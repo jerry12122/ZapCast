@@ -16,5 +16,6 @@ pub mod views;
 
 /// Capabilities this build offers in `hello` / TXT (§4.1).
 pub fn local_caps() -> Vec<String> {
-    vec!["hevc".into(), "h264".into(), "opus".into()]
+    use zapcast_core::proto::CAP_ENCRYPTION;
+    vec!["hevc".into(), "h264".into(), "opus".into(), CAP_ENCRYPTION.into()]
 }
