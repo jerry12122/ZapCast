@@ -2,7 +2,11 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTO_MAJOR: u16 = 1;
-pub const PROTO_MINOR: u16 = 0;
+pub const PROTO_MINOR: u16 = 1;
+
+/// Capability name for the cursor overlay channel (§12.3).
+/// When both sides advertise this, cursor data is sent separately from video.
+pub const CAP_CURSOR_OVERLAY: &str = "cursor-overlay";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -139,6 +143,11 @@ pub fn negotiate_codec(publisher_caps: &[String], viewer_caps: &[String]) -> Opt
     })
 }
 
+/// Both sides advertise the cursor overlay channel (§12.3).
+pub fn supports_cursor_overlay(publisher_caps: &[String], viewer_caps: &[String]) -> bool {
+    publisher_caps.iter().any(|c| c == CAP_CURSOR_OVERLAY) && viewer_caps.iter().any(|c| c == CAP_CURSOR_OVERLAY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +176,15 @@ mod tests {
         assert_eq!(negotiate_codec(&all, &all), Some(VideoCodec::Hevc));
         assert_eq!(negotiate_codec(&all, &h264), Some(VideoCodec::H264));
         assert_eq!(negotiate_codec(&h264, &["hevc".to_string()]), None);
+    }
+
+    #[test]
+    fn cursor_overlay_negotiation() {
+        let with_cursor = vec!["hevc".to_string(), "h264".to_string(), CAP_CURSOR_OVERLAY.to_string()];
+        let without_cursor = vec!["hevc".to_string(), "h264".to_string()];
+        assert!(supports_cursor_overlay(&with_cursor, &with_cursor));
+        assert!(!supports_cursor_overlay(&with_cursor, &without_cursor));
+        assert!(!supports_cursor_overlay(&without_cursor, &with_cursor));
+        assert!(!supports_cursor_overlay(&without_cursor, &without_cursor));
     }
 }

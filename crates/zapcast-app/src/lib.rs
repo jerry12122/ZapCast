@@ -16,5 +16,5 @@ pub mod views;
 
 /// Capabilities this build offers in `hello` / TXT (§4.1).
 pub fn local_caps() -> Vec<String> {
-    vec!["hevc".into(), "h264".into(), "opus".into()]
+    vec!["hevc".into(), "h264".into(), "opus".into(), zapcast_core::proto::CAP_CURSOR_OVERLAY.into()]
 }

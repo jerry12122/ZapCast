@@ -6,6 +6,7 @@ pub mod abr;
 pub mod audio_sync;
 pub mod clock;
 pub mod codec;
+pub mod cursor;
 /// MSI / exe version: plain SemVer major.minor.patch (see the file's comment).
 pub mod installer_version;
 pub mod keyframe;

@@ -20,6 +20,7 @@ pub struct MediaSender {
     dest: SocketAddr,
     video: Packetizer,
     audio: Packetizer,
+    cursor: Packetizer,
     pub bytes_sent: u64,
     /// Pacing: sending a whole keyframe at once overflows Wi-Fi and hotspot
     /// queues, so packets beyond a small burst are spread at this rate.
@@ -35,7 +36,7 @@ impl MediaSender {
     pub fn new(bind_ip: IpAddr, dest: SocketAddr, session_id: u32) -> std::io::Result<Self> {
         let sock = UdpSocket::bind((bind_ip, 0))?;
         tune(&sock, true);
-        Ok(MediaSender { sock, dest, video: Packetizer::new(session_id), audio: Packetizer::new(session_id), bytes_sent: 0, pace_bps: 0, window_start: std::time::Instant::now(), window_bytes: 0 })
+        Ok(MediaSender { sock, dest, video: Packetizer::new(session_id), audio: Packetizer::new(session_id), cursor: Packetizer::new(session_id), bytes_sent: 0, pace_bps: 0, window_start: std::time::Instant::now(), window_bytes: 0 })
     }
 
     /// Spread video at `kbps` (0 turns pacing off). Callers pass a few times the
@@ -69,6 +70,7 @@ impl MediaSender {
         let p = match kind {
             StreamKind::Video => &mut self.video,
             StreamKind::Audio => &mut self.audio,
+            StreamKind::Cursor => &mut self.cursor,
         };
         let pkts = p.packetize(kind, pts_us, keyframe, data);
         for pkt in pkts {
@@ -98,6 +100,7 @@ pub struct RecvStats {
 struct Shared {
     video: Reassembler,
     audio: Reassembler,
+    cursor: Reassembler,
     bytes: u64,
 }
 
@@ -107,6 +110,7 @@ pub struct MediaReceiver {
     stop: Arc<AtomicBool>,
     pub video_rx: Receiver<Frame>,
     pub audio_rx: Receiver<Frame>,
+    pub cursor_rx: Receiver<Frame>,
 }
 
 impl MediaReceiver {
@@ -118,10 +122,12 @@ impl MediaReceiver {
         let mut sh = Shared::default();
         sh.video.set_session(session_id);
         sh.audio.set_session(session_id);
+        sh.cursor.set_session(session_id);
         let shared = Arc::new(Mutex::new(sh));
         let stop = Arc::new(AtomicBool::new(false));
         let (vtx, vrx): (Sender<Frame>, Receiver<Frame>) = bounded(8);
         let (atx, arx) = bounded(64);
+        let (ctx, crx) = bounded(32);
         let (s2, st2) = (shared.clone(), stop.clone());
         std::thread::Builder::new().name("udp-recv".into()).spawn(move || {
             let mut buf = vec![0u8; 2048];
@@ -137,16 +143,21 @@ impl MediaReceiver {
                     match h.kind {
                         StreamKind::Video => g.video.push(&h, payload),
                         StreamKind::Audio => g.audio.push(&h, payload),
+                        StreamKind::Cursor => g.cursor.push(&h, payload),
                     }
                 };
                 if let Some(f) = frame {
-                    let tx = if h.kind == StreamKind::Video { &vtx } else { &atx };
+                    let tx = match h.kind {
+                        StreamKind::Video => &vtx,
+                        StreamKind::Audio => &atx,
+                        StreamKind::Cursor => &ctx,
+                    };
                     // Never block the socket loop: if the consumer is slow, drop.
                     let _ = tx.try_send(f);
                 }
             }
         })?;
-        Ok(MediaReceiver { port, shared, stop, video_rx: vrx, audio_rx: arx })
+        Ok(MediaReceiver { port, shared, stop, video_rx: vrx, audio_rx: arx, cursor_rx: crx })
     }
 
     /// Loss and throughput since the last call.
@@ -176,11 +187,15 @@ mod tests {
         let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         s.send(StreamKind::Video, 1, true, &big).unwrap();
         s.send(StreamKind::Audio, 2, false, b"opus").unwrap();
+        let cursor: Vec<u8> = (0..4000u32).map(|i| (i % 199) as u8).collect();
+        s.send(StreamKind::Cursor, 3, false, &cursor).unwrap();
         let v = r.video_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(v.data, big);
         assert!(v.keyframe);
         let a = r.audio_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(a.data, b"opus");
+        let c = r.cursor_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(c.data, cursor);
         let st = r.take_stats();
         assert_eq!(st.video_loss.loss_pct(), 0.0);
         assert!(st.bytes > 100_000);

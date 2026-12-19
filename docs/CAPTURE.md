@@ -4,7 +4,7 @@ Windows、macOS、Linux 共用一個擷取介面（`crates/zapcast-media/src/cap
 
 | 平台 | 畫面 | 怎麼選來源 | 系統聲音 |
 |---|---|---|---|
-| Windows 10 1903+ | Windows.Graphics.Capture | ZapCast 列出螢幕和視窗 | WASAPI loopback（預設輸出） |
+| Windows 10 1903+ | 整個螢幕用 DXGI Desktop Duplication，失敗則退回 Windows.Graphics.Capture；視窗用 WGC | ZapCast 列出螢幕和視窗 | WASAPI loopback（預設輸出） |
 | macOS 12.3+ | ScreenCaptureKit | ZapCast 列出螢幕和視窗 | ScreenCaptureKit 系統聲音（macOS 13+），不含 ZapCast 自己的聲音 |
 | Linux Wayland | xdg-desktop-portal ScreenCast + PipeWire | 桌面自己的系統對話框 | 預設輸出的 monitor（`@DEFAULT_MONITOR@`，PulseAudio 和 PipeWire 都適用） |
 | Linux X11 | MIT-SHM `GetImage`（RandR 列螢幕） | ZapCast 列出螢幕和視窗 | 同上 |

@@ -6215,6 +6215,7 @@ dependencies = [
  "log",
  "pipewire",
  "screencapturekit",
+ "windows 0.61.3",
  "windows-capture",
  "x11rb",
  "zapcast-core",

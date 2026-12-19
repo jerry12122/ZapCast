@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zapcast_airplay::{AirPlayEvent, Supervisor, UxPlayConfig};
 use zapcast_core::clock::{sample, ClockSync};
+use zapcast_core::cursor::{bgra_to_rgba, CursorShape, CursorUpdate};
 use zapcast_core::keyframe::KeyframeGate;
 use zapcast_core::nic::NicChoice;
 use zapcast_core::pairing::{self, PinMode, TrustStore};
@@ -49,6 +50,20 @@ pub struct WebReceiveInfo {
     pub code: String,
 }
 
+/// Cursor bitmap ready for the egui canvas. Pixels are RGBA.
+#[derive(Debug, Clone)]
+pub struct OverlayCursor {
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    pub shape_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ViewerStats {
     pub codec: String,
@@ -69,6 +84,9 @@ pub struct ViewerShared {
     /// Latest decoded picture and a counter that changes with each new one.
     pub frame: Option<VideoFrame>,
     pub frame_seq: u64,
+    /// Pointer drawn on top of the video when the overlay channel is active.
+    pub cursor: Option<OverlayCursor>,
+    pub cursor_seq: u64,
     /// Source name shown briefly when a cast starts (§2.3).
     pub overlay: Option<(String, Instant)>,
     pub stats: ViewerStats,
@@ -292,6 +310,8 @@ impl Inner {
                         let mut s = self.shared.lock().unwrap();
                         s.overlay = Some((src.name.clone(), Instant::now()));
                         s.frame = None;
+                        s.cursor = None;
+                        s.cursor_seq += 1;
                         s.stats = ViewerStats::default();
                     }
                     if let Some(p) = self.audio.lock().unwrap().as_ref() {
@@ -310,6 +330,8 @@ impl Inner {
                     changed = true;
                     let mut s = self.shared.lock().unwrap();
                     s.frame = None;
+                    s.cursor = None;
+                    s.cursor_seq += 1;
                     s.airplay_meta = (None, None);
                 }
             }
@@ -504,6 +526,18 @@ impl Inner {
                 }
             }).ok();
         }
+        // Cursor overlay thread: independent of video so the pointer stays low-latency.
+        {
+            let (crx, shared, running) = (media.cursor_rx.clone(), self.shared.clone(), running.clone());
+            std::thread::Builder::new().name("viewer-cursor".into()).spawn(move || {
+                let mut cached: Option<CursorShape> = None;
+                while running.load(Ordering::Relaxed) {
+                    let Ok(f) = crx.recv_timeout(Duration::from_millis(200)) else { continue };
+                    let Some(update) = CursorUpdate::from_bytes(&f.data) else { continue };
+                    apply_cursor(&shared, &mut cached, update);
+                }
+            }).ok();
+        }
         // Audio decode thread.
         if let Some(pl) = player.clone() {
             let (arx, running) = (media.audio_rx.clone(), running.clone());
@@ -609,6 +643,11 @@ impl Inner {
             }
         };
         running.store(false, Ordering::Relaxed);
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.cursor = None;
+            s.cursor_seq += 1;
+        }
         result
     }
 
@@ -860,6 +899,55 @@ impl Inner {
             }
         }
     }
+}
+
+fn apply_cursor(shared: &Mutex<ViewerShared>, cached: &mut Option<CursorShape>, update: CursorUpdate) {
+    if let Some(shape) = update.shape {
+        if shape.is_reference() {
+            if cached.as_ref().map(|c| c.shape_id) != Some(shape.shape_id) {
+                // Wait for the full bitmap; keep the last drawn pointer.
+                let mut s = shared.lock().unwrap();
+                if let Some(cur) = s.cursor.as_mut() {
+                    cur.x = update.position.x;
+                    cur.y = update.position.y;
+                    cur.visible = update.position.visible && !cur.rgba.is_empty();
+                    s.cursor_seq += 1;
+                }
+                return;
+            }
+        } else {
+            *cached = Some(shape);
+        }
+    }
+    let mut s = shared.lock().unwrap();
+    if !update.position.visible {
+        s.cursor = Some(OverlayCursor {
+            x: update.position.x,
+            y: update.position.y,
+            visible: false,
+            shape_id: cached.as_ref().map(|c| c.shape_id).unwrap_or(0),
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: Vec::new(),
+        });
+        s.cursor_seq += 1;
+        return;
+    }
+    let Some(shape) = cached.as_ref() else { return };
+    s.cursor = Some(OverlayCursor {
+        x: update.position.x,
+        y: update.position.y,
+        visible: true,
+        shape_id: shape.shape_id,
+        width: shape.width,
+        height: shape.height,
+        hotspot_x: shape.hotspot_x,
+        hotspot_y: shape.hotspot_y,
+        rgba: bgra_to_rgba(&shape.pixels),
+    });
+    s.cursor_seq += 1;
 }
 
 fn conn_local_ip(conn: &Conn) -> IpAddr {

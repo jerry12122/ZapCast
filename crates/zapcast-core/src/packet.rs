@@ -15,6 +15,8 @@ pub const FLAG_KEYFRAME: u8 = 1;
 pub enum StreamKind {
     Video = 1,
     Audio = 2,
+    /// Cursor overlay updates. Ignored by peers that do not advertise `cursor-overlay`.
+    Cursor = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +70,7 @@ impl Header {
         let kind = match buf[3] {
             1 => StreamKind::Video,
             2 => StreamKind::Audio,
+            3 => StreamKind::Cursor,
             k => return Err(PacketError::Kind(k)),
         };
         let h = Header {
@@ -285,6 +288,15 @@ mod tests {
             let (h, pl) = Header::parse(p).unwrap();
             r.push(&h, pl)
         }).collect()
+    }
+
+    #[test]
+    fn cursor_kind_roundtrip() {
+        let h = Header { kind: StreamKind::Cursor, session_id: 1, packet_seq: 2, frame_id: 3, pts_us: 4, frag_idx: 0, frag_count: 1, flags: 0 };
+        let mut b = Vec::new();
+        h.write(&mut b);
+        let (h2, _) = Header::parse(&b).unwrap();
+        assert_eq!(h2.kind, StreamKind::Cursor);
     }
 
     #[test]

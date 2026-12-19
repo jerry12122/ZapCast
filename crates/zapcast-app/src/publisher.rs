@@ -231,11 +231,15 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     // Capture first so we know the size.
     // 60 fps is plenty for mirroring and halves the load on Wi-Fi links.
     let fps = req.refresh_hz.clamp(30, 60);
-    let (ctx, crx) = bounded::<CaptureEvent>(4);
-    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, max_fps: fps }, ctx)?;
+    let overlay = req.cursor
+        && matches!(req.source, SourceKind::Monitor { .. })
+        && zapcast_core::proto::supports_cursor_overlay(&crate::local_caps(), &caps);
+    let (ctx, crx) = bounded::<CaptureEvent>(16);
+    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, cursor_overlay: overlay, max_fps: fps }, ctx)?;
     let first = loop {
         match crx.recv_timeout(Duration::from_secs(5)) {
             Ok(CaptureEvent::Frame(f)) => break f,
+            Ok(CaptureEvent::Cursor(_)) => {}
             Ok(CaptureEvent::Ended) => anyhow::bail!("{}", t("要投的畫面已經關閉")),
             Err(_) => anyhow::bail!("{}", t("擷取不到畫面")),
         }
@@ -441,6 +445,14 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             Some(f) => f,
             None => match crx.recv_timeout(Duration::from_millis(100)) {
                 Ok(CaptureEvent::Frame(f)) => f,
+                Ok(CaptureEvent::Cursor(update)) => {
+                    if overlay {
+                        if let Err(e) = sender.lock().unwrap().send(StreamKind::Cursor, update.pts_us, false, &update.to_bytes()) {
+                            log::debug!("cursor send: {e}");
+                        }
+                    }
+                    continue;
+                }
                 Ok(CaptureEvent::Ended) => {
                     let _ = writer.send(Message::SourceEnded);
                     break t("要投的視窗已經關閉").into();

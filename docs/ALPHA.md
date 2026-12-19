@@ -17,13 +17,13 @@
 ## 驗證到哪裡
 
 - **雲端 Linux 實際跑過**：核心邏輯 34 個測試、網路與媒體測試、端對端測試（同一台機器上 Publisher → Viewer 真的走 TCP/UDP，用測試彩條編碼、傳送、解碼；搶佔；PIN 錯、PIN 對、信任後免 PIN；先問後拒絕）。這些在 Linux 上用的是軟體編碼。
-- **Windows 只有編譯和 CI 測試**：螢幕/視窗擷取、系統聲音、NVENC/AMF/QSV/Media Foundation 硬編、全螢幕呈現、UxPlay 整合都**沒有在真的 Windows 桌面和顯示卡上跑過**，要靠這次實機測試。
+- **Windows 只有編譯和 CI 測試**：DXGI Desktop Duplication、WGC 退回、游標 overlay、系統聲音、NVENC/AMF/QSV/Media Foundation 硬編、全螢幕呈現、UxPlay 整合都**沒有在真的 Windows 桌面和顯示卡上跑過**，要靠這次實機測試。
 
 ## 和規格不同的地方（已知限制）
 
-- 擷取都用 Windows Graphics Capture（螢幕也是），不是 DXGI Desktop Duplication；畫面複製到 CPU 再編碼，還不是零拷貝。
+- 整個螢幕優先用 DXGI Desktop Duplication；工作階段切換、受保護畫面或 DuplicateOutput 失敗時退回 Windows Graphics Capture。視窗擷取仍用 WGC。畫面複製到 CPU 再編碼，還不是零拷貝。
 - 解碼用 FFmpeg 軟體解碼，畫面交給 egui 顯示，還沒有 D3D11 硬解零拷貝。高解析度高 fps 時接收端 CPU 會比較吃重。
-- 游標由擷取 API 直接畫進畫面，不是另外傳游標位置。
+- 兩邊都支援 `cursor-overlay` 且投整個螢幕時，游標走獨立 UDP 通道，由接收端疊在 letterbox 畫面上。舊版對端、視窗投屏、Linux/macOS，以及 DXGI 退回 WGC 時，游標仍畫進畫面。
 - 系統聲音是整機 loopback，還沒做單一程式的聲音擷取。
 - 只有 NVENC 能不中斷地改碼率，其他編碼器改碼率時會重開一次。
 - GOP 是 10 秒加強制關鍵幀，不是無限 GOP。

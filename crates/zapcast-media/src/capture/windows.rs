@@ -1,19 +1,22 @@
-//! Windows: Windows.Graphics.Capture for monitors and windows. Frames are copied to
-//! CPU memory for the encoder; handing the D3D11 texture to the encoder is future work.
-//! No permission needed.
+//! Windows: DXGI Desktop Duplication for a whole monitor, with Windows.Graphics.Capture
+//! as the fallback and for windows. Frames are copied to CPU memory for the encoder;
+//! handing the D3D11 texture to the encoder is future work. No permission needed.
 use super::*;
+use crate::cursor_shape::blend_cursor;
+use crate::dxgi::{DxgiCapture, DxgiError};
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings};
 use windows_capture::window::Window;
+use zapcast_core::cursor::{CursorPosition, CursorUpdate};
 
 pub struct Wgc;
 
 impl CaptureBackend for Wgc {
     fn name(&self) -> &'static str {
-        "wgc"
+        "dxgi"
     }
 
     fn picker(&self) -> Picker {
@@ -45,26 +48,130 @@ impl CaptureBackend for Wgc {
     }
 
     fn start(&self, kind: &SourceKind, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
-        let cursor = if opts.cursor { CursorCaptureSettings::WithCursor } else { CursorCaptureSettings::WithoutCursor };
-        let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_micros(1_000_000 / opts.max_fps.clamp(1, 240) as u64));
-        let flags = (tx, stop);
         match kind {
             SourceKind::Monitor { index } => {
-                let m = Monitor::from_index(index + 1).or_else(|_| Monitor::primary()).map_err(|e| anyhow::anyhow!("{e}"))?;
-                let s = Settings::new(m, cursor, DrawBorderSettings::Default, SecondaryWindowSettings::Default, interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, flags);
-                Handler::start_free_threaded(s).map_err(|e| anyhow::anyhow!("capture start failed: {e}"))?;
+                if start_dxgi(*index, opts, tx.clone(), stop.clone()).is_ok() {
+                    return Ok(());
+                }
+                log::warn!("DXGI Desktop Duplication unavailable for monitor {index}; falling back to Windows.Graphics.Capture");
+                if opts.cursor_overlay {
+                    hide_overlay(&tx);
+                }
+                start_wgc(kind, bake_opts(opts), tx, stop)
             }
-            SourceKind::Window { id, .. } => {
-                let w = Window::from_raw_hwnd(*id as usize as *mut std::ffi::c_void);
-                anyhow::ensure!(w.is_valid(), "window is gone");
-                let s = Settings::new(w, cursor, DrawBorderSettings::Default, SecondaryWindowSettings::Default, interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, flags);
-                Handler::start_free_threaded(s).map_err(|e| anyhow::anyhow!("capture start failed: {e}"))?;
-            }
+            SourceKind::Window { .. } => start_wgc(kind, bake_opts(opts), tx, stop),
             SourceKind::SystemPicker => anyhow::bail!("Windows lists its sources; there is no system picker"),
             SourceKind::TestPattern => unreachable!(),
         }
-        Ok(())
     }
+}
+
+/// WGC always bakes the cursor when the user asked to show it. Overlay is DXGI-only.
+fn bake_opts(opts: CaptureOptions) -> CaptureOptions {
+    CaptureOptions { cursor: opts.cursor || opts.cursor_overlay, cursor_overlay: false, max_fps: opts.max_fps }
+}
+
+fn hide_overlay(tx: &Sender<CaptureEvent>) {
+    let _ = tx.try_send(CaptureEvent::Cursor(CursorUpdate {
+        pts_us: zapcast_core::now_us(),
+        position: CursorPosition { x: 0, y: 0, visible: false },
+        shape: None,
+    }));
+}
+
+fn start_dxgi(index: usize, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+    // Duplicate on the capture thread and wait for the result so start() can fall back to WGC.
+    let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+    std::thread::Builder::new().name("dxgi-capture".into()).spawn(move || {
+        match DxgiCapture::new(index) {
+            Ok(cap) => {
+                let _ = ready_tx.send(Ok(()));
+                dxgi_loop(index, cap, opts, tx, stop);
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e.to_string()));
+            }
+        }
+    })?;
+    match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => anyhow::bail!("{e}"),
+        Err(_) => anyhow::bail!("DXGI Desktop Duplication did not start"),
+    }
+}
+
+fn dxgi_loop(index: usize, mut cap: DxgiCapture, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) {
+    let fps = opts.max_fps.clamp(1, 240);
+    let timeout_ms = (1000 / fps).max(1);
+    let want_pointer = opts.cursor || opts.cursor_overlay;
+    let overlay = opts.cursor_overlay && opts.cursor;
+    let mut lost = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        match cap.acquire_frame(timeout_ms, want_pointer) {
+            Ok((mut frame, cursor)) => {
+                lost = 0;
+                if let Some(cur) = cursor {
+                    if overlay {
+                        let update = CursorUpdate { pts_us: frame.pts_us, position: cur.position, shape: cur.shape };
+                        match tx.try_send(CaptureEvent::Cursor(update)) {
+                            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+                        }
+                    } else if opts.cursor && cur.position.visible {
+                        if let Some(shape) = cap.last_shape() {
+                            blend_cursor(&mut frame, &shape.pixels, shape.width, shape.height, shape.hotspot_x, shape.hotspot_y, cur.position.x, cur.position.y);
+                        }
+                    }
+                }
+                if !offer(&tx, frame) {
+                    return;
+                }
+            }
+            Err(DxgiError::Timeout) => {}
+            Err(DxgiError::AccessLost) | Err(DxgiError::Other(_)) | Err(DxgiError::InitFailed(_)) => {
+                lost += 1;
+                log::info!("DXGI duplication lost ({lost}); reacquiring");
+                std::thread::sleep(Duration::from_millis(50));
+                if cap.reacquire().is_err() || lost >= 8 {
+                    log::warn!("DXGI Desktop Duplication stayed lost; falling back to Windows.Graphics.Capture");
+                    fallback_wgc(index, opts, tx, stop);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn fallback_wgc(index: usize, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) {
+    if opts.cursor_overlay {
+        hide_overlay(&tx);
+    }
+    if let Err(e) = start_wgc(&SourceKind::Monitor { index }, bake_opts(opts), tx.clone(), stop) {
+        log::warn!("WGC fallback failed: {e}");
+        let _ = tx.send(CaptureEvent::Ended);
+    }
+}
+
+fn start_wgc(kind: &SourceKind, opts: CaptureOptions, tx: Sender<CaptureEvent>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+    let cursor = if opts.cursor { CursorCaptureSettings::WithCursor } else { CursorCaptureSettings::WithoutCursor };
+    let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_micros(1_000_000 / opts.max_fps.clamp(1, 240) as u64));
+    let flags = (tx, stop);
+    match kind {
+        SourceKind::Monitor { index } => {
+            let m = Monitor::from_index(index + 1).or_else(|_| Monitor::primary()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let s = Settings::new(m, cursor, DrawBorderSettings::Default, SecondaryWindowSettings::Default, interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, flags);
+            Handler::start_free_threaded(s).map_err(|e| anyhow::anyhow!("capture start failed: {e}"))?;
+        }
+        SourceKind::Window { id, .. } => {
+            let w = Window::from_raw_hwnd(*id as usize as *mut std::ffi::c_void);
+            anyhow::ensure!(w.is_valid(), "window is gone");
+            let s = Settings::new(w, cursor, DrawBorderSettings::Default, SecondaryWindowSettings::Default, interval, DirtyRegionSettings::Default, ColorFormat::Bgra8, flags);
+            Handler::start_free_threaded(s).map_err(|e| anyhow::anyhow!("capture start failed: {e}"))?;
+        }
+        SourceKind::SystemPicker => anyhow::bail!("Windows lists its sources; there is no system picker"),
+        SourceKind::TestPattern => unreachable!(),
+    }
+    Ok(())
 }
 
 struct Handler {
