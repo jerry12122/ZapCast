@@ -189,3 +189,32 @@ Windows 版 UxPlay 要自己編譯，並需要 Apple 的 Bonjour 和 GStreamer�
 UxPlay 安裝完成	UxPlay installed	UxPlay 安装完成
 安裝失敗：{err}	Install failed: {err}	安装失败：{err}
 打開 UxPlay 說明文件	Open the UxPlay guide	打开 UxPlay 说明文档
+開始之前	Before you start	开始之前
+ZapCast 先檢查這台電腦需要的軟體。缺的可以之後再裝，裝好後這裡會自己更新，不用重開 ZapCast。	ZapCast checks the software this computer needs. You can install anything missing later; this page updates by itself once it's installed, with no need to restart ZapCast.	ZapCast 先检查这台电脑需要的软件。缺的可以之后再装，装好后这里会自己更新，不用重启 ZapCast。
+畫面和聲音的編碼解碼，已經包含在 ZapCast 裡	Encodes and decodes picture and sound; included with ZapCast	画面和声音的编解码，已经包含在 ZapCast 里
+畫面和聲音的編碼解碼，這台電腦已經裝好	Encodes and decodes picture and sound; already installed on this computer	画面和声音的编解码，这台电脑已经装好
+已就緒	Ready	已就绪
+已安裝	Installed	已安装
+AirPlay 已關閉	AirPlay off	AirPlay 已关闭
+還沒安裝	Not installed	还没安装
+接收 iPhone、iPad、Mac 的 AirPlay 投影時才需要	Only needed to receive AirPlay from iPhone, iPad or Mac	接收 iPhone、iPad、Mac 的 AirPlay 投屏时才需要
+已允許	Allowed	已允许
+還沒允許	Not allowed yet	还没允许
+螢幕錄製權限	Screen recording permission	屏幕录制权限
+把這台的畫面投出去時需要，只接收的話不用	Needed to cast this computer's screen, not to receive	把这台的画面投出去时需要，只接收的话不用
+安裝 UxPlay	Install UxPlay	安装 UxPlay
+重新檢查	Check again	重新检查
+我不需要 AirPlay	I don't need AirPlay	我不需要 AirPlay
+第一次投影時 macOS 會詢問。也可以先到「系統設定 → 隱私權與安全性 → 螢幕與系統錄音」把 ZapCast（或你用來打開它的終端機）打開。允許後 macOS 可能會請你重開 ZapCast。	macOS asks the first time you cast. You can also turn on ZapCast (or the Terminal you open it from) now in System Settings → Privacy & Security → Screen & System Audio Recording. macOS may ask you to reopen ZapCast after you allow it.	第一次投屏时 macOS 会询问。也可以先到“系统设置 → 隐私与安全性 → 录屏与系统录音”把 ZapCast（或你用来打开它的终端）打开。允许后 macOS 可能会请你重启 ZapCast。
+打開系統設定	Open System Settings	打开系统设置
+防火牆	Firewall	防火墙
+之後可以在設定 →「一般」→「前置軟體」回到這一頁。	You can come back to this page later from Settings → General → Required software.	之后可以在设置 →“常规”→“前置软件”回到这一页。
+開始使用	Start using ZapCast	开始使用
+前置軟體	Required software	前置软件
+檢查 FFmpeg、UxPlay 這些可能要另外裝的軟體	Check FFmpeg, UxPlay and other software you may need to install	检查 FFmpeg、UxPlay 这些可能要另外装的软件
+打開	Open	打开
+UxPlay 安裝完成，幾秒內會自動接上，不用重開 ZapCast	UxPlay installed; it connects in a few seconds, no need to restart ZapCast	UxPlay 安装完成，几秒内会自动接上，不用重启 ZapCast
+AirPlay 要先安裝 UxPlay	AirPlay needs UxPlay	AirPlay 要先安装 UxPlay
+點一下看安裝步驟	Click to see how to install it	点一下看安装步骤
+先安裝 Homebrew（照 brew.sh 首頁的指令），再到「終端機」執行 brew install uxplay。	Install Homebrew first (with the command on brew.sh), then run brew install uxplay in Terminal.	先安装 Homebrew（按 brew.sh 首页的命令），再到“终端”运行 brew install uxplay。
+用系統的套件管理員安裝 uxplay，例如 Ubuntu 執行 sudo apt install uxplay，Fedora 執行 sudo dnf install uxplay。	Install uxplay with your system's package manager, for example sudo apt install uxplay on Ubuntu or sudo dnf install uxplay on Fedora.	用系统的包管理器安装 uxplay，例如 Ubuntu 运行 sudo apt install uxplay，Fedora 运行 sudo dnf install uxplay。

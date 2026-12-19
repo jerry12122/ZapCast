@@ -61,6 +61,15 @@ pub struct ZapApp {
     /// A setting changed that the receiver picks up only on restart.
     pending_restart: bool,
     notice: Option<String>,
+    // First-run checklist
+    show_setup: bool,
+    /// UxPlay on this computer, rechecked every few seconds.
+    uxplay_found: Option<std::path::PathBuf>,
+    /// macOS screen recording permission, rechecked with UxPlay.
+    screen_access: Option<bool>,
+    checked_at: Instant,
+    /// The UxPlay the running receiver was started with.
+    viewer_uxplay: Option<std::path::PathBuf>,
 }
 
 fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8], mipmap: bool) -> egui::TextureHandle {
@@ -135,7 +144,13 @@ impl ZapApp {
             settings_tab: 0,
             pending_restart: false,
             notice: None,
+            show_setup: false,
+            uxplay_found: None,
+            screen_access: None,
+            checked_at: Instant::now(),
+            viewer_uxplay: None,
         };
+        app.recheck();
         app.enter_mode();
         app
     }
@@ -165,10 +180,41 @@ impl ZapApp {
         self.viewers_at = Instant::now() - Duration::from_secs(10);
     }
 
+    /// Look again for UxPlay (and macOS screen permission).
+    fn recheck(&mut self) {
+        self.checked_at = Instant::now();
+        self.uxplay_found = self.settings.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay);
+        self.screen_access = crate::setup_page::screen_access();
+    }
+
+    /// Every few seconds: when UxPlay shows up after the receiver started without it,
+    /// restart the receiver so AirPlay works without restarting ZapCast.
+    fn poll_prerequisites(&mut self) {
+        if self.checked_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.recheck();
+        if self.settings.mode != Mode::Viewer || !self.settings.airplay_enabled || self.viewer_uxplay.is_some() || self.uxplay_found.is_none() {
+            return;
+        }
+        let Some(v) = &self.viewer else { return };
+        let idle = v.shared.lock().unwrap().display.unwrap_or(DisplayState::Idle) == DisplayState::Idle;
+        if idle {
+            log::info!("UxPlay found at {:?}; restarting the receiver to turn AirPlay on", self.uxplay_found);
+            self.start_viewer();
+        }
+    }
+
+    fn setup_visible(&self) -> bool {
+        self.show_setup || !self.settings.setup_seen
+    }
+
     fn start_viewer(&mut self) {
         self.viewer = None;
+        self.recheck();
         let s = &self.settings;
-        let uxplay = if s.airplay_enabled { s.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay) } else { None };
+        let uxplay = if s.airplay_enabled { self.uxplay_found.clone() } else { None };
+        self.viewer_uxplay = uxplay.clone();
         let pin_mode = if s.pin_mode == PinMode::Fixed && s.effective_fixed_pin().is_none() { PinMode::Off } else { s.pin_mode };
         let cfg = ViewerConfig {
             device_id: s.device_id.clone(),
@@ -482,6 +528,7 @@ impl ZapApp {
                         pin: None,
                         airplay_on: false,
                         airplay: (p.faint, String::new(), None),
+                        airplay_fix: false,
                         fullscreen: self.fullscreen,
                         error: Some(self.viewer_err.as_deref().unwrap_or("")),
                     },
@@ -530,7 +577,10 @@ impl ZapApp {
         drop(g);
 
         let failed_prefix = tf("AirPlay 無法啟動：{e}", &[("e", &"")]);
-        let airplay = if !self.settings.airplay_enabled || airplay_status == t("AirPlay 未啟用") {
+        let airplay_missing = self.settings.airplay_enabled && self.viewer_uxplay.is_none();
+        let airplay = if airplay_missing {
+            (p.warn, t("AirPlay 要先安裝 UxPlay").to_string(), Some(t("點一下看安裝步驟").to_string()))
+        } else if !self.settings.airplay_enabled || airplay_status == t("AirPlay 未啟用") {
             (p.faint, t("AirPlay 未開啟").to_string(), None)
         } else if airplay_status.starts_with(&failed_prefix) {
             (p.danger, t("AirPlay 無法啟動").to_string(), Some(airplay_status.clone()))
@@ -592,6 +642,7 @@ impl ZapApp {
                         pin: pin.as_deref(),
                         airplay_on: self.settings.airplay_enabled,
                         airplay: airplay.clone(),
+                        airplay_fix: airplay_missing,
                         fullscreen: self.fullscreen,
                         error: None,
                     },
@@ -607,6 +658,9 @@ impl ZapApp {
         if standby_out.pin_settings {
             self.show_settings = true;
             self.settings_tab = 1;
+        }
+        if standby_out.airplay_setup {
+            self.show_setup = true;
         }
         if play_out.end {
             if let Some(v) = &self.viewer {
@@ -649,7 +703,7 @@ impl ZapApp {
                 zapcast_net::interfaces().into_iter().filter(|i| i.ip.is_ipv4() && !i.is_loopback).filter(|i| seen.insert(i.name.clone())).map(|i| (i.name.clone(), i.ip.to_string())).collect()
             },
             auto_nics: zapcast_net::selected_interfaces(&zapcast_core::nic::NicChoice::Auto).into_iter().map(|i| i.name).collect(),
-            uxplay: self.settings.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay).map(|p| p.display().to_string()),
+            uxplay: self.uxplay_found.as_ref().map(|p| p.display().to_string()),
             uxplay_install: self.uxplay_install.clone(),
         };
         let mut out = crate::settings_page::Out::default();
@@ -674,6 +728,45 @@ impl ZapApp {
             }
         }
         self.pending_restart |= out.restart;
+        if out.open_setup {
+            self.close_settings();
+            self.show_setup = true;
+        }
+    }
+
+    // ---------- First-run checklist ----------
+
+    fn setup_ui(&mut self, ctx: &egui::Context) {
+        let p = pal(ctx);
+        let env = crate::setup_page::Env {
+            uxplay: self.uxplay_found.as_ref().map(|p| p.display().to_string()),
+            airplay_enabled: self.settings.airplay_enabled,
+            uxplay_install: &self.uxplay_install,
+            screen_access: self.screen_access,
+        };
+        let mut out = crate::setup_page::Out::default();
+        let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 20 });
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            out = crate::setup_page::page(ui, &env);
+        });
+        if out.recheck {
+            self.recheck();
+        }
+        if out.open_screen_settings {
+            crate::setup_page::open_screen_settings();
+        }
+        if out.airplay_off {
+            self.settings.airplay_enabled = false;
+            self.settings.save();
+            if self.settings.mode == Mode::Viewer {
+                self.start_viewer();
+            }
+        }
+        if out.done {
+            self.settings.setup_seen = true;
+            self.settings.save();
+            self.show_setup = false;
+        }
     }
 
     /// Leave the settings page, restarting the receiver if a setting needs it.
@@ -686,7 +779,7 @@ impl ZapApp {
 
     fn title_status(&self, ctx: &egui::Context) -> Option<(egui::Color32, String)> {
         let p = pal(ctx);
-        if self.show_settings {
+        if self.show_settings || self.setup_visible() {
             return None;
         }
         match self.settings.mode {
@@ -720,7 +813,7 @@ impl eframe::App for ZapApp {
         if !self.fullscreen {
             let bar = views::TitleBar {
                 logo: &self.logo,
-                mode: (!self.show_settings).then_some(if self.settings.mode == Mode::Publisher { 0 } else { 1 }),
+                mode: (!self.show_settings && !self.setup_visible()).then_some(if self.settings.mode == Mode::Publisher { 0 } else { 1 }),
                 status: self.title_status(ctx),
                 settings_open: self.show_settings,
                 chrome: self.chrome,
@@ -753,8 +846,13 @@ impl eframe::App for ZapApp {
                 self.notice = None;
             }
         }
+        self.poll_prerequisites();
         if self.show_settings && !self.fullscreen {
             self.settings_ui(ctx);
+            return;
+        }
+        if self.setup_visible() && !self.fullscreen {
+            self.setup_ui(ctx);
             return;
         }
         match self.settings.mode {
