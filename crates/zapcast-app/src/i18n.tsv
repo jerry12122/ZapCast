@@ -259,7 +259,9 @@ uxplay-windows 獨立版，ZapCast 不會帶參數啟動它	uxplay-windows stand
 1. 下載並安裝 uxplaywindows-installer.msi，或解壓免安裝的 uxplay-windows.zip。	1. Download and install uxplaywindows-installer.msi, or extract the portable uxplay-windows.zip.	1. 下载并安装 uxplaywindows-installer.msi，或解压免安装的 uxplay-windows.zip。
 2. 若 Windows SmartScreen 跳出警示，點「其他資訊」再點「仍要執行」。安裝檔目前沒有程式碼簽章。	2. If Windows SmartScreen warns you, click More info, then Run anyway. The installer is currently unsigned.	2. 若 Windows SmartScreen 弹出警告，点“更多信息”再点“仍要运行”。安装包目前没有代码签名。
 3. 若 Windows 防火牆詢問，請選擇允許。2.0 已內建 mDNSResponder，不必另外安裝 Apple Bonjour。	3. If Windows Firewall asks, choose Allow. Version 2.0 includes mDNSResponder, so Apple Bonjour is not required.	3. 若 Windows 防火墙询问，请选择允许。2.0 已内置 mDNSResponder，不必另外安装 Apple Bonjour。
-4. 裝好後按「重新偵測」。若裝的是 2.0 系統列版，ZapCast 會說明如何配合使用；若資料夾裡有 uxplay.exe，ZapCast 會直接帶參數啟動。	4. After installing, click Detect again. If you installed the 2.0 tray app, ZapCast will explain how to use it alongside; if the folder contains uxplay.exe, ZapCast will start it with options.	4. 装好后按“重新检测”。若装的是 2.0 系统托盘版，ZapCast 会说明如何配合使用；若文件夹里有 uxplay.exe，ZapCast 会直接带参数启动。
+4. 裝好後按「重新偵測」。ZapCast 會自動啟動 uxplay-windows，並套用裝置名稱與 PIN。	4. After installing, click Detect again. ZapCast will start uxplay-windows and apply the device name and PIN.	4. 装好后按“重新检测”。ZapCast 会自动启动 uxplay-windows，并套用设备名称与 PIN。
+已偵測到 uxplay-windows，ZapCast 會自動套用裝置名稱與 PIN 設定並啟動 AirPlay	Found uxplay-windows. ZapCast will apply the device name and PIN, then start AirPlay.	已检测到 uxplay-windows，ZapCast 会自动套用设备名称与 PIN 设置并启动 AirPlay
+這台電腦有全機的 uxplay-windows 參數檔，ZapCast 寫入的裝置名稱與 PIN 可能不會生效。	This computer has a machine-wide uxplay-windows arguments file, so the device name and PIN ZapCast writes may not take effect.	这台电脑有全机的 uxplay-windows 参数文件，ZapCast 写入的设备名称与 PIN 可能不会生效。
 已安裝獨立版	Standalone app installed	已安装独立版
 配合 uxplay-windows 使用	Use with uxplay-windows	配合 uxplay-windows 使用
 AirPlay 請用 uxplay-windows 接收	Receive AirPlay with uxplay-windows	AirPlay 请用 uxplay-windows 接收
