@@ -18,15 +18,24 @@ zapcast-net.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.4"
-windows = { version = "0.61", features = [
+# Pin to the same windows crate that windows-capture already locks (0.61.3).
+windows = { version = "=0.61.3", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+windows-core = "=0.61.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }

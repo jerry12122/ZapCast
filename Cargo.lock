@@ -6366,6 +6366,7 @@ dependencies = [
  "screencapturekit",
  "windows 0.61.3",
  "windows-capture",
+ "windows-core 0.61.2",
  "x11rb",
  "zapcast-core",
  "zapcast-net",

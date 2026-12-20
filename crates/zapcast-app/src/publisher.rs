@@ -14,7 +14,7 @@ use zapcast_core::packet::StreamKind;
 use zapcast_core::pairing::{self, TrustStore};
 use zapcast_core::proto::{compat, supports_encryption, Compat, ErrorCode, Message, PROTO_MAJOR, PROTO_MINOR};
 use zapcast_core::now_us;
-use zapcast_media::audio::{start_capture, AudioChunk, OpusEncoder};
+use zapcast_media::audio::{start_capture_with_config, AudioCaptureConfig, AudioChunk, OpusEncoder};
 use zapcast_media::capture::{self, CaptureEvent, CaptureOptions, SourceKind};
 use zapcast_media::encoder::{EncoderConfig, VideoEncoder};
 use zapcast_net::signaling::{Conn, SignalError};
@@ -424,9 +424,20 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     }
 
     // Audio (§2.2): system loopback → Opus → UDP.
+    // For window captures, try per-process WASAPI loopback (Windows 10 2004+).
     let _audio = if req.audio {
         let (atx, arx) = bounded::<AudioChunk>(64);
-        match start_capture(atx) {
+        let audio_config = match &req.source {
+            SourceKind::Window { id, pid } => {
+                log::debug!("Window capture: requesting per-process audio for PID {pid}");
+                AudioCaptureConfig { target_pid: Some(*pid), target_hwnd: Some(*id) }
+            }
+            _ => {
+                log::debug!("Full monitor/test capture: using system-wide audio");
+                AudioCaptureConfig::default()
+            }
+        };
+        match start_capture_with_config(atx, audio_config) {
             Ok(capt) => {
                 let (sender, running) = (sender.clone(), running.clone());
                 std::thread::Builder::new().name("publisher-audio".into()).spawn(move || {

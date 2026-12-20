@@ -10,6 +10,8 @@ pub mod decoder;
 pub mod dxgi;
 pub mod encoder;
 mod loopback;
+#[cfg(windows)]
+mod process_loopback;
 
 /// One BGRA (capture) or RGBA (decoded) picture in CPU memory.
 #[derive(Clone)]
