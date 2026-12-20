@@ -1,6 +1,8 @@
 //! Windows: DXGI Desktop Duplication for a whole monitor, with Windows.Graphics.Capture
-//! as the fallback and for windows. Frames are copied to CPU memory for the encoder;
-//! handing the D3D11 texture to the encoder is future work. No permission needed.
+//! as the fallback and for windows. When `gpu_frames` is set and the cursor is not
+//! baked into the desktop image, frames stay on the GPU as D3D11 textures; otherwise
+//! they are copied to CPU memory. Cursor overlay events travel beside those frames.
+//! No permission needed.
 use super::*;
 use crate::cursor_shape::blend_cursor;
 use crate::dxgi::{DxgiCapture, DxgiError};
@@ -94,6 +96,7 @@ fn bake_opts(opts: CaptureOptions) -> CaptureOptions {
         cursor: opts.cursor || opts.cursor_overlay,
         cursor_overlay: false,
         max_fps: opts.max_fps,
+        gpu_frames: opts.gpu_frames,
     }
 }
 
@@ -183,6 +186,13 @@ fn offer_cursor(
     }
 }
 
+fn offer_captured(tx: &Sender<CaptureEvent>, f: CapturedFrame) -> bool {
+    match tx.try_send(CaptureEvent::Frame(f)) {
+        Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+    }
+}
+
 fn dxgi_loop(
     index: usize,
     mut cap: DxgiCapture,
@@ -194,26 +204,34 @@ fn dxgi_loop(
     let timeout_ms = (1000 / fps).max(1);
     let want_pointer = opts.cursor || opts.cursor_overlay;
     let overlay = opts.cursor_overlay && opts.cursor;
+    // Baking the pointer needs CPU pixels. Overlay (or cursor off) can stay on the GPU.
+    let bake = opts.cursor && !overlay;
+    let want_gpu = opts.gpu_frames && !bake;
+    if opts.gpu_frames && bake {
+        log::info!("DXGI: baking the cursor into the frame; using the CPU capture path");
+    } else if want_gpu {
+        log::info!("DXGI: keeping desktop textures on the GPU");
+    }
     let mut lost = 0u32;
     let mut pending_cursor: Option<CursorUpdate> = None;
     while !stop.load(Ordering::Relaxed) {
-        match cap.acquire_frame(timeout_ms, want_pointer) {
+        match cap.acquire_captured_frame(timeout_ms, want_pointer, want_gpu) {
             Ok((mut frame, cursor)) => {
                 lost = 0;
                 if let Some(cur) = cursor {
                     if overlay {
                         let update = CursorUpdate {
-                            pts_us: frame.pts_us,
+                            pts_us: frame.pts_us(),
                             position: cur.position,
                             shape: cur.shape,
                         };
                         if !offer_cursor(&tx, &mut pending_cursor, update) {
                             return;
                         }
-                    } else if opts.cursor && cur.position.visible {
-                        if let Some(shape) = cap.last_shape() {
+                    } else if bake && cur.position.visible {
+                        if let (CapturedFrame::Cpu(cpu), Some(shape)) = (&mut frame, cap.last_shape()) {
                             blend_cursor(
-                                &mut frame,
+                                cpu,
                                 &shape.pixels,
                                 shape.width,
                                 shape.height,
@@ -225,7 +243,7 @@ fn dxgi_loop(
                         }
                     }
                 }
-                if !offer(&tx, frame) {
+                if !offer_captured(&tx, frame) {
                     return;
                 }
             }
@@ -297,7 +315,7 @@ fn start_wgc(
     let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_micros(
         1_000_000 / opts.max_fps.clamp(1, 240) as u64,
     ));
-    let flags = (tx, stop);
+    let flags = (tx, stop, opts.gpu_frames);
     match kind {
         SourceKind::Monitor { index } => {
             let m = Monitor::from_index(index + 1)
@@ -343,16 +361,18 @@ fn start_wgc(
 struct Handler {
     tx: Sender<CaptureEvent>,
     stop: Arc<AtomicBool>,
+    gpu_frames: bool,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
-    type Flags = (Sender<CaptureEvent>, Arc<AtomicBool>);
+    type Flags = (Sender<CaptureEvent>, Arc<AtomicBool>, bool);
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Handler {
             tx: ctx.flags.0,
             stop: ctx.flags.1,
+            gpu_frames: ctx.flags.2,
         })
     }
 
@@ -369,16 +389,26 @@ impl GraphicsCaptureApiHandler for Handler {
             return Ok(()); // encoder busy: skip this frame rather than queue latency
         }
         let pts = zapcast_core::now_us();
+        if self.gpu_frames {
+            let src = unsafe { frame.as_raw_texture() };
+            match crate::d3d11::gpu_frame_from_texture(src, frame.width(), frame.height(), pts) {
+                Ok(gpu) => {
+                    let _ = self.tx.try_send(CaptureEvent::Frame(CapturedFrame::Gpu(gpu)));
+                    return Ok(());
+                }
+                Err(e) => log::warn!("capture: GPU texture copy failed, falling back to CPU: {e}"),
+            }
+        }
         let (w, h) = (frame.width(), frame.height());
         let mut buf = frame.buffer()?;
         let data = buf.as_nopadding_buffer()?.to_vec();
-        let _ = self.tx.try_send(CaptureEvent::Frame(VideoFrame {
+        let _ = self.tx.try_send(CaptureEvent::Frame(CapturedFrame::Cpu(VideoFrame {
             width: w,
             height: h,
             stride: w as usize * 4,
             data,
             pts_us: pts,
-        }));
+        })));
         Ok(())
     }
 

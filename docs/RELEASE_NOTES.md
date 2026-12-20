@@ -33,7 +33,7 @@ Linux / macOS 請先安裝系統的 FFmpeg（套件內的 `zapcast` 啟動器會
 
 ## 已知 alpha 限制
 
-- 擷取畫面會複製到 CPU 再編碼，還不是零拷貝。
+- Windows 硬體編碼可用時，擷取畫面可留在 GPU 上轉成 NV12 再編碼；軟體編碼與游標畫進畫面時仍走 CPU。
 - 解碼是 FFmpeg 軟體解碼，高解析度時接收端 CPU 會比較吃重。
 - AirPlay 需要自行安裝 UxPlay；畫面在 UxPlay 自己的視窗。
 - 尚未程式碼簽章。

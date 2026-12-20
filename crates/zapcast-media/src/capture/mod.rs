@@ -7,10 +7,12 @@
 //! | Linux, Wayland | xdg-desktop-portal ScreenCast + PipeWire (`linux/portal.rs`) | the desktop's own dialog |
 //! | Linux, X11 | MIT-SHM `GetImage` (`linux/x11.rs`) | ZapCast lists screens and windows |
 //!
-//! Every backend hands CPU BGRA frames ([`VideoFrame`]) to the existing encoder, so
-//! `publisher.rs` and `encoder.rs` stay the same; the zero-copy GPU path is future work.
+//! Backends hand [`CapturedFrame`]s to the encoder. Non-Windows platforms always
+//! deliver CPU BGRA frames. On Windows, `gpu_frames` asks DXGI and WGC to keep
+//! D3D11 textures when a hardware encoder can use them. Cursor overlay events
+//! travel beside those frames.
 //! Every OS also offers a moving test pattern for checks without a desktop.
-use crate::VideoFrame;
+use crate::{CapturedFrame, VideoFrame};
 use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -53,11 +55,14 @@ pub struct CaptureOptions {
     /// emits [`CaptureEvent::Cursor`] instead. Other backends still bake the cursor.
     pub cursor_overlay: bool,
     pub max_fps: u32,
+    /// Request GPU frames when possible. Non-Windows backends ignore this and
+    /// always deliver CPU frames. TestPattern always delivers CPU frames.
+    pub gpu_frames: bool,
 }
 
 #[derive(Debug)]
 pub enum CaptureEvent {
-    Frame(VideoFrame),
+    Frame(CapturedFrame),
     /// Pointer position and shape for the overlay channel. Only DXGI emits this.
     Cursor(CursorUpdate),
     /// The window was closed, the screen went away, or the user stopped the
@@ -200,7 +205,7 @@ pub(crate) fn to_bgra(src: &[u8], width: usize, height: usize, src_stride: usize
 /// latency low (same rule as the Windows backend). Returns false once the receiver is gone.
 #[allow(dead_code)]
 pub(crate) fn offer(tx: &Sender<CaptureEvent>, f: VideoFrame) -> bool {
-    match tx.try_send(CaptureEvent::Frame(f)) {
+    match tx.try_send(CaptureEvent::Frame(CapturedFrame::Cpu(f))) {
         Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
         Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
     }
@@ -217,7 +222,7 @@ fn test_pattern(w: u32, h: u32, fps: u32, tx: Sender<CaptureEvent>, stop: Arc<At
                 let mut data = vec![0u8; (w * h * 4) as usize];
                 draw_pattern(w, h, n, &mut data);
                 let f = VideoFrame { width: w, height: h, stride: w as usize * 4, data, pts_us: zapcast_core::now_us() };
-                if tx.try_send(CaptureEvent::Frame(f)).is_err() && tx.is_empty() {
+                if tx.try_send(CaptureEvent::Frame(CapturedFrame::Cpu(f))).is_err() && tx.is_empty() {
                     break; // receiver gone
                 }
                 n += 1;
@@ -249,9 +254,12 @@ mod tests {
     fn test_pattern_is_always_listed_and_starts() {
         assert!(list_sources().iter().any(|s| s.kind == SourceKind::TestPattern));
         let (tx, rx) = crossbeam_channel::bounded(2);
-        let h = start(&SourceKind::TestPattern, CaptureOptions { cursor: false, cursor_overlay: false, max_fps: 30 }, tx).unwrap();
+        let h = start(&SourceKind::TestPattern, CaptureOptions { cursor: false, cursor_overlay: false, max_fps: 30, gpu_frames: false }, tx).unwrap();
         match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            CaptureEvent::Frame(f) => assert_eq!((f.width, f.height, f.data.len()), (1280, 720, 1280 * 720 * 4)),
+            CaptureEvent::Frame(f) => {
+                let f = f.to_cpu().unwrap();
+                assert_eq!((f.width, f.height, f.data.len()), (1280, 720, 1280 * 720 * 4));
+            }
             CaptureEvent::Cursor(_) => panic!("cursor"),
             CaptureEvent::Ended => panic!("ended"),
         }

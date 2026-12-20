@@ -119,7 +119,8 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
     let b = &srv.broadcaster;
     let fps = req.refresh_hz.clamp(30, 60);
     let (ctx, crx) = bounded::<CaptureEvent>(4);
-    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, cursor_overlay: false, max_fps: fps }, ctx)?;
+    let want_gpu = req.allow_hardware && !matches!(req.source, SourceKind::TestPattern);
+    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, cursor_overlay: false, max_fps: fps, gpu_frames: want_gpu }, ctx)?;
     let first = loop {
         match crx.recv_timeout(Duration::from_secs(5)) {
             Ok(CaptureEvent::Frame(f)) => break f,
@@ -128,10 +129,11 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
             Err(_) => anyhow::bail!("{}", t("擷取不到畫面")),
         }
     };
-    let (w, h) = ((first.width & !1).max(2), (first.height & !1).max(2));
+    let (w, h) = ((first.width() & !1).max(2), (first.height() & !1).max(2));
     let kbps = zapcast_core::abr::start_kbps(w, h, fps).min(MAX_KBPS);
-    let mut cfg = EncoderConfig { src_width: first.width, src_height: first.height, width: w, height: h, fps, bitrate_kbps: kbps };
-    let mut enc = VideoEncoder::open_for_browser(cfg, req.allow_hardware)?;
+    let mut cfg = EncoderConfig { src_width: first.width(), src_height: first.height(), width: w, height: h, fps, bitrate_kbps: kbps };
+    let mut enc = open_browser_encoder(cfg, req.allow_hardware, &first)?;
+    log::info!("web share: capture/encode path {}", enc.gpu_status);
     {
         let mut g = st.lock().unwrap();
         g.streaming = true;
@@ -144,7 +146,7 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
     let _audio = if req.audio { start_audio(srv, running.clone()) } else { None };
 
     let mut pending = Some(first);
-    let mut last_frame: Option<zapcast_media::VideoFrame> = None;
+    let mut last_frame: Option<zapcast_media::CapturedFrame> = None;
     let mut last_sent = Instant::now();
     let mut idle_since: Option<Instant> = None;
     let mut frames = 0u32;
@@ -173,7 +175,7 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
                     // browsers get a picture and lost packets heal.
                     Some(mut f) if want_key || last_sent.elapsed() >= Duration::from_secs(1) => {
                         want_key = true;
-                        f.pts_us = now_us();
+                        f.set_pts_us(now_us());
                         f
                     }
                     _ => {
@@ -187,17 +189,17 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
                 Err(_) => break Err(anyhow::anyhow!("{}", t("擷取已停止"))),
             },
         };
-        if (frame.width, frame.height) != (cfg.src_width, cfg.src_height) {
-            cfg.src_width = frame.width;
-            cfg.src_height = frame.height;
-            cfg.width = (frame.width & !1).max(2);
-            cfg.height = (frame.height & !1).max(2);
+        if (frame.width(), frame.height()) != (cfg.src_width, cfg.src_height) {
+            cfg.src_width = frame.width();
+            cfg.src_height = frame.height();
+            cfg.width = (frame.width() & !1).max(2);
+            cfg.height = (frame.height() & !1).max(2);
             cfg.bitrate_kbps = zapcast_core::abr::start_kbps(cfg.width, cfg.height, fps).min(MAX_KBPS);
             enc = match enc.reopen(cfg) {
                 Ok(e) => e,
                 Err(e) => {
                     log::warn!("web share: reopen failed: {e}; trying the full chain");
-                    VideoEncoder::open_for_browser(cfg, req.allow_hardware)?
+                    open_browser_encoder(cfg, req.allow_hardware, &frame)?
                 }
             };
             want_key = true;
@@ -209,7 +211,7 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
             enc.request_keyframe();
         }
         last_sent = Instant::now();
-        match enc.encode(&frame) {
+        match enc.encode_captured(frame.clone()) {
             Ok(pkts) => {
                 for p in pkts {
                     b.send_video(&p.data, p.keyframe, p.pts_us);
@@ -228,6 +230,28 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
     running.store(false, Ordering::Relaxed);
     cap.stop();
     result
+}
+
+fn open_browser_encoder(cfg: EncoderConfig, allow_hardware: bool, first: &zapcast_media::CapturedFrame) -> anyhow::Result<VideoEncoder> {
+    #[cfg(windows)]
+    {
+        let pipeline = match first {
+            zapcast_media::CapturedFrame::Gpu(f) => match zapcast_media::d3d11::GpuPipeline::from_frame(f) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    log::warn!("web share: GPU pipeline setup failed: {e}");
+                    None
+                }
+            },
+            zapcast_media::CapturedFrame::Cpu(_) => None,
+        };
+        VideoEncoder::open_with_gpu(cfg, false, allow_hardware, true, pipeline)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = first;
+        VideoEncoder::open_with_gpu(cfg, false, allow_hardware, true, None)
+    }
 }
 
 /// System sound → Opus → browsers.

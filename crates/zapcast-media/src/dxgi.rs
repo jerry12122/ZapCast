@@ -4,12 +4,16 @@
 //! position, visibility and shape, which the cursor overlay channel needs.
 //! Callers fall back to WGC when duplication cannot start or stays lost.
 //!
+//! When the encoder asks for GPU frames, the desktop texture is copied on the
+//! GPU before `ReleaseFrame`. Baking the cursor still uses the CPU path because
+//! `blend_cursor` needs pixels.
+//!
 //! Bindings follow the `windows` 0.61 crate: out-parameters are raw pointers.
 
 #![cfg(windows)]
 
 use crate::cursor_shape::{convert_masked_color, convert_monochrome, copy_color};
-use crate::VideoFrame;
+use crate::{CapturedFrame, GpuFrame, VideoFrame};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -63,6 +67,7 @@ pub struct DxgiCapture {
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
     last_frame: Option<VideoFrame>,
+    last_gpu: Option<GpuFrame>,
     last_shape_id: u64,
     last_shape: Option<CursorShape>,
     last_position: CursorPosition,
@@ -106,6 +111,9 @@ impl DxgiCapture {
             let device = device.ok_or_else(|| DxgiError::InitFailed("no D3D11 device".into()))?;
             let context =
                 context.ok_or_else(|| DxgiError::InitFailed("no D3D11 context".into()))?;
+            if let Err(e) = crate::d3d11::enable_multithread(&context) {
+                log::debug!("DXGI: ID3D11Multithread unavailable ({e})");
+            }
 
             let duplication = output1.DuplicateOutput(&device).map_err(|e| {
                 if e.code() == DXGI_ERROR_ACCESS_LOST {
@@ -126,6 +134,7 @@ impl DxgiCapture {
                 duplication,
                 staging: None,
                 last_frame: None,
+                last_gpu: None,
                 last_shape_id: 0,
                 last_shape: None,
                 last_position: CursorPosition {
@@ -146,6 +155,20 @@ impl DxgiCapture {
         timeout_ms: u32,
         want_cursor: bool,
     ) -> Result<(VideoFrame, Option<DxgiCursor>), DxgiError> {
+        match self.acquire_captured_frame(timeout_ms, want_cursor, false)? {
+            (CapturedFrame::Cpu(frame), cursor) => Ok((frame, cursor)),
+            (CapturedFrame::Gpu(_), _) => Err(DxgiError::Other("CPU acquire returned a GPU frame".into())),
+        }
+    }
+
+    /// Acquire the next desktop image. `want_gpu` copies the D3D11 texture on
+    /// the GPU; a copy failure falls back to the CPU staging path.
+    pub fn acquire_captured_frame(
+        &mut self,
+        timeout_ms: u32,
+        want_cursor: bool,
+        want_gpu: bool,
+    ) -> Result<(CapturedFrame, Option<DxgiCursor>), DxgiError> {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
@@ -163,19 +186,20 @@ impl DxgiCapture {
                 return Err(DxgiError::Other(format!("AcquireNextFrame: {e}")));
             }
             self.frame_held = true;
-            let result = self.copy_acquired(&frame_info, resource, want_cursor);
+            let result = self.copy_acquired_captured(&frame_info, resource, want_cursor, want_gpu);
             let _ = self.duplication.ReleaseFrame();
             self.frame_held = false;
             result
         }
     }
 
-    fn copy_acquired(
+    fn copy_acquired_captured(
         &mut self,
         frame_info: &DXGI_OUTDUPL_FRAME_INFO,
         resource: Option<IDXGIResource>,
         want_cursor: bool,
-    ) -> Result<(VideoFrame, Option<DxgiCursor>), DxgiError> {
+        want_gpu: bool,
+    ) -> Result<(CapturedFrame, Option<DxgiCursor>), DxgiError> {
         let cursor = if want_cursor {
             Some(self.read_cursor(frame_info)?)
         } else {
@@ -183,15 +207,43 @@ impl DxgiCapture {
         };
         // LastPresentTime == 0 means only the pointer moved. Reuse the last desktop image.
         if frame_info.LastPresentTime == 0 {
-            if let Some(prev) = &self.last_frame {
+            if want_gpu {
+                if let Some(prev) = &self.last_gpu {
+                    let mut gpu = prev.clone();
+                    gpu.pts_us = zapcast_core::now_us();
+                    return Ok((CapturedFrame::Gpu(gpu), cursor));
+                }
+            } else if let Some(prev) = &self.last_frame {
                 let mut frame = prev.clone();
                 frame.pts_us = zapcast_core::now_us();
-                return Ok((frame, cursor));
+                return Ok((CapturedFrame::Cpu(frame), cursor));
+            }
+        }
+        if want_gpu {
+            match self.copy_desktop_gpu(resource.clone()) {
+                Ok(gpu) => {
+                    self.last_gpu = Some(gpu.clone());
+                    self.last_frame = None;
+                    return Ok((CapturedFrame::Gpu(gpu), cursor));
+                }
+                Err(e) => log::warn!("DXGI: GPU texture copy failed, falling back to CPU: {e}"),
             }
         }
         let frame = self.copy_desktop(resource)?;
         self.last_frame = Some(frame.clone());
-        Ok((frame, cursor))
+        self.last_gpu = None;
+        Ok((CapturedFrame::Cpu(frame), cursor))
+    }
+
+    fn copy_desktop_gpu(&self, resource: Option<IDXGIResource>) -> Result<GpuFrame, DxgiError> {
+        let resource = resource.ok_or_else(|| DxgiError::Other("no desktop resource".into()))?;
+        let texture: ID3D11Texture2D = resource
+            .cast()
+            .map_err(|e| DxgiError::Other(format!("texture cast: {e}")))?;
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut tex_desc as *mut _) };
+        crate::d3d11::gpu_frame_from_texture(&texture, tex_desc.Width, tex_desc.Height, zapcast_core::now_us())
+            .map_err(|e| DxgiError::Other(format!("GPU copy: {e}")))
     }
 
     fn copy_desktop(&mut self, resource: Option<IDXGIResource>) -> Result<VideoFrame, DxgiError> {

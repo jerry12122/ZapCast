@@ -22,7 +22,7 @@
 
 ## 和規格不同的地方（已知限制）
 
-- 整個螢幕優先用 DXGI Desktop Duplication；工作階段切換、受保護畫面或 DuplicateOutput 失敗時退回 Windows Graphics Capture。視窗擷取仍用 WGC。畫面複製到 CPU 再編碼，還不是零拷貝。
+- 整個螢幕優先用 DXGI Desktop Duplication；工作階段切換、受保護畫面或 DuplicateOutput 失敗時退回 Windows Graphics Capture。視窗擷取仍用 WGC。硬體編碼可用、且游標走 overlay（或關閉游標）時，DXGI / WGC 的 D3D11 texture 可留在 GPU 上轉成 NV12 再編碼；把游標畫進畫面、軟體編碼、測試圖樣時仍走 CPU。
 - 接收端支援 D3D11VA 硬體解碼（失敗時退回軟體解碼）；色彩轉換仍在 CPU 進行（swscale NV12→RGBA），還不是零拷貝顯示。
 - 兩邊都支援 `cursor-overlay` 且投整個螢幕時，游標走獨立 UDP 通道，由接收端疊在 letterbox 畫面上。舊版對端、視窗投屏、Linux/macOS，以及 DXGI 退回 WGC 時，游標仍畫進畫面。
 - 系統聲音是整機 loopback，還沒做單一程式的聲音擷取。

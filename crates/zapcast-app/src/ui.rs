@@ -310,7 +310,11 @@ impl ZapApp {
                 elapsed: self.cast_started.map(|s| s.elapsed()),
                 latency: if live { stats.rtt_ms.map(|r| format!("{:.0} ms", r / 2.0)).unwrap_or_else(dash) } else { dash() },
                 bitrate: if live { format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0) } else { dash() },
-                encoder: if live && !stats.encoder.is_empty() { stats.encoder.to_uppercase() } else { dash() },
+                encoder: if live && !stats.encoder.is_empty() {
+                    if stats.gpu_path.is_empty() { stats.encoder.to_uppercase() } else { format!("{} · {}", stats.encoder.to_uppercase(), stats.gpu_path) }
+                } else {
+                    dash()
+                },
                 loss: if live { format!("{:.1}%", stats.loss_pct) } else { dash() },
                 source_label: &self.cast_source.0,
                 source_art: self.cast_source.1,
