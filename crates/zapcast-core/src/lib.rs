@@ -18,6 +18,8 @@ pub mod packet;
 pub mod pairing;
 pub mod proto;
 pub mod session;
+/// Signed update manifests, minisign verification, URL allowlist, and version checks.
+pub mod update;
 
 /// mDNS service type for the native protocol (§4.1).
 pub const SERVICE_TYPE: &str = "_zapcast._tcp.local.";
