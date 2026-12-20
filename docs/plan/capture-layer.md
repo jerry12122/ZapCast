@@ -1,8 +1,12 @@
 # 跨平台擷取層 — 規劃
 
-> 狀態：只規劃，還沒實作。跟〈延伸桌面與 macOS／Linux 投出去〉（`extended-desktop-and-cast-out.md`）一起看。
+> 狀態：第一版已在 PR #22 合進 develop（2026-12-18）；Windows 後續補上 DXGI、游標 overlay、D3D11 零拷貝與 WASAPI Process Loopback。跟〈延伸桌面與 macOS／Linux 投出去〉（`extended-desktop-and-cast-out.md`）一起看。現行行為以 [`../CAPTURE.md`](../CAPTURE.md) 為準。
+>
+> **進度（0.2.0）**
+> - 已做：`CaptureBackend` trait；Windows（其後改為螢幕 DXGI、失敗退回 WGC，視窗仍 WGC）、macOS ScreenCaptureKit、Linux portal＋PipeWire 與 X11；測試彩條；三個平台都錄系統正在播的聲音。Windows 在硬體編碼且游標不畫進畫面時，可走 D3D11 零拷貝到 NV12。視窗投影可走 WASAPI Process Loopback（Windows 10 2004 以上）。
+> - 未做／待實機：Wayland `persist_mode` 記住選擇、PipeWire DMA-BUF、X11 Composite 視窗擷取、macOS／Linux GPU 零拷貝、VideoToolbox／VA-API 編碼鏈、真實 Mac 與 Wayland 桌面的投影實測。下面 §1 保留規劃當時的舊況，方便對照。
 
-## 1. 現在的樣子
+## 1. 規劃當時的樣子（#22 之前）
 
 `zapcast-media/src/capture.rs` 已經有一層很薄的抽象，但只有 Windows 一個實作：
 
@@ -75,12 +79,12 @@ pub fn backend() -> Box<dyn CaptureBackend>;   // 依系統（Linux 再依 Wayla
 
 ## 4. 三個後端
 
-### 4.1 Windows（現有，搬家即可）
+### 4.1 Windows（已搬家；其後又補了 DXGI 與零拷貝）
 
-- Windows.Graphics.Capture，程式碼從 `capture.rs` 的 `platform` 模組搬進 `capture/windows.rs`。
+- 程式碼在 `capture/windows.rs`。整個螢幕優先 DXGI Desktop Duplication，失敗退回 Windows.Graphics.Capture；視窗用 WGC。
 - 不用授權；Windows 11 可關掉黃色擷取框（`DrawBorderSettings`）。
-- 聲音：WASAPI loopback（現在經過 cpal 錄預設輸出）。
-- 之後：D3D11 材質直接交給 NVENC／AMF／QSV（零複製）。
+- 聲音：整機 WASAPI loopback；投單一視窗且系統夠新時改 Process Loopback。
+- D3D11 材質在硬體編碼可用、游標走 overlay 或關閉時，可留在 GPU 上轉 NV12 再編碼（零拷貝已做，不是「之後」）。
 
 ### 4.2 macOS：ScreenCaptureKit
 
@@ -138,6 +142,6 @@ CaptureBackend ──VideoFrame(BGRA)──> publisher ──> VideoEncoder（sw
 
 ## 8. 待決定
 
-- 現在就先做第一步（trait 搬家＋修聲音）嗎？不會改變使用者看到的東西，但之後兩個平台都省事。
-- Linux 原生投影端先支援 Wayland 還是 X11？建議 Wayland（新版桌面預設），X11 當退路。
-- macOS 在還沒買簽章憑證前，要不要先做？沒簽章時授權每次重編可能都要重給，測試會比較麻煩。
+- 第一步（trait 搬家＋修聲音）已在 #22 做完。Linux 已同時接 Wayland portal 與 X11 退路。
+- macOS 擷取已接上；沒有正式簽章時，每次重編仍可能要重新給「螢幕與系統錄音」權限，實機測試會比較煩。
+- 下一步比較值得做的是：Wayland 記住選擇、DMA-BUF、X11 視窗不要拍到上層視窗，以及 macOS／Linux 的硬體編碼與 GPU 路徑。
