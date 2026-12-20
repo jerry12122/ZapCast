@@ -20,6 +20,8 @@ fn viewer(pin_mode: PinMode, confirm: bool) -> Viewer {
         advertise: false,
         play_audio: false,
         web_receive: false,
+        // Allow hardware decoding; on Linux CI this falls back to software.
+        allow_hardware_decoding: true,
     })
     .expect("viewer")
 }

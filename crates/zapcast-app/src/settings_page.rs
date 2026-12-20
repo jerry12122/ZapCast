@@ -165,6 +165,12 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
                 }
             });
         }
+        g.row(t("使用顯示卡硬體解碼"), t("Windows 用 D3D11VA 解 H.264 / HEVC，高解析度時比較省 CPU。畫面有問題可以關掉"), |ui| {
+            if theme::toggle(ui, &mut s.allow_hardware_decoding).changed() {
+                out.restart = true;
+                out.changed = true;
+            }
+        });
     });
     theme::group(ui, "AirPlay", |g| {
         g.row(t("接收 AirPlay"), t("讓 iPhone、iPad、Mac 投影到這台"), |ui| {

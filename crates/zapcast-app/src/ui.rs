@@ -249,6 +249,7 @@ impl ZapApp {
             advertise: true,
             play_audio: true,
             web_receive: s.web_receive_enabled,
+            allow_hardware_decoding: s.allow_hardware_decoding,
         };
         match Viewer::start(cfg) {
             Ok(v) => {
@@ -662,8 +663,9 @@ impl ZapApp {
                 }
                 let moved = ui.input(|i| i.pointer.time_since_last_movement() < 2.5 && i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
                 let stats_text = self.settings.show_stats.then(|| {
+                    let decoder = if stats.decoder_mode.is_empty() { "SW" } else { stats.decoder_mode.as_str() };
                     format!(
-                        "{} {}x{}  {:.0} fps  {} kbps\n{} {:.1}%  {} {}  {} {}",
+                        "{} {}x{}  {:.0} fps  {} kbps\n{} {:.1}%  {} {}  {} {}  {} {}",
                         stats.codec,
                         stats.width,
                         stats.height,
@@ -674,7 +676,9 @@ impl ZapApp {
                         t("延遲"),
                         stats.latency_ms.map(|v| format!("{v:.1} ms")).unwrap_or("-".into()),
                         t("音畫差"),
-                        stats.drift_ms.map(|v| format!("{v:+.1} ms")).unwrap_or("-".into())
+                        stats.drift_ms.map(|v| format!("{v:+.1} ms")).unwrap_or("-".into()),
+                        t("解碼"),
+                        decoder
                     )
                 });
                 play_out = views::playing_overlay(

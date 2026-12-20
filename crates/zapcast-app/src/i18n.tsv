@@ -23,6 +23,8 @@ iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配�
 一般	General	常规
 不等垂直同步	Don't wait for vertical sync	不等垂直同步
 使用顯示卡硬體編碼	Use hardware encoding	使用显卡硬件编码
+使用顯示卡硬體解碼	Use hardware decoding	使用显卡硬件解码
+Windows 用 D3D11VA 解 H.264 / HEVC，高解析度時比較省 CPU。畫面有問題可以關掉	On Windows, D3D11VA decodes H.264 / HEVC and uses less CPU at high resolutions. Turn it off if the picture looks wrong	Windows 用 D3D11VA 解 H.264 / HEVC，高分辨率时更省 CPU。画面有问题可以关掉
 來自 {name}	From {name}	来自 {name}
 信任的裝置	Trusted devices	信任的设备
 停止投影	Stop casting	停止投屏
@@ -114,6 +116,7 @@ iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配�
 知道了	OK	知道了
 知道了，開始投影	OK, start casting	知道了，开始投屏
 碼率	Bitrate	码率
+解碼	Decoder	解码
 等你輸入 PIN	Waiting for you to enter the PIN	等你输入 PIN
 等你輸入對方螢幕上的 PIN	Enter the PIN shown on the receiver	等你输入对方屏幕上的 PIN
 等對方接受…	Waiting for the receiver to accept…	等对方接受…
