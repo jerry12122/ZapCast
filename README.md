@@ -136,7 +136,7 @@ ZapCast 是一個用 Rust 寫的桌面程式，同一個程式可以「投影」
 
 - **macOS**：一鍵用 Homebrew 安裝。
 - **Linux**：一鍵用 apt、dnf 或 pacman 安裝。
-- **Windows**：UxPlay 要自己安裝，連同它需要的 Bonjour 和 GStreamer。裝好後把 `uxplay.exe` 放在 `zapcast.exe` 同一個資料夾，或加到 PATH。
+- **Windows**：安裝 [uxplay-windows](https://github.com/leapbtw/uxplay-windows/releases/latest)（`uxplaywindows-installer.msi` 或免安裝 `uxplay-windows.zip`）。2.0 起不必另外裝 Apple Bonjour。若 SmartScreen 跳出警示，點「其他資訊」再點「仍要執行」；防火牆詢問時請允許。ZapCast 會在常見安裝路徑尋找；若找到的是 2.0 系統列版 `uxplay-windows.exe`，請用該程式自己接收 AirPlay。要讓 ZapCast 接管 PIN 與搶佔，需要可帶參數啟動的 `uxplay.exe`，放在 `zapcast.exe` 同一個資料夾或加到 PATH。
 
 裝好後在設定的「接收」分頁打開「接收 AirPlay」。如果電視本身已經支援 AirPlay，可以關掉這個選項，iPhone 的清單就只會看到電視那一台。
 
