@@ -16,6 +16,8 @@ pub struct Env {
     pub uxplay: Option<String>,
     /// True when the found binary is the uxplay-windows 2.0 tray app.
     pub uxplay_standalone: bool,
+    /// True when `%ProgramData%\uxplay-windows\arguments.txt` overrides the user file.
+    pub uxplay_machine_override: bool,
     /// Progress of the one-click UxPlay install, shared with its background thread.
     pub uxplay_install: std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
 }
@@ -41,10 +43,6 @@ pub struct Out {
     pub open_log_folder: bool,
     /// Look again for UxPlay / uxplay-windows.
     pub recheck_uxplay: bool,
-    /// Start the uxplay-windows 2.0 tray app.
-    pub launch_uxplay_windows: bool,
-    /// Open the folder that holds the found UxPlay binary.
-    pub open_uxplay_folder: bool,
 }
 
 pub const TABS: usize = 5;
@@ -189,17 +187,22 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
         });
         if s.airplay_enabled {
             if let Some(path) = &env.uxplay {
-                let desc = if env.uxplay_standalone { t("uxplay-windows 獨立版，ZapCast 不會帶參數啟動它") } else { path.as_str() };
+                let desc = if env.uxplay_standalone { t("已偵測到 uxplay-windows，ZapCast 會自動套用裝置名稱與 PIN 設定並啟動 AirPlay") } else { path.as_str() };
                 g.row("UxPlay", desc, |_| {});
             }
         }
     });
     if s.airplay_enabled {
-        if env.uxplay.is_none() || env.uxplay_standalone {
-            let guide = uxplay_guide(ui, &env.uxplay_install, env.uxplay.as_deref(), env.uxplay_standalone);
+        if env.uxplay_standalone {
+            ui.label(egui::RichText::new(env.uxplay.as_deref().unwrap_or("")).size(12.5).color(p.muted));
+            if env.uxplay_machine_override {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(t("這台電腦有全機的 uxplay-windows 參數檔，ZapCast 寫入的裝置名稱與 PIN 可能不會生效。")).size(12.5).color(p.muted));
+            }
+            ui.add_space(4.0);
+        } else if env.uxplay.is_none() {
+            let guide = uxplay_guide(ui, &env.uxplay_install);
             out.recheck_uxplay |= guide.recheck;
-            out.launch_uxplay_windows |= guide.launch_standalone;
-            out.open_uxplay_folder |= guide.open_folder;
             ui.add_space(4.0);
         }
         ui.label(egui::RichText::new(t("電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。")).size(12.5).color(p.muted));
@@ -243,17 +246,12 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GuideOut {
     pub recheck: bool,
-    pub launch_standalone: bool,
-    pub open_folder: bool,
 }
 
-/// UxPlay is missing, or only the Windows tray app is present: install steps, or
-/// how to use uxplay-windows beside ZapCast. Also shown on the first-run checklist.
+/// UxPlay is missing: install steps. Also shown on the first-run checklist.
 pub fn uxplay_guide(
     ui: &mut Ui,
     install: &std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
-    found: Option<&str>,
-    standalone: bool,
 ) -> GuideOut {
     use crate::i18n::tf;
     use crate::uxplay_setup::{command_text, install_command, start_install, InstallState, GUIDE_URL, WINDOWS_DOWNLOAD_URL};
@@ -264,30 +262,6 @@ pub fn uxplay_guide(
     let note = |ui: &mut Ui, text: String, color: egui::Color32| {
         ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(color)).wrap());
     };
-
-    if standalone {
-        theme::info_bar(ui, p.warn, t("偵測到 uxplay-windows 獨立版。它是系統列應用，不接受 ZapCast 的命令列參數，因此 ZapCast 不會用傳統 UxPlay 參數啟動它。"), None);
-        ui.add_space(4.0);
-        if let Some(path) = found {
-            note(ui, path.to_string(), p.muted);
-        }
-        note(ui, t("你可以一鍵啟動它，再從系統列開始或停止 AirPlay。這時 iPhone 會看到 uxplay-windows 自己的名稱，ZapCast 的 PIN、裝置名稱和搶佔都不會套用。").to_string(), p.muted);
-        note(ui, t("進階參數寫在 %APPDATA%/leapbtw/uxplay-windows/arguments.txt，或全機的 %ProgramData%/uxplay-windows/arguments.txt。預設是 -n uxplay-windows -nh。").to_string(), p.muted);
-        note(ui, t("若要讓 ZapCast 接管 PIN 與搶佔，需要可直接帶參數啟動的 uxplay.exe（例如舊版 1.72 內含的執行檔），並放在 ZapCast 同一個資料夾、PATH，或 uxplay-windows 的安裝資料夾。").to_string(), p.muted);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if theme::ghost_button(ui, None, t("啟動 uxplay-windows")).clicked() {
-                out.launch_standalone = true;
-            }
-            if theme::ghost_button(ui, Some(crate::icons::Icon::Refresh), t("重新偵測")).clicked() {
-                out.recheck = true;
-            }
-            if found.is_some() && theme::ghost_button(ui, None, t("開啟資料夾")).clicked() {
-                out.open_folder = true;
-            }
-        });
-        return out;
-    }
 
     let windows_missing = cfg!(windows) && cmd.is_none();
     let action = match (&cmd, &state) {
@@ -315,7 +289,7 @@ pub fn uxplay_guide(
             note(ui, t("1. 下載並安裝 uxplaywindows-installer.msi，或解壓免安裝的 uxplay-windows.zip。").to_string(), p.muted);
             note(ui, t("2. 若 Windows SmartScreen 跳出警示，點「其他資訊」再點「仍要執行」。安裝檔目前沒有程式碼簽章。").to_string(), p.muted);
             note(ui, t("3. 若 Windows 防火牆詢問，請選擇允許。2.0 已內建 mDNSResponder，不必另外安裝 Apple Bonjour。").to_string(), p.muted);
-            note(ui, t("4. 裝好後按「重新偵測」。若裝的是 2.0 系統列版，ZapCast 會說明如何配合使用；若資料夾裡有 uxplay.exe，ZapCast 會直接帶參數啟動。").to_string(), p.muted);
+            note(ui, t("4. 裝好後按「重新偵測」。ZapCast 會自動啟動 uxplay-windows，並套用裝置名稱與 PIN。").to_string(), p.muted);
         }
         None if cfg!(target_os = "macos") => note(ui, t("先安裝 Homebrew（照 brew.sh 首頁的指令），再到「終端機」執行 brew install uxplay。").to_string(), p.muted),
         None => note(ui, t("用系統的套件管理員安裝 uxplay，例如 Ubuntu 執行 sudo apt install uxplay，Fedora 執行 sudo dnf install uxplay。").to_string(), p.muted),

@@ -8,11 +8,21 @@
 //! The sync change the spec asks for (video never waits for audio) maps to UxPlay's
 //! `-vsync no`; H.265 is requested with `-h265` plus a requested size above 1080 lines,
 //! and 60 fps with `-fps 60`.
+//!
+//! On Windows, uxplay-windows 2.0 is a tray app: ZapCast writes `arguments.txt`
+//! and starts that executable with no UxPlay command line. Classic `uxplay`
+//! binaries still get options on argv.
+mod windows_args;
+
+pub use windows_args::{apply_config, machine_arguments_override, merge_arguments, StandalonePaths};
+
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UxPlayConfig {
@@ -115,12 +125,15 @@ pub struct Supervisor {
     child: Arc<Mutex<Option<Child>>>,
     tx: Sender<AirPlayEvent>,
     rx: Receiver<AirPlayEvent>,
+    /// Generation of the session-log tail; bumped on every start/stop so an old
+    /// tail cannot keep reading after a restart.
+    log_gen: Arc<AtomicU64>,
 }
 
 impl Supervisor {
     pub fn new(cfg: UxPlayConfig) -> Self {
         let (tx, rx) = unbounded();
-        Supervisor { cfg, child: Arc::new(Mutex::new(None)), tx, rx }
+        Supervisor { cfg, child: Arc::new(Mutex::new(None)), tx, rx, log_gen: Arc::new(AtomicU64::new(0)) }
     }
 
     pub fn events(&self) -> Receiver<AirPlayEvent> {
@@ -133,16 +146,32 @@ impl Supervisor {
 
     pub fn start(&self) -> std::io::Result<()> {
         self.stop();
-        // uxplay-windows 2.0 is a Qt tray app: it reads options from arguments.txt and
-        // ignores (or mishandles) the classic UxPlay command line ZapCast would pass.
-        if classify_binary(&self.cfg.binary) == UxPlayKind::WindowsStandalone {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "uxplay-windows.exe does not accept UxPlay command-line options",
-            ));
-        }
+        let standalone = classify_binary(&self.cfg.binary) == UxPlayKind::WindowsStandalone;
+        let paths = if standalone {
+            let applied = windows_args::apply_config(&self.cfg)?;
+            if applied.machine_override {
+                log::warn!(
+                    "uxplay-windows is reading {}; ZapCast wrote {} but the machine-wide file wins",
+                    applied.paths.machine_arguments.display(),
+                    applied.written.path.display()
+                );
+            }
+            // A leftover tray instance would swallow this launch and keep the old arguments.
+            stop_standalone_instances();
+            Some(applied.paths)
+        } else {
+            None
+        };
         let mut cmd = Command::new(&self.cfg.binary);
-        cmd.args(self.cfg.args()).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+        if !standalone {
+            cmd.args(self.cfg.args());
+        }
+        if standalone {
+            // uxplay-windows redirects stdout to a session log; ZapCast tails that file.
+            cmd.stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
+        } else {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+        }
         if let Some(dir) = self.cfg.binary.parent() {
             cmd.current_dir(dir);
         }
@@ -150,28 +179,34 @@ impl Supervisor {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            if !standalone {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
         }
         let mut child = cmd.spawn()?;
-        for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    let ev = parse_line(&line);
-                    if let AirPlayEvent::Log(l) = &ev {
-                        log::debug!("uxplay: {l}");
+        if standalone {
+            wait_until_alive(&mut child)?;
+        }
+        let pid = child.id();
+        if !standalone {
+            for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                        emit_line(&tx, &line);
                     }
-                    if tx.send(ev).is_err() {
-                        break;
-                    }
-                }
-            });
+                });
+            }
+        }
+        if let Some(paths) = paths {
+            let gen = self.log_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            spawn_log_tail(paths.log_dir, pid, self.tx.clone(), self.log_gen.clone(), gen);
         }
         *self.child.lock().unwrap() = Some(child);
         let child = self.child.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(500));
             let mut g = child.lock().unwrap();
             let Some(c) = g.as_mut() else { break };
             if let Ok(Some(status)) = c.try_wait() {
@@ -189,9 +224,9 @@ impl Supervisor {
     }
 
     pub fn stop(&self) {
+        self.log_gen.fetch_add(1, Ordering::Relaxed);
         if let Some(mut c) = self.child.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            kill_child(&mut c, classify_binary(&self.cfg.binary) == UxPlayKind::WindowsStandalone);
         }
     }
 
@@ -204,6 +239,91 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn emit_line(tx: &Sender<AirPlayEvent>, line: &str) {
+    let ev = parse_line(line);
+    if let AirPlayEvent::Log(l) = &ev {
+        log::debug!("uxplay: {l}");
+    }
+    let _ = tx.send(ev);
+}
+
+fn wait_until_alive(child: &mut Child) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("uxplay-windows exited immediately ({status})")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn kill_child(child: &mut Child, tree: bool) {
+    #[cfg(windows)]
+    if tree {
+        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    let _ = tree;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// End any uxplay-windows tray already running in this session so a restart
+/// picks up the arguments.txt ZapCast just wrote.
+fn stop_standalone_instances() {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill").args(["/F", "/T", "/IM", "uxplay-windows.exe"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let running = Command::new("tasklist")
+                .args(["/FI", "IMAGENAME eq uxplay-windows.exe", "/NH"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("uxplay-windows.exe"));
+            if !running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn spawn_log_tail(log_dir: PathBuf, pid: u32, tx: Sender<AirPlayEvent>, gen: Arc<AtomicU64>, expect: u64) {
+    std::thread::spawn(move || {
+        let mut file: Option<std::fs::File> = None;
+        let mut pending = String::new();
+        while gen.load(Ordering::Relaxed) == expect {
+            if file.is_none() {
+                if let Some(path) = windows_args::find_log_for_pid(&log_dir, pid) {
+                    file = std::fs::File::open(path).ok();
+                }
+            }
+            if let Some(f) = file.as_mut() {
+                let mut buf = [0u8; 4096];
+                match f.read(&mut buf) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        while let Some(i) = pending.find('\n') {
+                            let line = pending[..i].trim_end_matches('\r').to_string();
+                            pending.replace_range(..=i, "");
+                            if !line.is_empty() {
+                                emit_line(&tx, &line);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let _ = f.seek(SeekFrom::End(0));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    });
 }
 
 /// How a found AirPlay binary can be used.
@@ -231,6 +351,40 @@ impl UxPlayInstall {
     pub fn accepts_cli_args(&self) -> bool {
         self.kind == UxPlayKind::Cli
     }
+
+    pub fn is_windows_standalone(&self) -> bool {
+        self.kind == UxPlayKind::WindowsStandalone
+    }
+}
+
+/// How the first-run checklist and settings should treat AirPlay on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirPlaySupport {
+    /// The person turned AirPlay off.
+    Off,
+    /// AirPlay is on, but neither `uxplay` nor `uxplay-windows` was found.
+    Missing,
+    /// Classic CLI UxPlay; ZapCast starts it with command-line options.
+    Cli,
+    /// uxplay-windows 2.0; ZapCast writes `arguments.txt` and starts the tray app.
+    WindowsStandalone,
+}
+
+impl AirPlaySupport {
+    pub fn is_ready(self) -> bool {
+        matches!(self, AirPlaySupport::Cli | AirPlaySupport::WindowsStandalone)
+    }
+}
+
+pub fn airplay_support(airplay_enabled: bool, install: Option<&UxPlayInstall>) -> AirPlaySupport {
+    if !airplay_enabled {
+        return AirPlaySupport::Off;
+    }
+    match install.map(|i| i.kind) {
+        Some(UxPlayKind::Cli) => AirPlaySupport::Cli,
+        Some(UxPlayKind::WindowsStandalone) => AirPlaySupport::WindowsStandalone,
+        None => AirPlaySupport::Missing,
+    }
 }
 
 /// Classify by file name. `uxplay-windows.exe` is the 2.0 tray app; anything else
@@ -256,15 +410,14 @@ pub struct SearchRoots {
 }
 
 /// Look for a CLI `uxplay` first, then (on Windows) the 2.0 `uxplay-windows.exe` tray app.
-/// CLI copies win even when a tray app is also installed, so ZapCast can still pass PIN
-/// and other options.
+/// A CLI copy still wins when both are installed, so existing command-line setups keep working.
 pub fn find_install() -> Option<UxPlayInstall> {
     find_install_in(&current_search_roots())
 }
 
-/// CLI binary ZapCast can start with command-line options. The 2.0 tray app is omitted.
+/// Any AirPlay receiver ZapCast can start: CLI `uxplay` or uxplay-windows 2.0.
 pub fn find_uxplay() -> Option<PathBuf> {
-    find_install().filter(UxPlayInstall::accepts_cli_args).map(|i| i.path)
+    find_install().map(|i| i.path)
 }
 
 pub fn find_install_in(roots: &SearchRoots) -> Option<UxPlayInstall> {
@@ -482,14 +635,85 @@ mod tests {
     }
 
     #[test]
-    fn standalone_binary_is_not_started_with_cli_args() {
-        let root = temp_root("refuse");
-        let exe = root.join("uxplay-windows.exe");
-        touch(&exe);
-        let s = Supervisor::new(UxPlayConfig::new(&exe, "x"));
-        let err = s.start().unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    fn standalone_is_ready_support() {
+        let tray = UxPlayInstall { path: PathBuf::from("uxplay-windows.exe"), kind: UxPlayKind::WindowsStandalone };
+        let cli = UxPlayInstall { path: PathBuf::from("uxplay.exe"), kind: UxPlayKind::Cli };
+        assert_eq!(airplay_support(true, Some(&tray)), AirPlaySupport::WindowsStandalone);
+        assert!(airplay_support(true, Some(&tray)).is_ready());
+        assert_eq!(airplay_support(true, Some(&cli)), AirPlaySupport::Cli);
+        assert_eq!(airplay_support(true, None), AirPlaySupport::Missing);
+        assert_eq!(airplay_support(false, Some(&tray)), AirPlaySupport::Off);
+        assert!(!airplay_support(true, None).is_ready());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_start_writes_arguments_and_stays_running() {
+        let root = temp_root("tray-start");
+        let exe = root.join("uxplay-windows");
+        write_sleeper(&exe);
+        let appdata = root.join("Roaming");
+        let local = root.join("Local");
+        let program_data = root.join("ProgramData");
+        let _guard = EnvGuard::set(&[
+            ("APPDATA", appdata.as_os_str()),
+            ("LOCALAPPDATA", local.as_os_str()),
+            ("ProgramData", program_data.as_os_str()),
+        ]);
+        let mut cfg = UxPlayConfig::new(&exe, "客廳電視 ZapCast");
+        cfg.pin = Some("1357".into());
+        let s = Supervisor::new(cfg);
+        s.start().expect("tray app should start");
+        assert!(s.is_running());
+        let args = std::fs::read_to_string(appdata.join("leapbtw").join("uxplay-windows").join("arguments.txt")).unwrap();
+        assert!(args.contains(r#"-n "客廳電視 ZapCast""#), "{args}");
+        assert!(args.contains("-pin 1357"), "{args}");
+        s.stop();
         assert!(!s.is_running());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn write_sleeper(path: &Path) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(path).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(path, perm).unwrap();
+    }
+
+    #[cfg(unix)]
+    struct EnvGuard {
+        prev: Vec<(String, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl EnvGuard {
+        fn set(pairs: &[(&str, &std::ffi::OsStr)]) -> Self {
+            static LOCK: Mutex<()> = Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prev = Vec::new();
+            for (k, v) in pairs {
+                prev.push(((*k).to_string(), std::env::var_os(k)));
+                std::env::set_var(k, v);
+            }
+            EnvGuard { prev, _lock: lock }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.prev.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(&k, val),
+                    None => std::env::remove_var(&k),
+                }
+            }
+        }
     }
 }
