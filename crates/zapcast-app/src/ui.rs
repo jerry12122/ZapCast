@@ -625,16 +625,23 @@ impl ZapApp {
         if g.frame_seq != self.shown_seq {
             self.shown_seq = g.frame_seq;
             if let Some(f) = &g.frame {
-                let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.data);
-                match &mut self.texture {
-                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                    None => self.texture = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR)),
+                if f.data.len() == (f.width as usize) * (f.height as usize) * 4 {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.data);
+                    let size = [f.width as usize, f.height as usize];
+                    match &mut self.texture {
+                        // Phone rotate and camera flip change the picture size. Replace the
+                        // texture in the same UI frame so the old image is not drawn stretched.
+                        Some(t) if t.size() == size => t.set(img, egui::TextureOptions::LINEAR),
+                        _ => self.texture = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR)),
+                    }
                 }
             }
         }
         let display = g.display.unwrap_or(DisplayState::Idle);
-        let has_video = g.frame.is_some() && display == DisplayState::Casting && g.active.as_ref().map(|a| a.kind == MediaKind::Mirror).unwrap_or(false);
-        if !has_video {
+        let casting = display == DisplayState::Casting && g.active.as_ref().map(|a| a.kind == MediaKind::Mirror).unwrap_or(false);
+        // Keep the last texture while the next picture is still being decoded.
+        let has_video = casting && (g.frame.is_some() || self.texture.is_some());
+        if !casting {
             self.texture = None;
             self.cursor_tex = None;
         }

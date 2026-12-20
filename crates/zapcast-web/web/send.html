@@ -205,7 +205,13 @@ function preferH264(tr) {
   const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === "video/h264");
   // Packetization mode 1 and constrained baseline first: what every decoder takes.
   h264.sort((a, b) => score(b) - score(a));
-  function score(c) { const l = c.sdpFmtpLine || ""; return (l.includes("packetization-mode=1") ? 2 : 0) + (l.includes("42e01f") ? 1 : 0); }
+  function score(c) {
+    const l = c.sdpFmtpLine || "";
+    // Constrained baseline and baseline do not use B-frames. High profile can,
+    // and those pictures arrive out of display order.
+    const baseline = l.includes("42e01f") || l.includes("42001f") ? 2 : 0;
+    return (l.includes("packetization-mode=1") ? 4 : 0) + baseline;
+  }
   if (h264.length) tr.setCodecPreferences(h264);
 }
 

@@ -1,4 +1,5 @@
-//! Video decoder: frames are decoded as soon as they arrive, no reordering buffer.
+//! Video decoder: native casts decode as soon as frames arrive. Browser casts can
+//! carry B-frames, so that path emits pictures in presentation order.
 //!
 //! Software decoding is the baseline on every platform. On Windows the decoder can
 //! also open FFmpeg D3D11VA for H.264 and HEVC, then copy the GPU surface back to
@@ -51,13 +52,23 @@ impl DecoderMode {
 pub struct DecoderConfig {
     /// Try D3D11VA on Windows when the FFmpeg build and GPU support it.
     pub allow_hardware: bool,
+    /// Emit pictures in presentation order.
+    ///
+    /// Native ZapCast encoders never emit B-frames, so this stays off for the
+    /// lowest latency. Browser WebRTC encoders may emit B-frames; showing those
+    /// pictures in decode order makes the picture jump backward every few frames.
+    pub allow_reorder: bool,
 }
 
 impl Default for DecoderConfig {
     fn default() -> Self {
-        DecoderConfig { allow_hardware: true }
+        DecoderConfig { allow_hardware: true, allow_reorder: false }
     }
 }
+
+/// Pictures to hold before emitting a reordered frame. Two B-frames between
+/// reference frames is the common browser pattern.
+const REORDER_HOLD: usize = 2;
 
 /// Video decoder with optional D3D11VA acceleration and software fallback.
 pub struct VideoDecoder {
@@ -73,6 +84,8 @@ pub struct VideoDecoder {
     pub hw_skip_reason: Option<String>,
     /// Set after a mid-stream hardware failure; the viewer should request a keyframe.
     need_keyframe: bool,
+    allow_reorder: bool,
+    reorder: Vec<VideoFrame>,
 }
 
 enum DecoderInner {
@@ -145,11 +158,11 @@ impl VideoDecoder {
 
         #[cfg(windows)]
         if config.allow_hardware {
-            match Self::try_hardware(codec) {
+            match Self::try_hardware(codec, config.allow_reorder) {
                 Ok(decoder) => return Ok(decoder),
                 Err(reason) => {
                     log::info!("decoder: D3D11VA unavailable for {codec:?}: {reason}");
-                    let mut sw = Self::software(codec)?;
+                    let mut sw = Self::software(codec, config.allow_reorder)?;
                     sw.hw_skip_reason = Some(reason);
                     return Ok(sw);
                 }
@@ -164,7 +177,7 @@ impl VideoDecoder {
             }
         }
 
-        let mut sw = Self::software(codec)?;
+        let mut sw = Self::software(codec, config.allow_reorder)?;
         if !config.allow_hardware {
             sw.hw_skip_reason = Some("hardware decoding disabled in settings".into());
         } else {
@@ -179,7 +192,7 @@ impl VideoDecoder {
     /// Software-only decoder. Kept for tests and callers that do not want hardware.
     pub fn new(codec: VideoCodec) -> anyhow::Result<Self> {
         crate::init();
-        Self::software(codec)
+        Self::software(codec, false)
     }
 
     /// True once after a mid-stream hardware failure. The caller should request a keyframe.
@@ -187,12 +200,16 @@ impl VideoDecoder {
         std::mem::take(&mut self.need_keyframe)
     }
 
-    fn software(codec: VideoCodec) -> anyhow::Result<Self> {
+    fn software(codec: VideoCodec, allow_reorder: bool) -> anyhow::Result<Self> {
         let c = ff::decoder::find(codec_id(codec)).ok_or_else(|| anyhow::anyhow!("no decoder for {codec:?}"))?;
         let mut ctx = ff::codec::context::Context::new_with_codec(c);
         unsafe {
             let p = ctx.as_mut_ptr();
-            (*p).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+            // LOW_DELAY asks the decoder to hand pictures out immediately. Browser
+            // streams can contain B-frames, which must leave in presentation order.
+            if !allow_reorder {
+                (*p).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+            }
             (*p).flags2 |= ff::ffi::AV_CODEC_FLAG2_FAST as i32;
             // Frame threading adds a frame of delay per thread; slice threading doesn't.
             (*p).thread_type = ff::ffi::FF_THREAD_SLICE as i32;
@@ -210,11 +227,13 @@ impl VideoDecoder {
             mode: DecoderMode::Software,
             hw_skip_reason: None,
             need_keyframe: false,
+            allow_reorder,
+            reorder: Vec::new(),
         })
     }
 
     #[cfg(windows)]
-    fn try_hardware(codec: VideoCodec) -> Result<Self, String> {
+    fn try_hardware(codec: VideoCodec, allow_reorder: bool) -> Result<Self, String> {
         use std::ptr;
 
         if !codec_supports_d3d11va(codec_id(codec)) {
@@ -239,7 +258,9 @@ impl VideoDecoder {
         let mut ctx = ff::codec::context::Context::new_with_codec(c);
         unsafe {
             let p = ctx.as_mut_ptr();
-            (*p).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+            if !allow_reorder {
+                (*p).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+            }
             (*p).flags2 |= ff::ffi::AV_CODEC_FLAG2_FAST as i32;
             (*p).thread_count = 1;
             (*p).hw_device_ctx = ff::ffi::av_buffer_ref(hw_device_ctx);
@@ -267,6 +288,8 @@ impl VideoDecoder {
             mode: DecoderMode::D3D11VA,
             hw_skip_reason: None,
             need_keyframe: false,
+            allow_reorder,
+            reorder: Vec::new(),
         })
     }
 
@@ -276,7 +299,7 @@ impl VideoDecoder {
     /// sets [`Self::take_need_keyframe`], and retries this access unit in software.
     pub fn decode(&mut self, data: &[u8], pts_us: u64) -> anyhow::Result<Vec<VideoFrame>> {
         match self.decode_inner(data, pts_us) {
-            Ok(frames) => Ok(frames),
+            Ok(frames) => Ok(self.emit_ready(frames, false)),
             Err(e) if self.is_hardware() => {
                 let reason = e.to_string();
                 log::warn!("decoder: D3D11VA failed mid-stream ({reason}); falling back to software");
@@ -285,7 +308,7 @@ impl VideoDecoder {
                 // The software decoder needs a keyframe. Retrying this access unit is
                 // useful when the failed packet already was one; otherwise it yields nothing.
                 match self.decode_inner(data, pts_us) {
-                    Ok(frames) => Ok(frames),
+                    Ok(frames) => Ok(self.emit_ready(frames, false)),
                     Err(e) => {
                         log::debug!("decoder: software retry after fallback produced no picture: {e}");
                         Ok(Vec::new())
@@ -294,6 +317,33 @@ impl VideoDecoder {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Emit pictures still held for presentation order. Call after the last access unit.
+    pub fn flush(&mut self) -> Vec<VideoFrame> {
+        self.emit_ready(Vec::new(), true)
+    }
+
+    fn emit_ready(&mut self, incoming: Vec<VideoFrame>, flush: bool) -> Vec<VideoFrame> {
+        if !self.allow_reorder {
+            return incoming;
+        }
+        if let (Some(held), Some(next)) = (self.reorder.first(), incoming.first()) {
+            if held.width != next.width || held.height != next.height {
+                // A resolution or orientation change starts a new picture size.
+                let mut ready = self.emit_ready(Vec::new(), true);
+                ready.extend(self.emit_ready(incoming, flush));
+                return ready;
+            }
+        }
+        self.reorder.extend(incoming);
+        self.reorder.sort_by_key(|f| f.pts_us);
+        let hold = if flush { 0 } else { REORDER_HOLD };
+        let mut out = Vec::new();
+        while self.reorder.len() > hold {
+            out.push(self.reorder.remove(0));
+        }
+        out
     }
 
     fn is_hardware(&self) -> bool {
@@ -308,12 +358,13 @@ impl VideoDecoder {
     }
 
     fn fallback_to_software(&mut self, reason: String) -> anyhow::Result<()> {
-        let sw = Self::software(self.codec)?;
+        let sw = Self::software(self.codec, self.allow_reorder)?;
         self.inner = sw.inner;
         self.mode = DecoderMode::Software;
         self.hw_skip_reason = Some(reason);
         self.scaler = None;
         self.rgba = ff::frame::Video::empty();
+        self.reorder.clear();
         #[cfg(windows)]
         {
             self.sw_frame = ff::frame::Video::empty();
@@ -403,7 +454,7 @@ impl VideoDecoder {
             height: h,
             stride: row,
             data,
-            pts_us: frame.pts().unwrap_or(pts_us as i64) as u64,
+            pts_us: frame.pts().filter(|p| *p >= 0).unwrap_or(pts_us as i64) as u64,
         })
     }
 }
@@ -487,7 +538,7 @@ mod tests {
     #[test]
     fn decoder_with_config_fallback() {
         crate::init();
-        let cfg = DecoderConfig { allow_hardware: true };
+        let cfg = DecoderConfig { allow_hardware: true, allow_reorder: false };
         let dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).expect("decoder");
         #[cfg(not(windows))]
         {
@@ -499,9 +550,134 @@ mod tests {
 
     #[test]
     fn disabling_hardware_stays_on_software() {
-        let cfg = DecoderConfig { allow_hardware: false };
+        let cfg = DecoderConfig { allow_hardware: false, allow_reorder: false };
         let dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).expect("decoder");
         assert_eq!(dec.mode, DecoderMode::Software);
         assert_eq!(dec.hw_skip_reason.as_deref(), Some("hardware decoding disabled in settings"));
+    }
+
+    fn mean_luma(f: &crate::VideoFrame) -> u32 {
+        let n = (f.width * f.height).max(1);
+        f.data.chunks_exact(4).map(|p| p[0] as u32).sum::<u32>() / n
+    }
+
+    /// Encode a brightness ramp. `bframes > 0` produces High-profile pictures whose
+    /// decode order differs from presentation order, the pattern a phone browser may send.
+    fn encode_ramp(bframes: usize) -> Vec<(Vec<u8>, u64)> {
+        crate::init();
+        let (w, h) = (160u32, 90u32);
+        let codec = ff::encoder::find(ff::codec::Id::H264).expect("h264 encoder");
+        let ctx = ff::codec::context::Context::new_with_codec(codec);
+        let mut enc = ctx.encoder().video().unwrap();
+        enc.set_width(w);
+        enc.set_height(h);
+        enc.set_format(Pixel::YUV420P);
+        enc.set_time_base((1, 30));
+        enc.set_frame_rate(Some((30, 1)));
+        enc.set_max_b_frames(bframes);
+        enc.set_gop(30);
+        let mut opts = ff::Dictionary::new();
+        opts.set("preset", "ultrafast");
+        if bframes > 0 {
+            opts.set("bf", &bframes.to_string());
+            opts.set("b-adapt", "0");
+            opts.set("profile", "high");
+        } else {
+            opts.set("profile", "baseline");
+        }
+        let mut enc = enc.open_with(opts).expect("open encoder");
+        let mut packets = Vec::new();
+        let pull = |enc: &mut ff::encoder::Video, packets: &mut Vec<(Vec<u8>, u64)>| {
+            let mut pkt = ff::Packet::empty();
+            while enc.receive_packet(&mut pkt).is_ok() {
+                let pts = pkt.pts().unwrap_or(0).max(0) as u64;
+                packets.push((pkt.data().unwrap().to_vec(), pts));
+            }
+        };
+        for n in 0..24u32 {
+            let mut frame = ff::frame::Video::new(Pixel::YUV420P, w, h);
+            frame.set_pts(Some(n as i64));
+            let y = (n * 8) as u8;
+            for plane in 0..3 {
+                let stride = frame.stride(plane);
+                let height = if plane == 0 { h as usize } else { (h as usize).div_ceil(2) };
+                let fill = if plane == 0 { y } else { 128 };
+                let data = frame.data_mut(plane);
+                for row in 0..height {
+                    data[row * stride..row * stride + stride].fill(fill);
+                }
+            }
+            enc.send_frame(&frame).unwrap();
+            pull(&mut enc, &mut packets);
+        }
+        enc.send_eof().unwrap();
+        pull(&mut enc, &mut packets);
+        packets
+    }
+
+    fn decode_shown(packets: &[(Vec<u8>, u64)], allow_reorder: bool, pts_of: impl Fn(usize, u64) -> u64) -> (Vec<u32>, Vec<u64>) {
+        let cfg = DecoderConfig { allow_hardware: false, allow_reorder };
+        let mut dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).unwrap();
+        let mut luma = Vec::new();
+        let mut pts = Vec::new();
+        for (i, (data, enc_pts)) in packets.iter().enumerate() {
+            for pic in dec.decode(data, pts_of(i, *enc_pts)).unwrap() {
+                luma.push(mean_luma(&pic));
+                pts.push(pic.pts_us);
+            }
+        }
+        if allow_reorder {
+            for pic in dec.flush() {
+                luma.push(mean_luma(&pic));
+                pts.push(pic.pts_us);
+            }
+        }
+        (luma, pts)
+    }
+
+    fn never_goes_backward(xs: &[u32]) -> bool {
+        xs.windows(2).all(|w| w[1] >= w[0]) && xs.last() > xs.first()
+    }
+
+    #[test]
+    fn arrival_timestamps_must_not_drive_browser_reorder() {
+        // The old ingest path stamped arrival order. Those timestamps follow decode
+        // order, so sorting pictures by them puts a B-frame stream back out of order.
+        let packets = encode_ramp(2);
+        let decode_pts: Vec<u64> = packets.iter().map(|p| p.1).collect();
+        assert!(decode_pts.windows(2).any(|w| w[1] < w[0]), "sample has no B-frame reordering: {decode_pts:?}");
+        let (luma, _) = decode_shown(&packets, true, |i, _| i as u64 * 33_333);
+        assert!(!never_goes_backward(&luma), "arrival-order timestamps should not be treated as presentation time: {luma:?}");
+    }
+
+    #[test]
+    fn browser_b_frames_with_presentation_timestamps_stay_ordered() {
+        let packets = encode_ramp(2);
+        assert!(packets.len() >= 12, "encoder produced too few packets");
+        let decode_pts: Vec<u64> = packets.iter().map(|p| p.1).collect();
+        assert!(decode_pts.windows(2).any(|w| w[1] < w[0]), "sample has no B-frame reordering: {decode_pts:?}");
+
+        let (luma, pts) = decode_shown(&packets, true, |_, enc_pts| enc_pts * 33_333);
+        assert!(luma.len() >= 16, "decoded only {} pictures", luma.len());
+        assert!(never_goes_backward(&luma), "RTP presentation timestamps still jumped: {luma:?}");
+        assert!(pts.windows(2).all(|w| w[1] > w[0]), "output pts {pts:?}");
+    }
+
+    #[test]
+    fn native_baseline_stream_stays_low_latency() {
+        let packets = encode_ramp(0);
+        let cfg = DecoderConfig { allow_hardware: false, allow_reorder: false };
+        let mut dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).unwrap();
+        let mut first_pic_at = None;
+        let mut luma = Vec::new();
+        for (i, (data, pts)) in packets.iter().enumerate() {
+            let pics = dec.decode(data, pts * 33_333).unwrap();
+            if first_pic_at.is_none() && !pics.is_empty() {
+                first_pic_at = Some(i);
+            }
+            luma.extend(pics.iter().map(mean_luma));
+        }
+        assert_eq!(first_pic_at, Some(0), "native path should emit the first picture immediately");
+        assert!(never_goes_backward(&luma), "baseline ramp {luma:?}");
     }
 }
