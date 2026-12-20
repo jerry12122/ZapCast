@@ -253,8 +253,15 @@ pub fn is_application_frame_host(path: &str) -> bool {
     name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
 }
 
-/// How long process loopback may stay silent before falling back to system capture.
+/// How long an unresolved process-loopback capture may stay silent before
+/// falling back to system capture. Resolved app PIDs stay on process loopback
+/// even if the window is quiet, so a paused browser does not pick up other apps.
 pub const SILENCE_FALLBACK_MS: u64 = 4_000;
+
+/// Silence fallback is only for a window PID we could not map to the audio process.
+pub fn silence_fallback_allowed(pid_unresolved: bool) -> bool {
+    pid_unresolved
+}
 
 /// Peak absolute sample below which a chunk is treated as silence.
 pub const SILENCE_PEAK: f32 = 0.0005;
@@ -269,9 +276,8 @@ pub struct AudioCapture {
 }
 
 impl AudioCapture {
-    /// Capture method currently in use. After a silence fallback this stays
-    /// [`AudioCaptureMethod::ProcessLoopback`] until the next start; the log
-    /// records the switch to system loopback.
+    /// Capture method chosen at start. An unresolved-PID silence fallback is
+    /// logged when it happens; this value stays the method selected at start.
     pub fn method(&self) -> &AudioCaptureMethod {
         &self.method
     }
@@ -294,20 +300,28 @@ pub fn start_capture(tx: Sender<AudioChunk>) -> anyhow::Result<AudioCapture> {
 ///
 /// Window casts on Windows 10 2004+ try WASAPI Process Loopback for `target_pid`.
 /// UWP windows hosted by ApplicationFrameHost.exe are remapped to the real app
-/// process. If process loopback stays silent, capture falls back to the
-/// system-wide path in [`crate::loopback`].
+/// process. Silence fallback to [`crate::loopback`] is used only when that
+/// mapping fails.
 pub fn start_capture_with_config(tx: Sender<AudioChunk>, config: AudioCaptureConfig) -> anyhow::Result<AudioCapture> {
     #[cfg(windows)]
     {
         match process_loopback_plan(&config, true, crate::process_loopback::os_build()) {
             Ok(pid) => {
-                let pid = crate::process_loopback::resolve_capture_pid(pid, config.target_hwnd);
+                let resolved = crate::process_loopback::resolve_capture_pid(pid, config.target_hwnd);
+                let pid = resolved.pid;
                 let (inner_tx, inner_rx) = bounded::<AudioChunk>(64);
                 match crate::process_loopback::try_start(inner_tx, pid) {
                     Ok(process_stop) => {
                         log::info!("audio capture: process loopback active for PID {pid}");
-                        let stop = spawn_silence_fallback(tx, inner_rx, process_stop);
-                        return Ok(AudioCapture { stop, method: AudioCaptureMethod::ProcessLoopback { pid } });
+                        match spawn_process_forward(tx.clone(), inner_rx, process_stop.clone(), silence_fallback_allowed(resolved.unresolved)) {
+                            Ok(stop) => {
+                                return Ok(AudioCapture { stop, method: AudioCaptureMethod::ProcessLoopback { pid } });
+                            }
+                            Err(e) => {
+                                process_stop.store(true, Ordering::Relaxed);
+                                log::warn!("audio capture: process loopback forwarder failed to start: {e}; falling back to system loopback");
+                            }
+                        }
                     }
                     Err(e) => {
                         log::warn!("audio capture: process loopback unavailable for PID {pid}: {e}; falling back to system loopback");
@@ -339,56 +353,55 @@ fn start_system_capture(tx: Sender<AudioChunk>) -> anyhow::Result<AudioCapture> 
     Ok(AudioCapture { stop: crate::loopback::start(tx)?, method: AudioCaptureMethod::SystemLoopback })
 }
 
-/// Forward process-loopback chunks. If they stay silent, switch to system capture.
-/// UWP apps hosted by ApplicationFrameHost often produce this silent stream
-/// because the real audio process is outside the host's process tree.
+/// Forward process-loopback chunks to the encoder.
+///
+/// When `watch_silence` is set, the window PID could not be mapped to the audio
+/// process. A silent stream then falls back to system capture. A resolved app
+/// PID keeps process loopback even if the window is quiet.
 #[cfg(windows)]
-fn spawn_silence_fallback(tx: Sender<AudioChunk>, inner_rx: crossbeam_channel::Receiver<AudioChunk>, process_stop: Arc<AtomicBool>) -> Arc<AtomicBool> {
+fn spawn_process_forward(tx: Sender<AudioChunk>, inner_rx: crossbeam_channel::Receiver<AudioChunk>, process_stop: Arc<AtomicBool>, watch_silence: bool) -> anyhow::Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
     let st = stop.clone();
-    std::thread::Builder::new()
-        .name("audio-silence-watch".into())
-        .spawn(move || {
-            let started = std::time::Instant::now();
-            let mut heard_sound = false;
-            let mut system_stop: Option<Arc<AtomicBool>> = None;
-            while !st.load(Ordering::Relaxed) {
-                if system_stop.is_some() {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    continue;
-                }
-                match inner_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(chunk) => {
-                        if !chunk_is_silent(&chunk.samples) {
-                            heard_sound = true;
-                        }
-                        let _ = tx.try_send(chunk);
+    std::thread::Builder::new().name("audio-process-forward".into()).spawn(move || {
+        let started = std::time::Instant::now();
+        let mut heard_sound = false;
+        let mut system_stop: Option<Arc<AtomicBool>> = None;
+        while !st.load(Ordering::Relaxed) {
+            if system_stop.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            match inner_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(chunk) => {
+                    if watch_silence && !chunk_is_silent(&chunk.samples) {
+                        heard_sound = true;
                     }
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(_) => break,
+                    let _ = tx.try_send(chunk);
                 }
-                if !heard_sound && started.elapsed() >= std::time::Duration::from_millis(SILENCE_FALLBACK_MS) {
-                    log::warn!("audio capture: process loopback stayed silent for {SILENCE_FALLBACK_MS} ms; falling back to system loopback");
-                    process_stop.store(true, Ordering::Relaxed);
-                    match crate::loopback::start(tx.clone()) {
-                        Ok(s) => {
-                            log::info!("audio capture: system loopback active (silence fallback)");
-                            system_stop = Some(s);
-                        }
-                        Err(e) => {
-                            log::warn!("audio capture: silence fallback to system loopback failed: {e}");
-                            break;
-                        }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+            if watch_silence && !heard_sound && started.elapsed() >= std::time::Duration::from_millis(SILENCE_FALLBACK_MS) {
+                log::warn!("audio capture: unresolved process loopback stayed silent for {SILENCE_FALLBACK_MS} ms; falling back to system loopback");
+                process_stop.store(true, Ordering::Relaxed);
+                match crate::loopback::start(tx.clone()) {
+                    Ok(s) => {
+                        log::info!("audio capture: system loopback active (unresolved PID silence fallback)");
+                        system_stop = Some(s);
+                    }
+                    Err(e) => {
+                        log::warn!("audio capture: silence fallback to system loopback failed: {e}");
+                        break;
                     }
                 }
             }
-            process_stop.store(true, Ordering::Relaxed);
-            if let Some(s) = system_stop {
-                s.store(true, Ordering::Relaxed);
-            }
-        })
-        .expect("spawn audio silence watch");
-    stop
+        }
+        process_stop.store(true, Ordering::Relaxed);
+        if let Some(s) = system_stop {
+            s.store(true, Ordering::Relaxed);
+        }
+    })?;
+    Ok(stop)
 }
 
 /// Video reference for sync: which frame is on screen and when it was shown.
@@ -594,6 +607,12 @@ mod tests {
     fn silent_chunks_are_detected() {
         assert!(chunk_is_silent(&[0.0, 0.0, 0.0001, -0.0001]));
         assert!(!chunk_is_silent(&[0.0, 0.2]));
+    }
+
+    #[test]
+    fn silence_fallback_only_when_pid_unresolved() {
+        assert!(!silence_fallback_allowed(false));
+        assert!(silence_fallback_allowed(true));
     }
 
     #[test]

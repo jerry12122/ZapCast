@@ -86,17 +86,28 @@ unsafe extern "system" fn enum_child(hwnd: HWND, lparam: LPARAM) -> windows::cor
     windows::core::BOOL(1)
 }
 
+/// Result of mapping a window PID onto the process that should be captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedCapturePid {
+    pub pid: u32,
+    /// True when the audio process could not be confirmed: the image path
+    /// could not be read, or the PID is ApplicationFrameHost.exe and no
+    /// CoreWindow child was found. Silence fallback is allowed only then.
+    pub unresolved: bool,
+}
+
 /// If `pid` is ApplicationFrameHost.exe, return the hosted UWP app PID.
-pub fn resolve_capture_pid(pid: u32, hwnd: Option<u64>) -> u32 {
+pub fn resolve_capture_pid(pid: u32, hwnd: Option<u64>) -> ResolvedCapturePid {
     let Some(path) = process_image_path(pid) else {
-        return pid;
+        log::warn!("audio capture: could not read image path for window PID {pid}; silence fallback is allowed");
+        return ResolvedCapturePid { pid, unresolved: true };
     };
     if !crate::audio::is_application_frame_host(&path) {
-        return pid;
+        return ResolvedCapturePid { pid, unresolved: false };
     }
     let Some(raw) = hwnd.filter(|h| *h != 0) else {
         log::warn!("audio capture: window PID {pid} is ApplicationFrameHost.exe but no HWND was given; process loopback may be silent");
-        return pid;
+        return ResolvedCapturePid { pid, unresolved: true };
     };
     let mut search = ChildSearch { host_pid: pid, found: 0 };
     unsafe {
@@ -104,10 +115,10 @@ pub fn resolve_capture_pid(pid: u32, hwnd: Option<u64>) -> u32 {
     }
     if search.found != 0 {
         log::info!("audio capture: ApplicationFrameHost PID {pid} remapped to UWP app PID {}", search.found);
-        search.found
+        ResolvedCapturePid { pid: search.found, unresolved: false }
     } else {
         log::warn!("audio capture: ApplicationFrameHost PID {pid} has no CoreWindow child; process loopback may be silent");
-        pid
+        ResolvedCapturePid { pid, unresolved: true }
     }
 }
 
