@@ -29,6 +29,10 @@ pub struct Out {
     pub clear_airplay_pairing: bool,
     /// Open the first-run checklist of software to install.
     pub open_setup: bool,
+    /// The Windows logon auto-start toggle changed.
+    pub autostart: bool,
+    /// Quit even when the receiver is set to stay resident.
+    pub quit_app: bool,
 }
 
 pub const TABS: usize = 5;
@@ -178,6 +182,28 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
     });
     theme::group(ui, t("顯示"), |g| {
         g.row(t("待機時保持螢幕開啟"), t("接收端待機時不讓螢幕關閉或進入睡眠"), |ui| out.changed |= theme::toggle(ui, &mut s.keep_awake_standby).changed());
+    });
+    theme::group(ui, t("常駐"), |g| {
+        g.row(t("關閉視窗時保持接收"), t("接收模式關掉視窗會改成最小化，投影不會中斷"), |ui| {
+            out.changed |= theme::toggle(ui, &mut s.keep_receiver_resident).changed();
+        });
+        g.row(t("啟動後先最小化"), t("上次是接收模式時，打開後先縮到工作列"), |ui| {
+            out.changed |= theme::toggle(ui, &mut s.receiver_start_minimized).changed();
+        });
+        #[cfg(windows)]
+        g.row(t("開機時自動啟動"), t("登入 Windows 後自動打開 ZapCast"), |ui| {
+            if theme::toggle(ui, &mut s.receiver_autostart).changed() {
+                out.autostart = true;
+                out.changed = true;
+            }
+        });
+        if s.keep_receiver_resident {
+            g.row(t("結束 ZapCast"), t("常駐時從這裡結束，接收才會停"), |ui| {
+                if theme::ghost_button(ui, None, t("結束")).clicked() {
+                    out.quit_app = true;
+                }
+            });
+        }
     });
 }
 

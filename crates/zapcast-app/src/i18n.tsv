@@ -218,3 +218,16 @@ AirPlay 要先安裝 UxPlay	AirPlay needs UxPlay	AirPlay 要先安装 UxPlay
 點一下看安裝步驟	Click to see how to install it	点一下看安装步骤
 先安裝 Homebrew（照 brew.sh 首頁的指令），再到「終端機」執行 brew install uxplay。	Install Homebrew first (with the command on brew.sh), then run brew install uxplay in Terminal.	先安装 Homebrew（按 brew.sh 首页的命令），再到“终端”运行 brew install uxplay。
 用系統的套件管理員安裝 uxplay，例如 Ubuntu 執行 sudo apt install uxplay，Fedora 執行 sudo dnf install uxplay。	Install uxplay with your system's package manager, for example sudo apt install uxplay on Ubuntu or sudo dnf install uxplay on Fedora.	用系统的包管理器安装 uxplay，例如 Ubuntu 运行 sudo apt install uxplay，Fedora 运行 sudo dnf install uxplay。
+不再顯示	Don't show again	不再显示
+常駐	Keep receiving	常驻
+關閉視窗時保持接收	Keep receiving when the window is closed	关闭窗口时保持接收
+接收模式關掉視窗會改成最小化，投影不會中斷	In receive mode, closing the window minimizes it and casting continues	接收模式关掉窗口会改成最小化，投屏不会中断
+啟動後先最小化	Start minimized	启动后先最小化
+上次是接收模式時，打開後先縮到工作列	If the last mode was receive, open minimized to the taskbar	上次是接收模式时，打开后先缩到任务栏
+開機時自動啟動	Start with Windows	开机时自动启动
+登入 Windows 後自動打開 ZapCast	Open ZapCast automatically after signing in to Windows	登录 Windows 后自动打开 ZapCast
+結束 ZapCast	Quit ZapCast	退出 ZapCast
+常駐時從這裡結束，接收才會停	Quit from here to stop receiving while ZapCast stays open	常驻时从这里退出，接收才会停
+結束	Quit	退出
+ZapCast 已經在執行。	ZapCast is already running.	ZapCast 已经在运行。
+關閉視窗後 ZapCast 仍在接收。要結束請到設定 → 接收。	ZapCast is still receiving after the window closed. To quit, open Settings → Receive.	关闭窗口后 ZapCast 仍在接收。要退出请到设置 → 接收。

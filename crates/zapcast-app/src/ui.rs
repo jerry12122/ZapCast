@@ -1,9 +1,11 @@
 //! eframe app for both roles (§2): keeps the engines running and feeds the
 //! v6 screens in `views` and `settings_page`.
 use crate::i18n::{t, tf};
+use crate::monitors;
 use crate::publisher::{CastRequest, CastSession, PubState};
 use crate::settings::{Mode, Settings};
-use crate::theme::pal;
+use crate::theme::{self, pal};
+use crate::window_geom::{recover, WindowGeom};
 use crate::viewer::{Viewer, ViewerConfig};
 use crate::views::{self, CastPhase, Chrome, DeviceRow, DeviceStatus, SourceArt, SourceCard, StandbyPhase};
 use eframe::egui;
@@ -50,6 +52,7 @@ pub struct ZapApp {
     ended: Option<Ended>,
     pin_input: String,
     pending_screen_cast: bool,
+    screen_notice_hide: bool,
     // Viewer
     viewer: Option<Viewer>,
     viewer_err: Option<String>,
@@ -74,6 +77,10 @@ pub struct ZapApp {
     checked_at: Instant,
     /// The UxPlay the running receiver was started with.
     viewer_uxplay: Option<std::path::PathBuf>,
+    geom_applied: bool,
+    allow_exit: bool,
+    start_minimized: bool,
+    last_geom_save: Instant,
 }
 
 fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8], mipmap: bool) -> egui::TextureHandle {
@@ -114,6 +121,7 @@ impl ZapApp {
         } else {
             Chrome::Native
         };
+        let start_minimized = settings.start_receiver_minimized();
         let mut app = ZapApp {
             logo: load_png(ctx, "logo", include_bytes!("../../../assets/zapcast-logo-64.png"), false),
             logo_big: load_png(ctx, "logo-big", include_bytes!("../../../assets/zapcast-256.png"), true),
@@ -139,6 +147,7 @@ impl ZapApp {
             ended: None,
             pin_input: String::new(),
             pending_screen_cast: false,
+            screen_notice_hide: false,
             viewer: None,
             viewer_err: None,
             texture: None,
@@ -156,6 +165,10 @@ impl ZapApp {
             screen_access: None,
             checked_at: Instant::now(),
             viewer_uxplay: None,
+            geom_applied: false,
+            allow_exit: false,
+            start_minimized,
+            last_geom_save: Instant::now() - Duration::from_secs(10),
         };
         app.recheck();
         app.enter_mode();
@@ -390,17 +403,25 @@ impl ZapApp {
             }
         }
         if self.pending_screen_cast {
+            let mut hide = self.screen_notice_hide;
             let (go, cancel) = views::dialog(ctx, "screen-notice", t("投影整個螢幕"), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(t("整個螢幕會被對方看到，包括彈出的通知和其他視窗。只想給人看一個視窗的話，可以改選那個視窗。")).size(14.5).color(p.muted)).wrap());
+                ui.add_space(10.0);
+                theme::checkbox(ui, &mut hide, t("不再顯示"));
                 views::dialog_buttons(ui, t("知道了，開始投影"), t("取消"), false)
             });
+            self.screen_notice_hide = hide;
             if go {
-                self.settings.screen_notice_seen = true;
-                self.settings.save();
+                if self.screen_notice_hide {
+                    self.settings.screen_notice_seen = true;
+                    self.settings.save();
+                }
                 self.pending_screen_cast = false;
+                self.screen_notice_hide = false;
                 self.start_cast();
             } else if cancel {
                 self.pending_screen_cast = false;
+                self.screen_notice_hide = false;
             }
         }
     }
@@ -757,10 +778,21 @@ impl ZapApp {
                 v.update(self.settings.confirm_required, self.settings.trusted_publishers.clone());
             }
         }
+        if out.autostart {
+            if let Err(e) = crate::autostart::sync(self.settings.receiver_autostart) {
+                log::warn!("auto-start: {e}");
+                self.settings.receiver_autostart = crate::autostart::is_enabled();
+                self.settings.save();
+            }
+        }
         self.pending_restart |= out.restart;
         if out.open_setup {
             self.close_settings();
             self.show_setup = true;
+        }
+        if out.quit_app {
+            self.allow_exit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -838,8 +870,89 @@ impl ZapApp {
     }
 }
 
+impl ZapApp {
+    fn capture_geom(&self, ctx: &egui::Context) -> Option<WindowGeom> {
+        ctx.input(|i| {
+            let v = i.viewport();
+            if v.minimized == Some(true) || v.fullscreen == Some(true) || v.maximized == Some(true) {
+                return None;
+            }
+            let outer = v.outer_rect?;
+            let inner = v.inner_rect?;
+            Some(WindowGeom::new(outer.min.x, outer.min.y, inner.width(), inner.height()))
+        })
+    }
+
+    fn persist_geom(&mut self, ctx: &egui::Context, force: bool) {
+        if !self.geom_applied && !force {
+            return;
+        }
+        let Some(g) = self.capture_geom(ctx) else { return };
+        if self.settings.window == Some(g) {
+            return;
+        }
+        self.settings.window = Some(g);
+        if force || self.last_geom_save.elapsed() > Duration::from_millis(400) {
+            self.settings.save();
+            self.last_geom_save = Instant::now();
+        }
+    }
+
+    fn apply_startup_window(&mut self, ctx: &egui::Context) {
+        if self.geom_applied {
+            return;
+        }
+        self.geom_applied = true;
+        // Only trust a real monitor list; a guessed 0,0 primary would yank a window
+        // that actually lives on a secondary display.
+        let physical = monitors::list_physical();
+        if !physical.is_empty() {
+            let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0) * ctx.zoom_factor();
+            let monitors = monitors::to_points(&physical, ppp);
+            let recovered = recover(self.settings.window, &monitors);
+            let current = self.capture_geom(ctx);
+            if current != Some(recovered) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(recovered.w, recovered.h)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(recovered.x, recovered.y)));
+            }
+            self.settings.window = Some(recovered);
+        }
+        if self.start_minimized && self.settings.setup_seen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        } else if self.start_minimized {
+            // First-run checklist must stay on screen.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+    }
+
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.allow_exit {
+            self.persist_geom(ctx, true);
+            return;
+        }
+        if self.settings.keep_receiver_resident && self.settings.mode == Mode::Viewer && self.settings.setup_seen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if !self.settings.resident_close_hint_seen {
+                self.notice = Some(t("關閉視窗後 ZapCast 仍在接收。要結束請到設定 → 接收。").into());
+                self.settings.resident_close_hint_seen = true;
+                self.settings.save();
+            }
+        } else {
+            self.persist_geom(ctx, true);
+        }
+    }
+}
+
 impl eframe::App for ZapApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_startup_window(ctx);
+        self.handle_close(ctx);
+        self.persist_geom(ctx, false);
         if !self.fullscreen {
             let bar = views::TitleBar {
                 logo: &self.logo,
