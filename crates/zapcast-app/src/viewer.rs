@@ -16,7 +16,8 @@ use zapcast_core::keyframe::KeyframeGate;
 use zapcast_core::nic::NicChoice;
 use zapcast_core::pairing::{self, PinMode, TrustStore};
 use zapcast_core::proto::{
-    compat, supports_encryption, Compat, ErrorCode, Message, VideoCodec, PROTO_MAJOR, PROTO_MINOR,
+    authenticated_peer_minor, compat, media_encryption_enabled, Compat, ErrorCode, Message,
+    VideoCodec, PROTO_MAJOR, PROTO_MINOR,
 };
 use zapcast_core::session::{Action, DisplayState, MediaKind, Protocol, SessionManager, Source};
 use zapcast_core::{now_us, DEFAULT_SIGNAL_PORT};
@@ -516,9 +517,14 @@ impl Inner {
             })?;
         }
         conn.set_read_timeout(Some(Duration::from_secs(30)))?;
-        let (codec, audio) = loop {
+        let (codec, audio, start_minor) = loop {
             match conn.recv()? {
-                Message::Start { codec, audio, .. } => break (codec, audio),
+                Message::Start {
+                    codec,
+                    audio,
+                    proto_minor,
+                    ..
+                } => break (codec, audio, proto_minor),
                 Message::Ping { t1 } => conn.send(Message::Pong {
                     t1,
                     t2: now_us(),
@@ -537,7 +543,16 @@ impl Inner {
             })?;
             return Ok(());
         }
-        let use_encryption = supports_encryption(&caps, &crate::local_caps());
+        // hello caps are unauthenticated. After pairing, Start is signed, so a 1.1
+        // publisher must encrypt even if `enc-v1` was stripped from hello.
+        let peer_minor = authenticated_peer_minor(proto_minor, start_minor);
+        let use_encryption = media_encryption_enabled(
+            pairing_key.is_some(),
+            PROTO_MINOR,
+            peer_minor,
+            &caps,
+            &crate::local_caps(),
+        );
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = bounded::<ConnCmd>(8);
         self.conns.lock().unwrap().insert(id, tx);
@@ -616,14 +631,36 @@ impl Inner {
         }
         let local_ip = conn_local_ip(&conn);
         let session_id: u32 = rand::random();
-        // When encryption is negotiated, drop UDP until the session key is attached
-        // so early ciphertext is never treated as plaintext.
+        // When encryption is negotiated, hold UDP until the session key is attached
+        // so early ciphertext is never treated as plaintext, then decrypt it.
         let media = if use_encryption {
             MediaReceiver::bind_awaiting_crypto(local_ip, session_id)
         } else {
             MediaReceiver::bind(local_ip, session_id)
         }
         .map_err(SignalError::Io)?;
+
+        let gate = Arc::new(Mutex::new(KeyframeGate::default()));
+        let codec_now = Arc::new(Mutex::new(codec));
+        let running = Arc::new(AtomicBool::new(true));
+        let clock = Arc::new(Mutex::new(ClockSync::default()));
+        let decoded = Arc::new(AtomicU64::new(0));
+        let player = if audio { self.audio_player() } else { None };
+        let allow_hw_decode = self.cfg.lock().unwrap().allow_hardware_decoding;
+        // Start decode before the encryption handshake finishes so the first
+        // keyframe can be shown as soon as the session key is installed.
+        spawn_media_threads(
+            &media,
+            self.shared.clone(),
+            gate.clone(),
+            codec_now.clone(),
+            running.clone(),
+            clock.clone(),
+            decoded.clone(),
+            player.clone(),
+            allow_hw_decode,
+        );
+        self.shared.lock().unwrap().stats.codec = codec.cap_name().to_uppercase();
 
         if use_encryption {
             let our_keypair = KeyPair::generate();
@@ -632,6 +669,7 @@ impl Inner {
                 udp_port: media.port,
                 session_id,
                 enc_pubkey: Some(our_pubkey_hex),
+                proto_minor: Some(PROTO_MINOR),
             })?;
 
             conn.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -641,6 +679,7 @@ impl Inner {
                 match conn.recv() {
                     Ok(Message::EncryptionReady { pubkey }) => {
                         let Some(pub_pubkey) = pubkey_from_hex(&pubkey) else {
+                            running.store(false, Ordering::Relaxed);
                             conn.send(Message::Error {
                                 code: ErrorCode::AuthFailed,
                                 message: "invalid encryption public key".into(),
@@ -650,6 +689,7 @@ impl Inner {
                         let shared_secret = match our_keypair.diffie_hellman(&pub_pubkey) {
                             Ok(s) => s,
                             Err(_) => {
+                                running.store(false, Ordering::Relaxed);
                                 conn.send(Message::Error {
                                     code: ErrorCode::AuthFailed,
                                     message: "weak encryption public key".into(),
@@ -664,7 +704,10 @@ impl Inner {
                         attached = true;
                         break;
                     }
-                    Ok(Message::Stop) => return Ok(()),
+                    Ok(Message::Stop) => {
+                        running.store(false, Ordering::Relaxed);
+                        return Ok(());
+                    }
                     Ok(Message::Ping { t1 }) => conn.send(Message::Pong {
                         t1,
                         t2: now_us(),
@@ -676,158 +719,34 @@ impl Inner {
                             e.kind(),
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        running.store(false, Ordering::Relaxed);
+                        return Err(e);
+                    }
                 }
             }
             if !attached {
+                running.store(false, Ordering::Relaxed);
                 conn.send(Message::Error {
                     code: ErrorCode::AuthFailed,
                     message: "media encryption handshake timed out".into(),
                 })?;
                 return Ok(());
             }
+            // Tell the publisher the key is installed; it waits for this before
+            // sending the first encrypted keyframe.
+            conn.send(Message::Ping { t1: now_us() })?;
+            conn.set_read_timeout(Some(Duration::from_millis(200)))?;
         } else {
             conn.send(Message::StartOk {
                 udp_port: media.port,
                 session_id,
                 enc_pubkey: None,
+                proto_minor: Some(PROTO_MINOR),
             })?;
         }
         let mut udp_watch = UdpWatch::start(Instant::now());
         let mut udp_warned = false;
-
-        let gate = Arc::new(Mutex::new(KeyframeGate::default()));
-        let codec_now = Arc::new(Mutex::new(codec));
-        let running = Arc::new(AtomicBool::new(true));
-        let clock = Arc::new(Mutex::new(ClockSync::default()));
-        let decoded = Arc::new(AtomicU64::new(0));
-        let player = if audio { self.audio_player() } else { None };
-        let allow_hw_decode = self.cfg.lock().unwrap().allow_hardware_decoding;
-        // Video decode thread.
-        {
-            let (vrx, shared, gate, codec_now, running, clock, decoded, player) = (
-                media.video_rx.clone(),
-                self.shared.clone(),
-                gate.clone(),
-                codec_now.clone(),
-                running.clone(),
-                clock.clone(),
-                decoded.clone(),
-                player.clone(),
-            );
-            std::thread::Builder::new()
-                .name("viewer-decode".into())
-                .spawn(move || {
-                    let mut cur = *codec_now.lock().unwrap();
-                    let dec_cfg = DecoderConfig {
-                        allow_hardware: allow_hw_decode,
-                    };
-                    let mut dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
-                    // Report initial decoder mode.
-                    if let Some(d) = &dec {
-                        let mut s = shared.lock().unwrap();
-                        s.stats.decoder_mode = d.mode.short_name().to_string();
-                        s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
-                    }
-                    while running.load(Ordering::Relaxed) {
-                        let Ok(f) = vrx.recv_timeout(Duration::from_millis(200)) else {
-                            continue;
-                        };
-                        let want = *codec_now.lock().unwrap();
-                        if want != cur || dec.is_none() {
-                            cur = want;
-                            dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
-                            // Report decoder mode change.
-                            if let Some(d) = &dec {
-                                let mut s = shared.lock().unwrap();
-                                s.stats.decoder_mode = d.mode.short_name().to_string();
-                                s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
-                            }
-                        }
-                        let Some(d) = dec.as_mut() else { continue };
-                        match d.decode(&f.data, f.pts_us) {
-                            Ok(pics) => {
-                                if d.take_need_keyframe() {
-                                    // Hardware decode failed mid-stream and we switched to software.
-                                    gate.lock().unwrap().request_now(now_us() / 1000);
-                                    let mut s = shared.lock().unwrap();
-                                    s.stats.decoder_mode = d.mode.short_name().to_string();
-                                    s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
-                                }
-                                if f.keyframe && !pics.is_empty() {
-                                    gate.lock().unwrap().on_keyframe();
-                                }
-                                if let Some(p) = pics.into_iter().last() {
-                                    let lat = clock
-                                        .lock()
-                                        .unwrap()
-                                        .to_local(p.pts_us)
-                                        .map(|l| (now_us() as i64 - l) as f32 / 1000.0);
-                                    if let Some(pl) = &player {
-                                        pl.video_shown(p.pts_us);
-                                    }
-                                    decoded.fetch_add(1, Ordering::Relaxed);
-                                    let mut s = shared.lock().unwrap();
-                                    s.stats.width = p.width;
-                                    s.stats.height = p.height;
-                                    s.stats.latency_ms = lat;
-                                    s.frame = Some(p);
-                                    s.frame_seq += 1;
-                                }
-                            }
-                            Err(e) => {
-                                log::debug!("decode error: {e}");
-                                gate.lock().unwrap().on_damage(now_us() / 1000);
-                            }
-                        }
-                    }
-                })
-                .ok();
-        }
-        // Cursor overlay thread: independent of video so the pointer stays low-latency.
-        {
-            let (crx, shared, running) = (
-                media.cursor_rx.clone(),
-                self.shared.clone(),
-                running.clone(),
-            );
-            std::thread::Builder::new()
-                .name("viewer-cursor".into())
-                .spawn(move || {
-                    let mut cached: Option<CursorShape> = None;
-                    while running.load(Ordering::Relaxed) {
-                        let Ok(f) = crx.recv_timeout(Duration::from_millis(200)) else {
-                            continue;
-                        };
-                        let Some(update) = CursorUpdate::from_bytes(&f.data) else {
-                            continue;
-                        };
-                        apply_cursor(&shared, &mut cached, update);
-                    }
-                })
-                .ok();
-        }
-        // Audio decode thread.
-        if let Some(pl) = player.clone() {
-            let (arx, running) = (media.audio_rx.clone(), running.clone());
-            std::thread::Builder::new()
-                .name("viewer-audio".into())
-                .spawn(move || {
-                    let Ok(mut dec) = OpusDecoder::new() else {
-                        return;
-                    };
-                    while running.load(Ordering::Relaxed) {
-                        let Ok(f) = arx.recv_timeout(Duration::from_millis(200)) else {
-                            continue;
-                        };
-                        if let Ok(pcm) = dec.decode(&f.data) {
-                            pl.push(f.pts_us, pcm);
-                        }
-                    }
-                })
-                .ok();
-        }
-        self.shared.lock().unwrap().stats.codec = codec.cap_name().to_uppercase();
 
         let mut last_stats = Instant::now();
         let mut last_ping = Instant::now() - Duration::from_secs(10);
@@ -1356,4 +1275,137 @@ fn conn_local_ip(conn: &Conn) -> IpAddr {
     conn.local_addr()
         .map(|a| a.ip())
         .unwrap_or(IpAddr::from([0, 0, 0, 0]))
+}
+
+fn spawn_media_threads(
+    media: &MediaReceiver,
+    shared: Arc<Mutex<ViewerShared>>,
+    gate: Arc<Mutex<KeyframeGate>>,
+    codec_now: Arc<Mutex<VideoCodec>>,
+    running: Arc<AtomicBool>,
+    clock: Arc<Mutex<ClockSync>>,
+    decoded: Arc<AtomicU64>,
+    player: Option<AudioPlayer>,
+    allow_hw_decode: bool,
+) {
+    // Video decode thread.
+    {
+        let (vrx, shared, gate, codec_now, running, clock, decoded, player) = (
+            media.video_rx.clone(),
+            shared.clone(),
+            gate,
+            codec_now,
+            running.clone(),
+            clock,
+            decoded,
+            player.clone(),
+        );
+        std::thread::Builder::new()
+            .name("viewer-decode".into())
+            .spawn(move || {
+                let mut cur = *codec_now.lock().unwrap();
+                let dec_cfg = DecoderConfig {
+                    allow_hardware: allow_hw_decode,
+                };
+                let mut dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
+                // Report initial decoder mode.
+                if let Some(d) = &dec {
+                    let mut s = shared.lock().unwrap();
+                    s.stats.decoder_mode = d.mode.short_name().to_string();
+                    s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
+                }
+                while running.load(Ordering::Relaxed) {
+                    let Ok(f) = vrx.recv_timeout(Duration::from_millis(200)) else {
+                        continue;
+                    };
+                    let want = *codec_now.lock().unwrap();
+                    if want != cur || dec.is_none() {
+                        cur = want;
+                        dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
+                        // Report decoder mode change.
+                        if let Some(d) = &dec {
+                            let mut s = shared.lock().unwrap();
+                            s.stats.decoder_mode = d.mode.short_name().to_string();
+                            s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
+                        }
+                    }
+                    let Some(d) = dec.as_mut() else { continue };
+                    match d.decode(&f.data, f.pts_us) {
+                        Ok(pics) => {
+                            if d.take_need_keyframe() {
+                                // Hardware decode failed mid-stream and we switched to software.
+                                gate.lock().unwrap().request_now(now_us() / 1000);
+                                let mut s = shared.lock().unwrap();
+                                s.stats.decoder_mode = d.mode.short_name().to_string();
+                                s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
+                            }
+                            if f.keyframe && !pics.is_empty() {
+                                gate.lock().unwrap().on_keyframe();
+                            }
+                            if let Some(p) = pics.into_iter().last() {
+                                let lat = clock
+                                    .lock()
+                                    .unwrap()
+                                    .to_local(p.pts_us)
+                                    .map(|l| (now_us() as i64 - l) as f32 / 1000.0);
+                                if let Some(pl) = &player {
+                                    pl.video_shown(p.pts_us);
+                                }
+                                decoded.fetch_add(1, Ordering::Relaxed);
+                                let mut s = shared.lock().unwrap();
+                                s.stats.width = p.width;
+                                s.stats.height = p.height;
+                                s.stats.latency_ms = lat;
+                                s.frame = Some(p);
+                                s.frame_seq += 1;
+                            }
+                        }
+                        Err(e) => {
+                            log::debug!("decode error: {e}");
+                            gate.lock().unwrap().on_damage(now_us() / 1000);
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+    // Cursor overlay thread: independent of video so the pointer stays low-latency.
+    {
+        let (crx, shared, running) = (media.cursor_rx.clone(), shared, running.clone());
+        std::thread::Builder::new()
+            .name("viewer-cursor".into())
+            .spawn(move || {
+                let mut cached: Option<CursorShape> = None;
+                while running.load(Ordering::Relaxed) {
+                    let Ok(f) = crx.recv_timeout(Duration::from_millis(200)) else {
+                        continue;
+                    };
+                    let Some(update) = CursorUpdate::from_bytes(&f.data) else {
+                        continue;
+                    };
+                    apply_cursor(&shared, &mut cached, update);
+                }
+            })
+            .ok();
+    }
+    // Audio decode thread.
+    if let Some(pl) = player {
+        let (arx, running) = (media.audio_rx.clone(), running);
+        std::thread::Builder::new()
+            .name("viewer-audio".into())
+            .spawn(move || {
+                let Ok(mut dec) = OpusDecoder::new() else {
+                    return;
+                };
+                while running.load(Ordering::Relaxed) {
+                    let Ok(f) = arx.recv_timeout(Duration::from_millis(200)) else {
+                        continue;
+                    };
+                    if let Ok(pcm) = dec.decode(&f.data) {
+                        pl.push(f.pts_us, pcm);
+                    }
+                }
+            })
+            .ok();
+    }
 }
