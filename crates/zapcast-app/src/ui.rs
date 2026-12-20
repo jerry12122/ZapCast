@@ -1,14 +1,17 @@
 //! eframe app for both roles (§2): keeps the engines running and feeds the
 //! v6 screens in `views` and `settings_page`.
 use crate::i18n::{t, tf};
+use crate::monitors;
 use crate::publisher::{CastRequest, CastSession, PubState};
 use crate::settings::{Mode, Settings};
-use crate::theme::pal;
+use crate::theme::{self, pal};
+use crate::window_geom::{recover, WindowGeom};
 use crate::viewer::{Viewer, ViewerConfig};
 use crate::views::{self, CastPhase, Chrome, DeviceRow, DeviceStatus, SourceArt, SourceCard, StandbyPhase};
 use eframe::egui;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
+use zapcast_core::cursor::cursor_overlay_rect;
 use zapcast_core::layout::letterbox;
 use zapcast_core::pairing::PinMode;
 use zapcast_core::session::{DisplayState, MediaKind};
@@ -49,11 +52,15 @@ pub struct ZapApp {
     ended: Option<Ended>,
     pin_input: String,
     pending_screen_cast: bool,
+    screen_notice_hide: bool,
     // Viewer
     viewer: Option<Viewer>,
     viewer_err: Option<String>,
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
+    cursor_tex: Option<egui::TextureHandle>,
+    cursor_shape_id: u64,
+    shown_cursor_seq: u64,
     fullscreen: bool,
     // Shared
     show_settings: bool,
@@ -70,6 +77,10 @@ pub struct ZapApp {
     checked_at: Instant,
     /// The UxPlay the running receiver was started with.
     viewer_uxplay: Option<std::path::PathBuf>,
+    geom_applied: bool,
+    allow_exit: bool,
+    start_minimized: bool,
+    last_geom_save: Instant,
 }
 
 fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8], mipmap: bool) -> egui::TextureHandle {
@@ -110,6 +121,7 @@ impl ZapApp {
         } else {
             Chrome::Native
         };
+        let start_minimized = settings.start_receiver_minimized();
         let mut app = ZapApp {
             logo: load_png(ctx, "logo", include_bytes!("../../../assets/zapcast-logo-64.png"), false),
             logo_big: load_png(ctx, "logo-big", include_bytes!("../../../assets/zapcast-256.png"), true),
@@ -135,10 +147,14 @@ impl ZapApp {
             ended: None,
             pin_input: String::new(),
             pending_screen_cast: false,
+            screen_notice_hide: false,
             viewer: None,
             viewer_err: None,
             texture: None,
             shown_seq: 0,
+            cursor_tex: None,
+            cursor_shape_id: 0,
+            shown_cursor_seq: 0,
             fullscreen: false,
             show_settings: false,
             settings_tab: 0,
@@ -149,6 +165,10 @@ impl ZapApp {
             screen_access: None,
             checked_at: Instant::now(),
             viewer_uxplay: None,
+            geom_applied: false,
+            allow_exit: false,
+            start_minimized,
+            last_geom_save: Instant::now() - Duration::from_secs(10),
         };
         app.recheck();
         app.enter_mode();
@@ -161,6 +181,7 @@ impl ZapApp {
         self.viewer = None;
         self.browser = None;
         self.texture = None;
+        self.cursor_tex = None;
         match self.settings.mode {
             Mode::Publisher => {
                 crate::power::keep_awake(false);
@@ -228,6 +249,7 @@ impl ZapApp {
             advertise: true,
             play_audio: true,
             web_receive: s.web_receive_enabled,
+            allow_hardware_decoding: s.allow_hardware_decoding,
         };
         match Viewer::start(cfg) {
             Ok(v) => {
@@ -269,6 +291,11 @@ impl ZapApp {
             }
         }
         self.poll_cast();
+        if let Some(c) = &self.cast {
+            if c.shared.lock().unwrap().udp_blocked {
+                self.notice = Some(t("TCP 已連上，但一直沒收到畫面資料。UDP 媒體流量可能被 Windows 防火牆或路由器擋住了。請在接收端允許 ZapCast 的 UDP，並確認兩台在同一個區網。").into());
+            }
+        }
         let p = pal(ctx);
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 24 });
         if let Some(phase) = self.cast_phase() {
@@ -382,17 +409,25 @@ impl ZapApp {
             }
         }
         if self.pending_screen_cast {
+            let mut hide = self.screen_notice_hide;
             let (go, cancel) = views::dialog(ctx, "screen-notice", t("投影整個螢幕"), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(t("整個螢幕會被對方看到，包括彈出的通知和其他視窗。只想給人看一個視窗的話，可以改選那個視窗。")).size(14.5).color(p.muted)).wrap());
+                ui.add_space(10.0);
+                theme::checkbox(ui, &mut hide, t("不再顯示"));
                 views::dialog_buttons(ui, t("知道了，開始投影"), t("取消"), false)
             });
+            self.screen_notice_hide = hide;
             if go {
-                self.settings.screen_notice_seen = true;
-                self.settings.save();
+                if self.screen_notice_hide {
+                    self.settings.screen_notice_seen = true;
+                    self.settings.save();
+                }
                 self.pending_screen_cast = false;
+                self.screen_notice_hide = false;
                 self.start_cast();
             } else if cancel {
                 self.pending_screen_cast = false;
+                self.screen_notice_hide = false;
             }
         }
     }
@@ -564,7 +599,24 @@ impl ZapApp {
         let has_video = g.frame.is_some() && display == DisplayState::Casting && g.active.as_ref().map(|a| a.kind == MediaKind::Mirror).unwrap_or(false);
         if !has_video {
             self.texture = None;
+            self.cursor_tex = None;
         }
+        if g.cursor_seq != self.shown_cursor_seq {
+            self.shown_cursor_seq = g.cursor_seq;
+            if let Some(c) = g.cursor.as_ref().filter(|c| c.visible && c.width > 0 && c.height > 0 && c.rgba.len() == (c.width * c.height * 4) as usize) {
+                if self.cursor_shape_id != c.shape_id || self.cursor_tex.is_none() {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([c.width as usize, c.height as usize], &c.rgba);
+                    match &mut self.cursor_tex {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => self.cursor_tex = Some(ctx.load_texture("cursor", img, egui::TextureOptions::LINEAR)),
+                    }
+                    self.cursor_shape_id = c.shape_id;
+                }
+            } else {
+                self.cursor_tex = None;
+            }
+        }
+        let overlay_cursor = g.cursor.clone();
         let just_started = g.overlay.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(3));
         let stats = g.stats.clone();
         let pending = g.pending_confirm.clone();
@@ -604,10 +656,16 @@ impl ZapApp {
                 let r = letterbox(w as u32, h as u32, rect.width(), rect.height());
                 let dst = egui::Rect::from_min_size(rect.min + egui::vec2(r.x, r.y), egui::vec2(r.w, r.h));
                 ui.painter().image(tex.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                if let (Some(cur), Some(ctex)) = (overlay_cursor.as_ref().filter(|c| c.visible), &self.cursor_tex) {
+                    let cr = cursor_overlay_rect(cur.x, cur.y, cur.hotspot_x, cur.hotspot_y, cur.width, cur.height, w as u32, h as u32, &r);
+                    let cdst = egui::Rect::from_min_size(rect.min + egui::vec2(cr.x, cr.y), egui::vec2(cr.w, cr.h));
+                    ui.painter().image(ctex.id(), cdst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                }
                 let moved = ui.input(|i| i.pointer.time_since_last_movement() < 2.5 && i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
                 let stats_text = self.settings.show_stats.then(|| {
+                    let decoder = if stats.decoder_mode.is_empty() { "SW" } else { stats.decoder_mode.as_str() };
                     format!(
-                        "{} {}x{}  {:.0} fps  {} kbps\n{} {:.1}%  {} {}  {} {}",
+                        "{} {}x{}  {:.0} fps  {} kbps\n{} {:.1}%  {} {}  {} {}  {} {}",
                         stats.codec,
                         stats.width,
                         stats.height,
@@ -618,7 +676,9 @@ impl ZapApp {
                         t("延遲"),
                         stats.latency_ms.map(|v| format!("{v:.1} ms")).unwrap_or("-".into()),
                         t("音畫差"),
-                        stats.drift_ms.map(|v| format!("{v:+.1} ms")).unwrap_or("-".into())
+                        stats.drift_ms.map(|v| format!("{v:+.1} ms")).unwrap_or("-".into()),
+                        t("解碼"),
+                        decoder
                     )
                 });
                 play_out = views::playing_overlay(
@@ -727,11 +787,53 @@ impl ZapApp {
                 v.update(self.settings.confirm_required, self.settings.trusted_publishers.clone());
             }
         }
+        if out.autostart {
+            if let Err(e) = crate::autostart::sync(self.settings.receiver_autostart) {
+                log::warn!("auto-start: {e}");
+                self.settings.receiver_autostart = crate::autostart::is_enabled();
+                self.settings.save();
+            }
+        }
         self.pending_restart |= out.restart;
         if out.open_setup {
             self.close_settings();
             self.show_setup = true;
         }
+        if out.quit_app {
+            self.allow_exit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if out.export_diagnostics {
+            let current = self.current_encoder_name();
+            let allow_probe = self.cast.is_none() && self.web_share.is_none();
+            match crate::diagnostics::export_bundle(&self.settings, current.as_deref(), allow_probe) {
+                Ok(path) => self.notice = Some(tf("診斷資訊已匯出到 {path}", &[("path", &path.display())])),
+                Err(e) => self.notice = Some(tf("無法匯出診斷資訊：{e}", &[("e", &e)])),
+            }
+        }
+        if out.open_log_folder {
+            if let Err(e) = crate::logs::open_log_folder(&crate::settings::config_dir()) {
+                self.notice = Some(tf("無法開啟記錄檔資料夾：{e}", &[("e", &e)]));
+            }
+        }
+    }
+
+    /// Encoder already open for a cast or browser share, if any. Diagnostics must
+    /// not open a second hardware encoder while one of those is running.
+    fn current_encoder_name(&self) -> Option<String> {
+        if let Some(c) = &self.cast {
+            let name = c.shared.lock().unwrap().stats.encoder.clone();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        if let Some(w) = &self.web_share {
+            let name = w.status.lock().unwrap().encoder.clone();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        None
     }
 
     // ---------- First-run checklist ----------
@@ -808,8 +910,89 @@ impl ZapApp {
     }
 }
 
+impl ZapApp {
+    fn capture_geom(&self, ctx: &egui::Context) -> Option<WindowGeom> {
+        ctx.input(|i| {
+            let v = i.viewport();
+            if v.minimized == Some(true) || v.fullscreen == Some(true) || v.maximized == Some(true) {
+                return None;
+            }
+            let outer = v.outer_rect?;
+            let inner = v.inner_rect?;
+            Some(WindowGeom::new(outer.min.x, outer.min.y, inner.width(), inner.height()))
+        })
+    }
+
+    fn persist_geom(&mut self, ctx: &egui::Context, force: bool) {
+        if !self.geom_applied && !force {
+            return;
+        }
+        let Some(g) = self.capture_geom(ctx) else { return };
+        if self.settings.window == Some(g) {
+            return;
+        }
+        self.settings.window = Some(g);
+        if force || self.last_geom_save.elapsed() > Duration::from_millis(400) {
+            self.settings.save();
+            self.last_geom_save = Instant::now();
+        }
+    }
+
+    fn apply_startup_window(&mut self, ctx: &egui::Context) {
+        if self.geom_applied {
+            return;
+        }
+        self.geom_applied = true;
+        // Only trust a real monitor list; a guessed 0,0 primary would yank a window
+        // that actually lives on a secondary display.
+        let physical = monitors::list_physical();
+        if !physical.is_empty() {
+            let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0) * ctx.zoom_factor();
+            let monitors = monitors::to_points(&physical, ppp);
+            let recovered = recover(self.settings.window, &monitors);
+            let current = self.capture_geom(ctx);
+            if current != Some(recovered) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(recovered.w, recovered.h)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(recovered.x, recovered.y)));
+            }
+            self.settings.window = Some(recovered);
+        }
+        if self.start_minimized && self.settings.setup_seen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        } else if self.start_minimized {
+            // First-run checklist must stay on screen.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+    }
+
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.allow_exit {
+            self.persist_geom(ctx, true);
+            return;
+        }
+        if self.settings.keep_receiver_resident && self.settings.mode == Mode::Viewer && self.settings.setup_seen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if !self.settings.resident_close_hint_seen {
+                self.notice = Some(t("關閉視窗後 ZapCast 仍在接收。要結束請到設定 → 接收。").into());
+                self.settings.resident_close_hint_seen = true;
+                self.settings.save();
+            }
+        } else {
+            self.persist_geom(ctx, true);
+        }
+    }
+}
+
 impl eframe::App for ZapApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_startup_window(ctx);
+        self.handle_close(ctx);
+        self.persist_geom(ctx, false);
         if !self.fullscreen {
             let bar = views::TitleBar {
                 logo: &self.logo,

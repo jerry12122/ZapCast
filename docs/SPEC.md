@@ -94,7 +94,8 @@
 
 ### 4.1 發現（mDNS）
 - 服務類型：`_zapcast._tcp.local`
-- TXT 記錄：`name=<設備名稱>`、`proto=1`（協議版本）、`caps=hevc,h264,opus`、`state=idle|busy`、`busy_by=<設備名>`（busy 時）
+- TXT 記錄：`name=<設備名稱>`、`proto=1`（協議版本）、`caps=hevc,h264,opus,enc-v1,cursor-overlay`、`state=idle|busy`、`busy_by=<設備名>`（busy 時）
+- `cursor-overlay`：雙方都宣告時，整螢幕投屏的游標走獨立 UDP 通道（§12.3）。舊版對端沒有此能力時，游標仍畫進畫面。
 - Viewer 狀態變更時更新 TXT，Publisher 列表即時反映占用狀態。
 
 ### 4.2 媒體參數
@@ -105,7 +106,7 @@
 
 ### 4.3 傳輸
 - Signaling：TCP，JSON 訊息：`hello`（能力協商）、`start`、`stop`、`preempted`（被擠掉通知）、`keyframe-request`、`ping/pong`（延遲量測）。
-- 媒體：UDP。封包遺失不重傳一般幀（等下一幀），僅關鍵幀遺失時 viewer 請求 publisher 補發 I-frame。
+- 媒體：UDP。封包遺失不重傳一般幀（等下一幀），僅關鍵幀遺失時 viewer 請求 publisher 補發 I-frame。串流種類：`1` 影像、`2` 音訊、`3` 游標 overlay（僅雙方宣告 `cursor-overlay` 時發送；舊版忽略未知種類）。
 - 擁塞控制：區網假設頻寬充足，固定高碼率；偵測到持續丟包（>2%）才階梯降碼率，恢復後緩升。TWCC 類即時回饋為第二期。
 - 加密：預設無（區網信任）。可選 PIN 配對：首次連線 viewer 顯示 PIN，publisher 輸入後交換共享密鑰，之後 signaling 帶 HMAC。媒體加密（SRTP）第二期。
 
@@ -226,7 +227,10 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 - 驗收補充：連續投屏 2 小時音畫差仍 ≤ ±10ms。
 
 ### 12.3 滑鼠游標合成
-- DXGI 擷取不含游標。Publisher 端另取游標形狀與位置，作為獨立 metadata 隨幀傳送（位置變化才送），Viewer 端在呈現時合成。
+- DXGI Desktop Duplication 的畫面不含游標。雙方都宣告 `cursor-overlay` 且投整個螢幕時，Publisher 把游標從畫面拿掉，另開 UDP `StreamKind::Cursor = 3` 傳送位置、可見性與形狀；Viewer 在 letterbox 後的畫布上疊加。
+- 游標封包（小端）：`u64 pts_us | i32 x | i32 y | u8 visible | u8 has_shape`，若 `has_shape=1` 再接 `u64 shape_id | u32 width | u32 height | u32 hotspot_x | u32 hotspot_y | u32 pixels_len | pixels`。`pixels` 為 BGRA，長度 `width * height * 4`；`pixels_len = 0` 表示沿用 Viewer 已快取的同一 `shape_id`。
+- `shape_id` 為寬、高、熱點與像素的 FNV-1a。形狀不變時只送參考；Publisher 至少每秒重送一次完整點陣圖，避免 UDP 丟包或傳送佇列滿了之後 Viewer 一直沒有游標圖。讀取 DXGI 游標形狀失敗時沿用上一張，不因此重建擷取。
+- 舊版對端、視窗投屏、Linux/macOS，以及 DXGI 退回 WGC 時，游標仍畫進畫面（WGC 由系統合成游標）。
 - 視窗投屏時游標座標換算到視窗相對座標，游標在視窗外不顯示。
 - 設定可關閉游標顯示（看影片場景）。
 

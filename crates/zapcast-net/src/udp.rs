@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zapcast_core::crypto::{ReplayWindow, SessionCrypto};
-use zapcast_core::packet::{Frame, Header, LossWindow, Packetizer, Reassembler, StreamKind, FLAG_ENCRYPTED, HEADER_LEN};
+use zapcast_core::packet::{
+    Frame, Header, LossWindow, Packetizer, Reassembler, StreamKind, FLAG_ENCRYPTED, HEADER_LEN,
+};
 
 fn tune(sock: &UdpSocket, send: bool) {
     let s = socket2::SockRef::from(sock);
@@ -21,6 +23,7 @@ pub struct MediaSender {
     dest: SocketAddr,
     video: Packetizer,
     audio: Packetizer,
+    cursor: Packetizer,
     crypto: Option<SessionCrypto>,
     pub bytes_sent: u64,
     /// Pacing: sending a whole keyframe at once overflows Wi-Fi and hotspot
@@ -42,6 +45,7 @@ impl MediaSender {
             dest,
             video: Packetizer::new(session_id),
             audio: Packetizer::new(session_id),
+            cursor: Packetizer::new(session_id),
             crypto: None,
             bytes_sent: 0,
             pace_bps: 0,
@@ -51,7 +55,12 @@ impl MediaSender {
     }
 
     /// Create a sender with AEAD encryption enabled.
-    pub fn new_encrypted(bind_ip: IpAddr, dest: SocketAddr, session_id: u32, crypto: SessionCrypto) -> std::io::Result<Self> {
+    pub fn new_encrypted(
+        bind_ip: IpAddr,
+        dest: SocketAddr,
+        session_id: u32,
+        crypto: SessionCrypto,
+    ) -> std::io::Result<Self> {
         let mut s = Self::new(bind_ip, dest, session_id)?;
         s.set_crypto(crypto);
         Ok(s)
@@ -61,6 +70,7 @@ impl MediaSender {
     pub fn set_crypto(&mut self, crypto: SessionCrypto) {
         self.video.set_encrypted(true);
         self.audio.set_encrypted(true);
+        self.cursor.set_encrypted(true);
         self.crypto = Some(crypto);
     }
 
@@ -79,7 +89,8 @@ impl MediaSender {
             return;
         }
         let now = std::time::Instant::now();
-        let drained = (now.duration_since(self.window_start).as_secs_f64() * self.pace_bps as f64 / 8.0) as u64;
+        let drained = (now.duration_since(self.window_start).as_secs_f64() * self.pace_bps as f64
+            / 8.0) as u64;
         if drained >= self.window_bytes {
             self.window_start = now;
             self.window_bytes = 0;
@@ -94,17 +105,27 @@ impl MediaSender {
         }
     }
 
-    pub fn send(&mut self, kind: StreamKind, pts_us: u64, keyframe: bool, data: &[u8]) -> std::io::Result<()> {
+    pub fn send(
+        &mut self,
+        kind: StreamKind,
+        pts_us: u64,
+        keyframe: bool,
+        data: &[u8],
+    ) -> std::io::Result<()> {
         let p = match kind {
             StreamKind::Video => &mut self.video,
             StreamKind::Audio => &mut self.audio,
+            StreamKind::Cursor => &mut self.cursor,
         };
         let mut pkts = p.packetize(kind, pts_us, keyframe, data);
 
         if let Some(crypto) = &self.crypto {
             for pkt in &mut pkts {
                 if crypto.encrypt_packet(pkt).is_err() {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "media encrypt failed"));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "media encrypt failed",
+                    ));
                 }
             }
         }
@@ -139,11 +160,13 @@ pub struct RecvStats {
 struct Shared {
     video: Reassembler,
     audio: Reassembler,
+    cursor: Reassembler,
     bytes: u64,
     decrypt_failures: u64,
     replay_drops: u64,
     video_replay: ReplayWindow,
     audio_replay: ReplayWindow,
+    cursor_replay: ReplayWindow,
 }
 
 pub struct MediaReceiver {
@@ -153,8 +176,10 @@ pub struct MediaReceiver {
     /// When true, packets are dropped until `set_crypto` attaches the session key.
     require_crypto: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    packets: Arc<std::sync::atomic::AtomicU64>,
     pub video_rx: Receiver<Frame>,
     pub audio_rx: Receiver<Frame>,
+    pub cursor_rx: Receiver<Frame>,
 }
 
 impl MediaReceiver {
@@ -163,7 +188,11 @@ impl MediaReceiver {
     }
 
     /// Bind a receiver with AEAD decryption enabled from the start.
-    pub fn bind_encrypted(ip: IpAddr, session_id: u32, crypto: SessionCrypto) -> std::io::Result<Self> {
+    pub fn bind_encrypted(
+        ip: IpAddr,
+        session_id: u32,
+        crypto: SessionCrypto,
+    ) -> std::io::Result<Self> {
         Self::bind_inner(ip, session_id, Some(crypto), true)
     }
 
@@ -174,7 +203,12 @@ impl MediaReceiver {
         Self::bind_inner(ip, session_id, None, true)
     }
 
-    fn bind_inner(ip: IpAddr, session_id: u32, initial_crypto: Option<SessionCrypto>, require_crypto: bool) -> std::io::Result<Self> {
+    fn bind_inner(
+        ip: IpAddr,
+        session_id: u32,
+        initial_crypto: Option<SessionCrypto>,
+        require_crypto: bool,
+    ) -> std::io::Result<Self> {
         let sock = UdpSocket::bind((ip, 0))?;
         tune(&sock, false);
         sock.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -182,75 +216,106 @@ impl MediaReceiver {
         let mut sh = Shared::default();
         sh.video.set_session(session_id);
         sh.audio.set_session(session_id);
+        sh.cursor.set_session(session_id);
         let shared = Arc::new(Mutex::new(sh));
         let crypto = Arc::new(Mutex::new(initial_crypto));
         let require = Arc::new(AtomicBool::new(require_crypto));
         let stop = Arc::new(AtomicBool::new(false));
+        let packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (vtx, vrx): (Sender<Frame>, Receiver<Frame>) = bounded(8);
         let (atx, arx) = bounded(64);
-        let (s2, st2, cr2, req2) = (shared.clone(), stop.clone(), crypto.clone(), require.clone());
-        std::thread::Builder::new().name("udp-recv".into()).spawn(move || {
-            let mut buf = vec![0u8; 2048];
-            while !st2.load(Ordering::Relaxed) {
-                let n = match sock.recv(&mut buf) {
-                    Ok(n) => n,
-                    Err(_) => continue,
-                };
-                if n < HEADER_LEN {
-                    continue;
-                }
-
-                let crypto_now = cr2.lock().unwrap().clone();
-                let waiting = req2.load(Ordering::Relaxed);
-                let plain_len = if let Some(c) = crypto_now {
-                    if buf[28] & FLAG_ENCRYPTED == 0 {
-                        let mut g = s2.lock().unwrap();
-                        g.decrypt_failures += 1;
+        let (ctx, crx) = bounded(32);
+        let (s2, st2, cr2, req2, pk2) = (
+            shared.clone(),
+            stop.clone(),
+            crypto.clone(),
+            require.clone(),
+            packets.clone(),
+        );
+        std::thread::Builder::new()
+            .name("udp-recv".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; 2048];
+                while !st2.load(Ordering::Relaxed) {
+                    let n = match sock.recv(&mut buf) {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    if n < HEADER_LEN {
                         continue;
                     }
-                    match c.decrypt_packet(&mut buf[..n]) {
-                        Ok(len) => len,
-                        Err(_) => {
+
+                    let crypto_now = cr2.lock().unwrap().clone();
+                    let waiting = req2.load(Ordering::Relaxed);
+                    let plain_len = if let Some(c) = crypto_now {
+                        if buf[28] & FLAG_ENCRYPTED == 0 {
                             let mut g = s2.lock().unwrap();
                             g.decrypt_failures += 1;
                             continue;
                         }
-                    }
-                } else if waiting {
-                    // Encryption was negotiated but the session key is not attached yet.
-                    continue;
-                } else {
-                    n - HEADER_LEN
-                };
-
-                let parse_len = HEADER_LEN + plain_len;
-                let Ok((h, payload)) = Header::parse(&buf[..parse_len]) else { continue };
-
-                let frame = {
-                    let mut g = s2.lock().unwrap();
-                    if h.flags & FLAG_ENCRYPTED != 0 {
-                        let window = match h.kind {
-                            StreamKind::Video => &mut g.video_replay,
-                            StreamKind::Audio => &mut g.audio_replay,
-                        };
-                        if !window.accept(h.packet_seq) {
-                            g.replay_drops += 1;
-                            continue;
+                        match c.decrypt_packet(&mut buf[..n]) {
+                            Ok(len) => len,
+                            Err(_) => {
+                                let mut g = s2.lock().unwrap();
+                                g.decrypt_failures += 1;
+                                continue;
+                            }
                         }
+                    } else if waiting {
+                        // Encryption was negotiated but the session key is not attached yet.
+                        continue;
+                    } else {
+                        n - HEADER_LEN
+                    };
+
+                    let parse_len = HEADER_LEN + plain_len;
+                    let Ok((h, payload)) = Header::parse(&buf[..parse_len]) else {
+                        continue;
+                    };
+                    pk2.fetch_add(1, Ordering::Relaxed);
+
+                    let frame = {
+                        let mut g = s2.lock().unwrap();
+                        if h.flags & FLAG_ENCRYPTED != 0 {
+                            let window = match h.kind {
+                                StreamKind::Video => &mut g.video_replay,
+                                StreamKind::Audio => &mut g.audio_replay,
+                                StreamKind::Cursor => &mut g.cursor_replay,
+                            };
+                            if !window.accept(h.packet_seq) {
+                                g.replay_drops += 1;
+                                continue;
+                            }
+                        }
+                        g.bytes += n as u64;
+                        match h.kind {
+                            StreamKind::Video => g.video.push(&h, payload),
+                            StreamKind::Audio => g.audio.push(&h, payload),
+                            StreamKind::Cursor => g.cursor.push(&h, payload),
+                        }
+                    };
+                    if let Some(f) = frame {
+                        let tx = match h.kind {
+                            StreamKind::Video => &vtx,
+                            StreamKind::Audio => &atx,
+                            StreamKind::Cursor => &ctx,
+                        };
+                        // Never block the socket loop: if the consumer is slow, drop.
+                        let _ = tx.try_send(f);
                     }
-                    g.bytes += n as u64;
-                    match h.kind {
-                        StreamKind::Video => g.video.push(&h, payload),
-                        StreamKind::Audio => g.audio.push(&h, payload),
-                    }
-                };
-                if let Some(f) = frame {
-                    let tx = if h.kind == StreamKind::Video { &vtx } else { &atx };
-                    let _ = tx.try_send(f);
                 }
-            }
-        })?;
-        Ok(MediaReceiver { port, shared, crypto, require_crypto: require, stop, video_rx: vrx, audio_rx: arx })
+            })?;
+        Ok(MediaReceiver {
+            port,
+            shared,
+            crypto,
+            require_crypto: require,
+            stop,
+            packets,
+            video_rx: vrx,
+            audio_rx: arx,
+            cursor_rx: crx,
+        })
     }
 
     /// Attach the session key after key exchange. Safe to call from the signaling thread
@@ -262,6 +327,11 @@ impl MediaReceiver {
 
     pub fn is_encrypted(&self) -> bool {
         self.crypto.lock().unwrap().is_some()
+    }
+
+    /// Parsed media packets received since bind. Used to detect a UDP black hole after StartOk.
+    pub fn packets_received(&self) -> u64 {
+        self.packets.load(Ordering::Relaxed)
     }
 
     /// Loss and throughput since the last call.
@@ -313,14 +383,26 @@ mod tests {
         let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         s.send(StreamKind::Video, 1, true, &big).unwrap();
         s.send(StreamKind::Audio, 2, false, b"opus").unwrap();
+        let cursor: Vec<u8> = (0..4000u32).map(|i| (i % 199) as u8).collect();
+        s.send(StreamKind::Cursor, 3, false, &cursor).unwrap();
         let v = r.video_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(v.data, big);
         assert!(v.keyframe);
         let a = r.audio_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(a.data, b"opus");
+        let c = r.cursor_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(c.data, cursor);
         let st = r.take_stats();
         assert_eq!(st.video_loss.loss_pct(), 0.0);
         assert!(st.bytes > 100_000);
+        assert!(r.packets_received() >= 2);
+    }
+
+    #[test]
+    fn packets_received_starts_at_zero() {
+        let lo: IpAddr = Ipv4Addr::LOCALHOST.into();
+        let r = MediaReceiver::bind(lo, 3).unwrap();
+        assert_eq!(r.packets_received(), 0);
     }
 
     #[test]
@@ -330,12 +412,17 @@ mod tests {
         let (pub_crypto, view_crypto) = session_pair(session_id, None);
 
         let r = MediaReceiver::bind_encrypted(lo, session_id, view_crypto).unwrap();
-        let mut s = MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, pub_crypto).unwrap();
+        let mut s =
+            MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, pub_crypto)
+                .unwrap();
         assert!(s.is_encrypted());
 
         let big: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
         s.send(StreamKind::Video, 100, true, &big).unwrap();
-        s.send(StreamKind::Audio, 200, false, b"encrypted opus").unwrap();
+        s.send(StreamKind::Audio, 200, false, b"encrypted opus")
+            .unwrap();
+        let cursor: Vec<u8> = (0..4000u32).map(|i| (i % 199) as u8).collect();
+        s.send(StreamKind::Cursor, 300, false, &cursor).unwrap();
 
         let v = r.video_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(v.data, big);
@@ -345,6 +432,10 @@ mod tests {
         let a = r.audio_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(a.data, b"encrypted opus");
         assert_eq!(a.pts_us, 200);
+
+        let c = r.cursor_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(c.data, cursor);
+        assert_eq!(c.pts_us, 300);
 
         let st = r.take_stats();
         assert_eq!(st.video_loss.loss_pct(), 0.0);
@@ -360,14 +451,19 @@ mod tests {
         let (_, recv_crypto) = session_pair(session_id, None);
 
         let r = MediaReceiver::bind_encrypted(lo, session_id, recv_crypto).unwrap();
-        let mut s = MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, send_crypto).unwrap();
+        let mut s =
+            MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, send_crypto)
+                .unwrap();
 
         s.send(StreamKind::Video, 1, true, b"test data").unwrap();
         std::thread::sleep(Duration::from_millis(150));
 
         let st = r.take_stats();
         assert!(st.decrypt_failures > 0, "expected decryption failures");
-        assert!(r.video_rx.try_recv().is_err(), "no frame should be received");
+        assert!(
+            r.video_rx.try_recv().is_err(),
+            "no frame should be received"
+        );
     }
 
     #[test]
@@ -378,9 +474,12 @@ mod tests {
         let (pub_crypto, view_crypto) = session_pair(session_id, Some(&pairing_key));
 
         let r = MediaReceiver::bind_encrypted(lo, session_id, view_crypto).unwrap();
-        let mut s = MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, pub_crypto).unwrap();
+        let mut s =
+            MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, pub_crypto)
+                .unwrap();
 
-        s.send(StreamKind::Video, 1, false, b"paired secret").unwrap();
+        s.send(StreamKind::Video, 1, false, b"paired secret")
+            .unwrap();
         let v = r.video_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(v.data, b"paired secret");
     }
@@ -395,16 +494,27 @@ mod tests {
         assert!(!r.is_encrypted());
 
         // Packet sent before the key is attached must not be accepted as plaintext.
-        let mut early = MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, pub_crypto.clone()).unwrap();
-        early.send(StreamKind::Video, 1, true, b"too early").unwrap();
+        let mut early = MediaSender::new_encrypted(
+            lo,
+            SocketAddr::new(lo, r.port),
+            session_id,
+            pub_crypto.clone(),
+        )
+        .unwrap();
+        early
+            .send(StreamKind::Video, 1, true, b"too early")
+            .unwrap();
         std::thread::sleep(Duration::from_millis(80));
         assert!(r.video_rx.try_recv().is_err());
 
         r.set_crypto(view_crypto);
         assert!(r.is_encrypted());
 
-        let mut s = MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, pub_crypto).unwrap();
-        s.send(StreamKind::Video, 2, true, b"late crypto test").unwrap();
+        let mut s =
+            MediaSender::new_encrypted(lo, SocketAddr::new(lo, r.port), session_id, pub_crypto)
+                .unwrap();
+        s.send(StreamKind::Video, 2, true, b"late crypto test")
+            .unwrap();
         let v = r.video_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(v.data, b"late crypto test");
     }
@@ -428,7 +538,10 @@ mod tests {
 
         sock.send_to(&pkts[0], dest).unwrap();
         std::thread::sleep(Duration::from_millis(120));
-        assert!(r.video_rx.try_recv().is_err(), "replay must not deliver a second frame");
+        assert!(
+            r.video_rx.try_recv().is_err(),
+            "replay must not deliver a second frame"
+        );
         let st = r.take_stats();
         assert!(st.replay_drops >= 1, "replay should be counted");
     }

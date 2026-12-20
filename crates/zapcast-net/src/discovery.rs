@@ -1,10 +1,10 @@
 //! mDNS: viewers advertise `_zapcast._tcp`, publishers browse for them (§4.1).
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use zapcast_core::nic::Iface;
+use zapcast_core::nic::{self, Iface};
 use zapcast_core::proto::PROTO_MAJOR;
 use zapcast_core::SERVICE_TYPE;
 
@@ -47,32 +47,73 @@ fn restrict(daemon: &ServiceDaemon, ifaces: &[Iface]) {
     }
 }
 
+/// Addresses the Viewer may put in mDNS: only IPs the TCP/UDP sockets actually
+/// bound, minus VPN / virtual / IPv6 link-local / stale entries.
+///
+/// `bound` is the set of IPs the signaling listeners (and therefore media) are
+/// on. An empty `bound` slice means "use every advertisable iface" for callers
+/// that have not bound yet; the Viewer always passes the live listen set.
+pub fn filter_advertised_addrs(ifaces: &[Iface], bound: &[IpAddr]) -> Vec<IpAddr> {
+    let bound_set: HashSet<IpAddr> = bound.iter().copied().collect();
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if !bound.is_empty() && !bound_set.contains(&iface.ip) {
+            continue; // unbound or stale
+        }
+        if !nic::advertisable(iface) {
+            continue;
+        }
+        if !out.contains(&iface.ip) {
+            out.push(iface.ip);
+        }
+    }
+    // Local fallback: Viewer binds 127.0.0.1 when no LAN adapter is selected.
+    if out.is_empty() {
+        for ip in bound {
+            if ip.is_loopback() && !out.contains(ip) {
+                out.push(*ip);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Viewer side: publishes the service and updates its TXT record on state changes.
 pub struct Advertiser {
     daemon: ServiceDaemon,
     fullname: Option<String>,
     ifaces: Vec<Iface>,
+    bound: Vec<IpAddr>,
 }
 
 impl Advertiser {
     pub fn new(ifaces: Vec<Iface>) -> anyhow::Result<Self> {
+        Self::with_bound(ifaces, Vec::new())
+    }
+
+    /// `bound` is the set of IPs the Viewer TCP listeners actually opened.
+    pub fn with_bound(ifaces: Vec<Iface>, bound: Vec<IpAddr>) -> anyhow::Result<Self> {
         let daemon = ServiceDaemon::new()?;
         restrict(&daemon, &ifaces);
-        Ok(Advertiser { daemon, fullname: None, ifaces })
+        Ok(Advertiser { daemon, fullname: None, ifaces, bound })
     }
 
     /// Publish or re-publish (TXT changes take effect by re-registering).
     pub fn publish(&mut self, ad: &Advert) -> anyhow::Result<()> {
-        let ips: Vec<IpAddr> = self.ifaces.iter().map(|i| i.ip).collect();
+        let ips = filter_advertised_addrs(&self.ifaces, &self.bound);
+        if ips.is_empty() {
+            log::warn!("mDNS: no bound LAN address to advertise; skipping publish");
+            self.withdraw();
+            return Ok(());
+        }
         let host = format!("zapcast-{}.local.", &ad.device_id[..ad.device_id.len().min(12)]);
         let instance = format!("{} ({})", ad.name, &ad.device_id[..ad.device_id.len().min(6)]);
         let txt = ad.txt();
         let props: Vec<(&str, &str)> = txt.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let info = if ips.is_empty() {
-            ServiceInfo::new(SERVICE_TYPE, &instance, &host, "", ad.port, &props[..])?.enable_addr_auto()
-        } else {
-            ServiceInfo::new(SERVICE_TYPE, &instance, &host, &ips[..], ad.port, &props[..])?
-        };
+        // Never fall back to enable_addr_auto(): that would leak VPN, virtual and
+        // unbound IPv6 link-local addresses the sockets are not listening on.
+        let info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, &ips[..], ad.port, &props[..])?;
         self.fullname = Some(info.get_fullname().to_string());
         self.daemon.register(info)?;
         Ok(())
@@ -137,7 +178,15 @@ impl Browser {
                         if advert.device_id == own_device_id {
                             continue;
                         }
-                        let mut addrs: Vec<IpAddr> = info.get_addresses().iter().map(|a| a.to_ip_addr()).filter(|a| a.is_ipv4()).collect();
+                        let mut addrs: Vec<IpAddr> = info
+                            .get_addresses()
+                            .iter()
+                            .map(|a| a.to_ip_addr())
+                            .filter(|a| match a {
+                                IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_loopback() && !v4.is_unspecified() && !v4.is_multicast(),
+                                IpAddr::V6(_) => false,
+                            })
+                            .collect();
                         addrs.sort();
                         f2.lock().unwrap().insert(info.fullname.clone(), FoundViewer { fullname: info.fullname.clone(), advert, addrs, proto_major, last_seen: Instant::now() });
                     }
@@ -177,5 +226,51 @@ mod tests {
         let (back, proto) = parse_txt(get, 47800);
         assert_eq!(back, ad);
         assert_eq!(proto, PROTO_MAJOR);
+    }
+
+    fn iface(name: &str, ip: &str) -> Iface {
+        Iface { name: name.into(), ip: ip.parse().unwrap(), is_loopback: ip.starts_with("127.") }
+    }
+
+    #[test]
+    fn mdns_advertises_only_bound_lan_addresses() {
+        let ifaces = vec![
+            iface("Ethernet", "192.168.1.10"),
+            iface("Wi-Fi", "192.168.1.20"),
+            iface("Tailscale", "100.101.1.2"),
+            iface("vEthernet (WSL)", "172.20.0.1"),
+            Iface { name: "Ethernet".into(), ip: "fe80::1".parse().unwrap(), is_loopback: false },
+            iface("Ethernet", "169.254.9.9"),
+        ];
+        // Viewer bound Ethernet + Wi-Fi only.
+        let bound = ["192.168.1.10".parse().unwrap(), "192.168.1.20".parse().unwrap()];
+        assert_eq!(
+            filter_advertised_addrs(&ifaces, &bound),
+            vec!["192.168.1.10".parse::<IpAddr>().unwrap(), "192.168.1.20".parse().unwrap()]
+        );
+    }
+
+    #[test]
+    fn mdns_drops_unbound_stale_vpn_and_link_local() {
+        let ifaces = vec![
+            iface("Ethernet", "192.168.1.10"),
+            iface("Wi-Fi", "10.0.0.8"), // listed but sockets did not bind it (stale)
+            iface("wg0", "10.8.0.2"),
+            Iface { name: "Wi-Fi".into(), ip: "fe80::abcd".parse().unwrap(), is_loopback: false },
+        ];
+        let bound = ["192.168.1.10".parse().unwrap(), "10.8.0.2".parse().unwrap()];
+        assert_eq!(filter_advertised_addrs(&ifaces, &bound), vec!["192.168.1.10".parse::<IpAddr>().unwrap()]);
+        // Nothing bound: still refuse VPN, virtual and link-local.
+        let none: [IpAddr; 0] = [];
+        let advertised = filter_advertised_addrs(&ifaces, &none);
+        assert_eq!(advertised, vec!["10.0.0.8".parse::<IpAddr>().unwrap(), "192.168.1.10".parse().unwrap()]);
+        assert!(!advertised.iter().any(|a| a.is_ipv6() || a.to_string().starts_with("10.8.")));
+    }
+
+    #[test]
+    fn mdns_falls_back_to_bound_loopback_only() {
+        let ifaces = vec![iface("lo", "127.0.0.1")];
+        let bound = ["127.0.0.1".parse().unwrap()];
+        assert_eq!(filter_advertised_addrs(&ifaces, &bound), vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
     }
 }

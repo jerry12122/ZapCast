@@ -7,7 +7,7 @@
 //!   recover the media key
 //! - **AEAD**: ChaCha20-Poly1305; payload encrypted, 32-byte header as AAD
 //! - **Nonce**: `session_id || stream_kind || direction || 0 || packet_seq`
-//!   Video and audio packetizers number independently, so the stream kind is
+//!   Video, audio and cursor packetizers number independently, so the stream kind is
 //!   part of the nonce. Sequence numbers never wrap within a session in practice
 //!   (2^32 packets); a new session always draws a new key.
 //! - **Replay**: per-stream sliding window rejects duplicate sequence numbers
@@ -104,7 +104,8 @@ impl SessionCrypto {
         }
         let hk = Hkdf::<Sha256>::new(Some(&salt), HKDF_INFO);
         let mut key = [0u8; 32];
-        hk.expand(&session_id.to_be_bytes(), &mut key).expect("32 bytes is valid output length");
+        hk.expand(&session_id.to_be_bytes(), &mut key)
+            .expect("32 bytes is valid output length");
         let cipher = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
         SessionCrypto { cipher, session_id }
     }
@@ -160,7 +161,12 @@ impl SessionCrypto {
     }
 
     /// Encrypt a payload `Vec` (header supplied separately). Used by unit tests.
-    pub fn encrypt(&self, header: &[u8; HEADER_LEN], packet_seq: u32, payload: &mut Vec<u8>) -> Result<(), EncryptError> {
+    pub fn encrypt(
+        &self,
+        header: &[u8; HEADER_LEN],
+        packet_seq: u32,
+        payload: &mut Vec<u8>,
+    ) -> Result<(), EncryptError> {
         let kind = stream_kind(header[3]).unwrap_or(StreamKind::Video);
         let nonce = self.nonce(kind, Direction::Send, packet_seq);
         let tag = self
@@ -172,7 +178,12 @@ impl SessionCrypto {
     }
 
     /// Decrypt a payload `Vec` (header supplied separately). Used by unit tests.
-    pub fn decrypt(&self, header: &[u8; HEADER_LEN], packet_seq: u32, payload: &mut Vec<u8>) -> Result<(), DecryptError> {
+    pub fn decrypt(
+        &self,
+        header: &[u8; HEADER_LEN],
+        packet_seq: u32,
+        payload: &mut Vec<u8>,
+    ) -> Result<(), DecryptError> {
         if payload.len() < TAG_LEN {
             return Err(DecryptError::TooShort);
         }
@@ -214,6 +225,7 @@ fn stream_kind(b: u8) -> Option<StreamKind> {
     match b {
         1 => Some(StreamKind::Video),
         2 => Some(StreamKind::Audio),
+        3 => Some(StreamKind::Cursor),
         _ => None,
     }
 }
@@ -246,7 +258,11 @@ impl ReplayWindow {
             }
             Some(hi) if seq_newer(seq, hi) => {
                 let shift = seq.wrapping_sub(hi);
-                self.seen = if shift >= REPLAY_WINDOW { 1 } else { (self.seen << shift) | 1 };
+                self.seen = if shift >= REPLAY_WINDOW {
+                    1
+                } else {
+                    (self.seen << shift) | 1
+                };
                 self.highest = Some(seq);
                 true
             }
@@ -433,9 +449,33 @@ mod tests {
         let n2 = crypto.nonce(StreamKind::Video, Direction::Send, 1);
         let n3 = crypto.nonce(StreamKind::Video, Direction::Recv, 0);
         let n4 = crypto.nonce(StreamKind::Audio, Direction::Send, 0);
+        let n5 = crypto.nonce(StreamKind::Cursor, Direction::Send, 0);
         assert_ne!(n1, n2);
         assert_ne!(n1, n3);
         assert_ne!(n1, n4, "video and audio seq 0 must not share a nonce");
+        assert_ne!(n1, n5, "video and cursor seq 0 must not share a nonce");
+        assert_ne!(n4, n5, "audio and cursor seq 0 must not share a nonce");
+    }
+
+    #[test]
+    fn encrypt_cursor_packet_roundtrip() {
+        let crypto = test_crypto(4);
+        let header = Header {
+            kind: StreamKind::Cursor,
+            session_id: 4,
+            packet_seq: 1,
+            frame_id: 1,
+            pts_us: 50,
+            frag_idx: 0,
+            frag_count: 1,
+            flags: 0,
+        };
+        let mut pkt = Vec::new();
+        header.write(&mut pkt);
+        pkt.extend_from_slice(b"cursor-bytes");
+        crypto.encrypt_packet(&mut pkt).unwrap();
+        let plain_len = crypto.decrypt_packet(&mut pkt).unwrap();
+        assert_eq!(&pkt[HEADER_LEN..HEADER_LEN + plain_len], b"cursor-bytes");
     }
 
     #[test]
@@ -488,6 +528,9 @@ mod tests {
     #[test]
     fn all_zero_peer_key_is_rejected() {
         let kp = KeyPair::generate();
-        assert_eq!(kp.diffie_hellman(&[0u8; 32]), Err(KeyExchangeError::WeakPeerKey));
+        assert_eq!(
+            kp.diffie_hellman(&[0u8; 32]),
+            Err(KeyExchangeError::WeakPeerKey)
+        );
     }
 }

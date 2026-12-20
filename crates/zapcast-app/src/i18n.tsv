@@ -23,6 +23,8 @@ iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配�
 一般	General	常规
 不等垂直同步	Don't wait for vertical sync	不等垂直同步
 使用顯示卡硬體編碼	Use hardware encoding	使用显卡硬件编码
+使用顯示卡硬體解碼	Use hardware decoding	使用显卡硬件解码
+Windows 用 D3D11VA 解 H.264 / HEVC，高解析度時比較省 CPU。畫面有問題可以關掉	On Windows, D3D11VA decodes H.264 / HEVC and uses less CPU at high resolutions. Turn it off if the picture looks wrong	Windows 用 D3D11VA 解 H.264 / HEVC，高分辨率时更省 CPU。画面有问题可以关掉
 來自 {name}	From {name}	来自 {name}
 信任的裝置	Trusted devices	信任的设备
 停止投影	Stop casting	停止投屏
@@ -105,6 +107,7 @@ iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配�
 清除	Clear	清除
 清除後 iPhone 要重新配對	iPhones will need to pair again	清除后 iPhone 要重新配对
 無法搜尋裝置：{e}	Can't search for devices: {e}	无法搜索设备：{e}
+版本不相容	Incompatible version	版本不兼容
 版本不相容，請更新 ZapCast	Incompatible version, please update ZapCast	版本不兼容，请更新 ZapCast
 版本不相容：對方是 v{major}.{minor}，請兩邊都更新到同一版	Incompatible version: the receiver runs v{major}.{minor}. Update both to the same version	版本不兼容：对方是 v{major}.{minor}，请两边都更新到同一版本
 用 PIN 配對過，下次不用再輸入	Paired with a PIN, so no PIN is needed next time	用 PIN 配对过，下次不用再输入
@@ -113,6 +116,7 @@ iPhone 的 AirPlay 配對紀錄	iPhone AirPlay pairings	iPhone 的 AirPlay 配�
 知道了	OK	知道了
 知道了，開始投影	OK, start casting	知道了，开始投屏
 碼率	Bitrate	码率
+解碼	Decoder	解码
 等你輸入 PIN	Waiting for you to enter the PIN	等你输入 PIN
 等你輸入對方螢幕上的 PIN	Enter the PIN shown on the receiver	等你输入对方屏幕上的 PIN
 等對方接受…	Waiting for the receiver to accept…	等对方接受…
@@ -218,3 +222,27 @@ AirPlay 要先安裝 UxPlay	AirPlay needs UxPlay	AirPlay 要先安装 UxPlay
 點一下看安裝步驟	Click to see how to install it	点一下看安装步骤
 先安裝 Homebrew（照 brew.sh 首頁的指令），再到「終端機」執行 brew install uxplay。	Install Homebrew first (with the command on brew.sh), then run brew install uxplay in Terminal.	先安装 Homebrew（按 brew.sh 首页的命令），再到“终端”运行 brew install uxplay。
 用系統的套件管理員安裝 uxplay，例如 Ubuntu 執行 sudo apt install uxplay，Fedora 執行 sudo dnf install uxplay。	Install uxplay with your system's package manager, for example sudo apt install uxplay on Ubuntu or sudo dnf install uxplay on Fedora.	用系统的包管理器安装 uxplay，例如 Ubuntu 运行 sudo apt install uxplay，Fedora 运行 sudo dnf install uxplay。
+不再顯示	Don't show again	不再显示
+常駐	Keep receiving	常驻
+關閉視窗時保持接收	Keep receiving when the window is closed	关闭窗口时保持接收
+接收模式關掉視窗會改成最小化，投影不會中斷	In receive mode, closing the window minimizes it and casting continues	接收模式关掉窗口会改成最小化，投屏不会中断
+啟動後先最小化	Start minimized	启动后先最小化
+上次是接收模式時，打開後先縮到工作列	If the last mode was receive, open minimized to the taskbar	上次是接收模式时，打开后先缩到任务栏
+開機時自動啟動	Start with Windows	开机时自动启动
+登入 Windows 後自動打開 ZapCast	Open ZapCast automatically after signing in to Windows	登录 Windows 后自动打开 ZapCast
+結束 ZapCast	Quit ZapCast	退出 ZapCast
+常駐時從這裡結束，接收才會停	Quit from here to stop receiving while ZapCast stays open	常驻时从这里退出，接收才会停
+結束	Quit	退出
+ZapCast 已經在執行。	ZapCast is already running.	ZapCast 已经在运行。
+關閉視窗後 ZapCast 仍在接收。要結束請到設定 → 接收。	ZapCast is still receiving after the window closed. To quit, open Settings → Receive.	关闭窗口后 ZapCast 仍在接收。要退出请到设置 → 接收。
+匯出診斷資訊	Export diagnostics	导出诊断信息
+開啟記錄檔資料夾	Open log folder	打开日志文件夹
+診斷資訊已匯出到 {path}	Diagnostics exported to {path}	诊断信息已导出到 {path}
+無法匯出診斷資訊：{e}	Could not export diagnostics: {e}	无法导出诊断信息：{e}
+無法開啟記錄檔資料夾：{e}	Could not open the log folder: {e}	无法打开日志文件夹：{e}
+診斷壓縮檔含目前與上次的記錄、版本、網卡與編碼器，PIN、配對金鑰和網頁代碼會先拿掉。回報問題時附上即可。	The zip holds the current and previous logs, version, adapters and encoders. PINs, pairing keys and web codes are removed. Attach it when you report a problem.	诊断压缩包包含当前和上次的日志、版本、网卡与编码器。PIN、配对密钥和网页代码会先去掉。反馈问题时附上即可。
+防火牆或連線逾時，連不上 {name}。請確認兩台都允許 ZapCast 通過防火牆（私人網路），然後再試一次。	Firewall or connection timeout: can't reach {name}. Allow ZapCast through the firewall on both PCs (Private networks) and try again.	防火墙或连接超时，连不上 {name}。请确认两台都允许 ZapCast 通过防火墙（专用网络），然后再试一次。
+找不到 {name}，或兩台不在同一個網段。請確認同一區網與網卡選擇，或改為直接輸入對方 IP。	Can't find {name}, or the two devices are not on the same subnet. Check the LAN and adapter selection, or type the receiver's IP.	找不到 {name}，或两台不在同一网段。请确认同一局域网与网卡选择，或改为直接输入对方 IP。
+配對被拒絕。請看接收端螢幕上的 PIN，再試一次。	Pairing was rejected. Check the PIN on the receiver and try again.	配对被拒绝。请看接收端屏幕上的 PIN，再试一次。
+TCP 已連上，但一直沒收到畫面資料。UDP 媒體流量可能被 Windows 防火牆或路由器擋住了。請在接收端允許 ZapCast 的 UDP，並確認兩台在同一個區網。	TCP connected, but no picture data arrived. UDP media may be blocked by Windows Firewall or the router. Allow ZapCast UDP on the receiver and confirm both devices are on the same LAN.	TCP 已连上，但一直没收到画面数据。UDP 媒体流量可能被 Windows 防火墙或路由器挡住了。请在接收端允许 ZapCast 的 UDP，并确认两台在同一局域网。
+記錄檔在 ZapCast 的設定資料夾裡	Logs live in ZapCast's settings folder	日志在 ZapCast 的设置文件夹里

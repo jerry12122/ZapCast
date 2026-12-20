@@ -3,7 +3,7 @@ use crate::VideoFrame;
 use ffmpeg_next as ff;
 use ff::format::Pixel;
 use ff::software::scaling;
-use zapcast_core::codec::{chain, EncoderCandidate, Vendor};
+use zapcast_core::codec::{chain, BitrateCapability, EncoderCandidate, Vendor};
 use zapcast_core::proto::VideoCodec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,17 @@ pub struct EncodedPacket {
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub pts_us: u64,
+}
+
+/// Result of a bitrate change attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitrateChangeResult {
+    /// No change needed (bitrate already at requested value).
+    NoOp,
+    /// Bitrate changed in place; the encoder was not reopened.
+    Seamless,
+    /// Encoder was reopened to apply the new bitrate.
+    Reopened,
 }
 
 pub struct VideoEncoder {
@@ -147,7 +158,15 @@ impl VideoEncoder {
             match Self::open_with(c, cfg, browser) {
                 Ok(mut me) => {
                     me.skipped = skipped;
-                    log::info!("encoder: using {} ({}x{} @{} {} kbps)", c.ffmpeg_name, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps);
+                    log::info!(
+                        "encoder: using {} ({}x{} @{} {} kbps); bitrate change: {}",
+                        c.ffmpeg_name,
+                        cfg.width,
+                        cfg.height,
+                        cfg.fps,
+                        cfg.bitrate_kbps,
+                        c.bitrate_capability().log_label()
+                    );
                     return Ok(me);
                 }
                 Err(e) => {
@@ -168,7 +187,18 @@ impl VideoEncoder {
         let scaler = scaling::Context::get(Pixel::BGRA, cfg.src_width, cfg.src_height, pix, cfg.width, cfg.height, scaling::Flags::FAST_BILINEAR).map_err(|e| e.to_string())?;
         // Test one frame: some hardware encoders open fine and fail on the first frame
         // when the driver or GPU is missing.
-        let mut me = VideoEncoder { enc, scaler, pix, candidate: c, cfg, skipped: vec![], force_key: true, browser, src: new_frame(Pixel::BGRA, cfg.src_width, cfg.src_height), dst: new_frame(pix, cfg.width, cfg.height) };
+        let mut me = VideoEncoder {
+            enc,
+            scaler,
+            pix,
+            candidate: c,
+            cfg,
+            skipped: vec![],
+            force_key: true,
+            browser,
+            src: new_frame(Pixel::BGRA, cfg.src_width, cfg.src_height),
+            dst: new_frame(pix, cfg.width, cfg.height),
+        };
         let blank = VideoFrame { width: cfg.src_width, height: cfg.src_height, stride: cfg.src_width as usize * 4, data: vec![0; cfg.src_width as usize * cfg.src_height as usize * 4], pts_us: 0 };
         me.encode(&blank).map_err(|e| format!("first frame failed: {e}"))?;
         // Restart cleanly so the probe frame never reaches the viewer.
@@ -192,25 +222,67 @@ impl VideoEncoder {
         self.force_key = true;
     }
 
-    /// Change bitrate. NVENC changes it in place; other encoders are reopened (§12.10).
-    pub fn set_bitrate(&mut self, kbps: u32) -> anyhow::Result<()> {
+    /// Change bitrate for the next frames (§12.10).
+    ///
+    /// NVENC re-reads `AVCodecContext.bit_rate` (and the matching VBV fields) on
+    /// later frames, so the live context is updated in place. AMF and Media
+    /// Foundation copy the rate-control settings at `avcodec_open2` and ignore
+    /// later writes, so those encoders — and the software fallbacks — are
+    /// reopened. Writing the context and hoping is not enough: a silent no-op
+    /// would leave ABR unable to drop the bitrate.
+    pub fn set_bitrate(&mut self, kbps: u32) -> anyhow::Result<BitrateChangeResult> {
         if kbps == self.cfg.bitrate_kbps {
-            return Ok(());
+            return Ok(BitrateChangeResult::NoOp);
         }
+        let old_kbps = self.cfg.bitrate_kbps;
         self.cfg.bitrate_kbps = kbps;
-        if self.candidate.vendor == Vendor::Nvidia {
-            unsafe {
-                let p = self.enc.as_mut_ptr();
-                (*p).bit_rate = kbps as i64 * 1000;
-                (*p).rc_max_rate = kbps as i64 * 1000;
-                (*p).rc_buffer_size = (kbps as i64 * 1000 / self.cfg.fps.max(1) as i64) as i32;
+        match self.candidate.bitrate_capability() {
+            BitrateCapability::Seamless => {
+                self.apply_bitrate_inplace(kbps);
+                log::info!(
+                    "encoder: {} seamless bitrate change {} → {} kbps",
+                    self.candidate.ffmpeg_name,
+                    old_kbps,
+                    kbps
+                );
+                Ok(BitrateChangeResult::Seamless)
             }
-            return Ok(());
+            BitrateCapability::RequiresReopen => self.reopen_for_bitrate(old_kbps, kbps),
         }
+    }
+
+    /// Apply bitrate, max rate, and one-frame VBV on the live context.
+    fn apply_bitrate_inplace(&mut self, kbps: u32) {
+        unsafe {
+            let p = self.enc.as_mut_ptr();
+            (*p).bit_rate = kbps as i64 * 1000;
+            (*p).rc_max_rate = kbps as i64 * 1000;
+            (*p).rc_buffer_size = (kbps as i64 * 1000 / self.cfg.fps.max(1) as i64) as i32;
+        }
+    }
+
+    fn reopen_for_bitrate(&mut self, old_kbps: u32, new_kbps: u32) -> anyhow::Result<BitrateChangeResult> {
+        log::info!(
+            "encoder: {} reopening for bitrate change {} → {} kbps ({})",
+            self.candidate.ffmpeg_name,
+            old_kbps,
+            new_kbps,
+            self.candidate.bitrate_capability().log_label()
+        );
         let (enc, _) = open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
         self.enc = enc;
         self.force_key = true;
-        Ok(())
+        Ok(BitrateChangeResult::Reopened)
+    }
+
+    /// Whether this encoder applies ABR bitrate steps without reopening.
+    pub fn supports_seamless_bitrate(&self) -> bool {
+        self.candidate.bitrate_capability() == BitrateCapability::Seamless
+    }
+
+    /// Bitrate-change classification for logs and diagnostics.
+    pub fn bitrate_capability(&self) -> BitrateCapability {
+        self.candidate.bitrate_capability()
     }
 
     pub fn encode(&mut self, f: &VideoFrame) -> anyhow::Result<Vec<EncodedPacket>> {

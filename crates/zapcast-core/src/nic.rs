@@ -48,7 +48,12 @@ pub fn classify(iface: &Iface) -> IfaceClass {
         return IfaceClass::Virtual;
     }
     match iface.ip {
-        IpAddr::V4(v4) if in_cgnat(&v4) || v4.is_link_local() || v4.is_loopback() => return IfaceClass::Virtual,
+        IpAddr::V4(v4) if in_cgnat(&v4) || v4.is_link_local() || v4.is_loopback() || v4.is_unspecified() || v4.is_multicast() => {
+            return IfaceClass::Virtual
+        }
+        IpAddr::V6(v6) if v6.is_unicast_link_local() || v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() => {
+            return IfaceClass::Virtual
+        }
         IpAddr::V6(_) => return IfaceClass::Virtual, // IPv4-only for now
         _ => {}
     }
@@ -64,6 +69,12 @@ pub fn classify(iface: &Iface) -> IfaceClass {
     } else {
         IfaceClass::Other
     }
+}
+
+/// True when this address is safe to put in an mDNS A/AAAA record: a real LAN
+/// IPv4 that is not VPN, virtual, link-local, loopback or otherwise unreachable.
+pub fn advertisable(iface: &Iface) -> bool {
+    iface.ip.is_ipv4() && classify(iface) != IfaceClass::Virtual
 }
 
 /// Interfaces to use for the given setting, best first.
@@ -119,6 +130,12 @@ mod tests {
         assert_eq!(classify(&i("Local Area Connection", "169.254.3.3")), IfaceClass::Virtual);
         assert_eq!(classify(&i("enp3s0", "10.0.0.5")), IfaceClass::Wired);
         assert_eq!(classify(&i("wlp2s0", "10.0.0.6")), IfaceClass::Wifi);
+        let v6 = Iface { name: "Ethernet".into(), ip: "fe80::1".parse().unwrap(), is_loopback: false };
+        assert_eq!(classify(&v6), IfaceClass::Virtual);
+        assert!(!advertisable(&v6));
+        assert!(advertisable(&i("Ethernet", "192.168.1.10")));
+        assert!(!advertisable(&i("Tailscale", "100.101.1.2")));
+        assert!(!advertisable(&i("Ethernet", "169.254.3.3")));
     }
 
     #[test]
