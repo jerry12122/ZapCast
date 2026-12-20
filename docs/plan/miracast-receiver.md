@@ -1,6 +1,8 @@
 # Miracast 接收規劃（只規劃，未實作）
 
 > 2026-12-18。狀態從 SPEC §5.3「第二期評估」改為「預計支援」。本文件只是規劃，標「待驗證」的地方要先做小實驗確認。
+>
+> 狀態（0.2.0，2026-12-20）：仍未實作。沒有 `zapcast-miracast` crate，設定裡也還沒有「接收 Miracast」。Windows 上仍請用系統內建「投影到此電腦」頂替。
 
 ## 1. 目標
 讓 Windows 筆電、Android 手機等用系統內建的 Miracast（Windows「投影 / 連線」）直接投到 ZapCast 接收端，不必裝任何東西。和自家協議、AirPlay 一樣交給 Session Manager 管理，遵守同一套搶佔規則。

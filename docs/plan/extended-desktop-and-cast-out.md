@@ -1,10 +1,14 @@
 # 延伸桌面與 macOS／Linux 投出去 — 規劃
 
-狀態：規劃，尚未實作（2026-12-18）。**已決定：第一步先用 AirPlay 和 WebRTC，不另寫原生的 macOS／Linux 投影端。**對應 SPEC §1.3（非目標裡的延伸桌面）、§5.2 AirPlay、網頁規劃 `web-receiver.md` §11（網頁投出去）、Miracast 規劃 `miracast-receiver.md`。
+狀態：部分落地，延伸桌面尚未實作（更新於 2026-12-20，對照 0.2.0）。原先決定「第一步先用 AirPlay 和 WebRTC，不另寫原生的 macOS／Linux 投影端」；後來 PR #22 仍把原生擷取層做了。對應 SPEC §1.3（非目標裡的延伸桌面）、§5.2 AirPlay、網頁規劃 `web-receiver.md` §11（網頁投出去）、Miracast 規劃 `miracast-receiver.md`。
+
+**進度（0.2.0）**
+- 已做：UxPlay 預設帶 `-vsync no`（`video_first`，畫面不等音訊），不是另外一個「延伸螢幕才打開」的選項。網頁投出去與手機鏡頭已在 #23 可用，Linux 可用瀏覽器投到接收端。macOS／Linux 原生投影端已能建置（擷取層 #22），實機投影待測。接收端待機說明已寫 iPhone、Mac 可用螢幕鏡像輸出。
+- 未做：macOS AirPlay「作為獨立顯示器」的解析度／延遲實測、Windows 延伸（Miracast 或虛擬顯示器驅動）、Linux 虛擬螢幕、延伸模式下的游標策略。
 
 ## 1. 要解決的兩件事
 
-1. **macOS 和 Linux 投出去**：現在只有 Windows 能當投影端（擷取、硬體編碼都只寫了 Windows）。
+1. **macOS 和 Linux 投出去**：規劃當時只有 Windows 能當投影端（擷取、硬體編碼都只寫了 Windows）。0.2.0 已接上 macOS／Linux 擷取，見上方進度。
 2. **延伸桌面**：把接收端當成第二台螢幕用（滑鼠可以拖過去），不只是鏡像。
 
 ## 2. 第一步：AirPlay 與 WebRTC（幾乎不用寫投影端程式）
@@ -24,9 +28,9 @@
   - 延遲（拿來工作時滑鼠拖過去的手感）
   - 音訊是否跟著走
 - 我們要做的：
-  - 接收端設定新增「AirPlay 當延伸螢幕時降低延遲」選項，開啟時啟動 UxPlay 帶 `-vsync no`。
-  - 接收端待機畫面的說明文字已寫「iPhone、Mac 用螢幕鏡像輸出」（v3／v4 設計稿），再加一句延伸用法的說明連結。
-  - Mac 上的 ZapCast（PR #12 的 macOS 版，只有接收）在「投影」頁顯示引導：「在 Mac 上請用控制中心的螢幕鏡像輸出」，不做按鈕。
+  - ~~接收端設定新增「AirPlay 當延伸螢幕時降低延遲」選項，開啟時啟動 UxPlay 帶 `-vsync no`。~~ 現況：接收端啟動 UxPlay 時預設就帶 `-vsync no`（SPEC §5.2 的「畫面不等、音訊追畫面」），沒有另做開關。延伸螢幕的解析度、延遲與音訊仍待實測。
+  - 接收端待機畫面的說明文字已寫「iPhone、Mac 用螢幕鏡像輸出」。延伸用法的說明連結仍可再補。
+  - Mac 上的 ZapCast 已能當投影端（#22）；用系統「螢幕鏡像輸出」走 AirPlay 仍然可用。
 - AirPlay 延遲比自家協議高（SPEC §5.2 的 UxPlay 改造做完後會再降），要實測後寫進說明。
 
 ### 2.2 Linux：瀏覽器 WebRTC
@@ -75,9 +79,9 @@
   - X11：`xrandr` 加虛擬輸出，部分顯示卡驅動不支援。
 - 每種環境做法不同，工作量按環境算。建議等有人實際需要再做，先只做你最常用的那一種。
 
-## 6. 第三步（之後才評估）：原生 macOS／Linux 投影端
+## 6. 第三步：原生 macOS／Linux 投影端
 
-只有在 AirPlay 和瀏覽器的延遲或畫質不夠時才做：
+規劃當時寫「只有在 AirPlay 和瀏覽器的延遲或畫質不夠時才做」。0.2.0 已接上擷取與系統聲音，編碼在非 Windows 上仍以軟體為主，實機延遲待測：
 
 - macOS：ScreenCaptureKit 擷取、VideoToolbox 硬體編碼、Core Audio 擷取系統聲音（需要使用者授權螢幕錄製）。
 - Linux：PipeWire（透過 xdg-desktop-portal）擷取、VA-API／NVENC 編碼、PipeWire 擷取聲音。

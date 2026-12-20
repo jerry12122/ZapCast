@@ -1,6 +1,6 @@
 # ZapCast — 區網投屏應用規格
 
-> 版本：v1.3（2026-12-18，追加 §12.15 裝置命名與 AirPlay 開關、§13 Android / Android TV；v1.2 追加 §12.10–12.14；產品名定為 ZapCast，不另取中文名）
+> 版本：v1.4（2026-12-20，依 0.2.0 實作補上 §4.1 / §4.3 / §4.5 的 `enc-v1` UDP 媒體加密；v1.3 追加 §12.15 裝置命名與 AirPlay 開關、§13 Android / Android TV；v1.2 追加 §12.10–12.14；產品名定為 ZapCast，不另取中文名）
 > 定位：區網內 AirPlay 式投屏，極限效能，只投屏不控制。取代微軟無線顯示（Miracast）的慢與抖。
 > 參考對象：TailRemote（效能上限）、Screego（房間模型，已簡化）、UxPlay（AirPlay 接收）、Mirlow（音訊同步策略）。
 
@@ -16,7 +16,7 @@
 - **僅限區網**：無中央 server、無帳號、無雲端。mDNS 發現，P2P 直連。
 - **極限效能**：原生擷取零拷貝 + 硬體編碼低延遲模式 + UDP 傳輸 + 零緩衝呈現。目標 glass-to-glass 延遲 ≤ 25ms（60Hz viewer）、≤ 15ms（120Hz viewer）。對照 Miracast 100ms 起跳。
 - **一次一個，後來擠掉先來**：Viewer 只接受一個 active session，新投屏直接搶佔舊的，行為與 AirPlay 一致。
-- **原生對原生，零 SSL**：自家協議 signaling 明文（區網信任模型，可選 PIN 配對）。不碰瀏覽器，避開 secure context 憑證問題。
+- **原生對原生，零 SSL**：自家協議 signaling 為明文 JSON（區網信任模型，可選 PIN 配對）。雙方都宣告 `enc-v1` 時，UDP 媒體走 ChaCha20-Poly1305（見 §4.5）。不碰瀏覽器，避開 secure context 憑證問題。瀏覽器觀看／投入另走 WebRTC（DTLS-SRTP）。
 
 ### 1.3 非目標
 - 遠端控制、檔案傳輸、語音通話、錄影、多人同時投屏分屏、跨網際網路投屏、延伸桌面虛擬驅動（IddCx，第二期評估；延伸桌面與 macOS／Linux 投出去的規劃見 `docs/plan/extended-desktop-and-cast-out.md`）。
@@ -57,9 +57,9 @@
 │ UI（裝置列表 / 視窗選擇）                                    │
 │ mDNS Browser ── 發現 Viewer                                  │
 │ Capture: DXGI Desktop Duplication（螢幕）/ WGC（視窗）      │
-│ Audio: WASAPI Loopback                                       │
+│ Audio: WASAPI Loopback（視窗投屏可改 process loopback）     │
 │ Encode: NVENC / AMF / QuickSync HEVC 低延遲 + Opus          │
-│ Transport: UDP（RTP 或自寫）+ TCP signaling                  │
+│ Transport: UDP（自寫 header，可選 enc-v1 AEAD）+ TCP signaling │
 └──────────────────────────────────────────────────────────────┘
                               │ 區網 P2P
 ┌───────────────────────── Viewer ────────────────────────────┐
@@ -80,7 +80,7 @@
 | `capture` | 螢幕/視窗擷取 | DXGI（螢幕）、Windows.Graphics.Capture（視窗） |
 | `audio-capture` | 系統音訊擷取 | WASAPI loopback，指定視窗投屏時取該 process 音訊（process loopback） |
 | `encoder` | 硬體編碼 | HEVC 優先，H.264 fallback；低延遲參數見 §4.2 |
-| `transport` | UDP 媒體傳輸 | RTP 封裝或自寫；NACK 只補關鍵幀 |
+| `transport` | UDP 媒體傳輸 | 自寫 32-byte header；雙方 `enc-v1` 時 payload 為 ChaCha20-Poly1305；NACK 只補關鍵幀 |
 | `decoder` | 硬體解碼 | 零緩衝，frame 到即呈現 |
 | `presenter` | 全螢幕呈現 | D3D11 swapchain，vsync 對齊 |
 | `audio-sync` | 音訊對齊 | 影像主時鐘，音訊 resampling 追趕 |
@@ -95,6 +95,7 @@
 ### 4.1 發現（mDNS）
 - 服務類型：`_zapcast._tcp.local`
 - TXT 記錄：`name=<設備名稱>`、`proto=1`（協議版本）、`caps=hevc,h264,opus,enc-v1,cursor-overlay`、`state=idle|busy`、`busy_by=<設備名>`（busy 時）
+- `enc-v1`：雙方都宣告時，UDP 媒體（影像、音訊、游標）以 X25519 + ChaCha20-Poly1305 加密（§4.5）。任一方沒有此能力時，媒體仍走明文，以維持與舊版互通。
 - `cursor-overlay`：雙方都宣告時，整螢幕投屏的游標走獨立 UDP 通道（§12.3）。舊版對端沒有此能力時，游標仍畫進畫面。
 - Viewer 狀態變更時更新 TXT，Publisher 列表即時反映占用狀態。
 
@@ -105,10 +106,10 @@
 - 時間戳：影像與音訊共用同一 monotonic 時鐘（publisher 端擷取時刻），RTP timestamp 或自寫 header 攜帶。
 
 ### 4.3 傳輸
-- Signaling：TCP，JSON 訊息：`hello`（能力協商）、`start`、`stop`、`preempted`（被擠掉通知）、`keyframe-request`、`ping/pong`（延遲量測）。
-- 媒體：UDP。封包遺失不重傳一般幀（等下一幀），僅關鍵幀遺失時 viewer 請求 publisher 補發 I-frame。串流種類：`1` 影像、`2` 音訊、`3` 游標 overlay（僅雙方宣告 `cursor-overlay` 時發送；舊版忽略未知種類）。
+- Signaling：TCP，一行一則 JSON。訊息含 `hello` / `welcome`（能力協商）、`start` / `start-ok`、`encryption-ready`（媒體金鑰交換，見 §4.5）、`stop`、`preempted`（被擠掉通知）、`keyframe-request`、`ping` / `pong`（延遲量測）。Signaling 本身不加密；配對後信封可帶 HMAC。
+- 媒體：UDP。每個封包是 32-byte 大端 header 加 payload。封包遺失不重傳一般幀（等下一幀），僅關鍵幀遺失時 viewer 請求 publisher 補發 I-frame。串流種類：`1` 影像、`2` 音訊、`3` 游標 overlay（僅雙方宣告 `cursor-overlay` 時發送；舊版忽略未知種類）。Header `flags`：bit0 `FLAG_KEYFRAME=1`，bit1 `FLAG_ENCRYPTED=2`。明文時每包 payload 最多 1200 bytes；加密時為 1184 bytes，後面再接 16-byte AEAD tag，整包仍落在同一個 MTU 預算內。
 - 擁塞控制：區網假設頻寬充足，固定高碼率；偵測到持續丟包（>2%）才階梯降碼率，恢復後緩升。TWCC 類即時回饋為第二期。
-- 加密：預設無（區網信任）。可選 PIN 配對：首次連線 viewer 顯示 PIN，publisher 輸入後交換共享密鑰，之後 signaling 帶 HMAC。媒體加密（SRTP）第二期。
+- 加密：雙方 `hello` / TXT 都帶 `enc-v1` 時，媒體加密為必做，缺公鑰或交換失敗就結束 session，不退回明文。任一方沒有 `enc-v1` 時維持明文，方便舊版互通。可選 PIN 配對：首次連線 viewer 顯示 PIN，publisher 輸入後交換共享密鑰，之後 signaling 帶 HMAC；配對金鑰也會混進媒體金鑰推導（§4.5）。
 
 ### 4.4 延遲預算（區網，1080p60）
 | 階段 | 預算 |
@@ -121,6 +122,43 @@
 | **總計** | **≤ 25ms（120Hz viewer ≤ 15ms）** |
 
 vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）可再砍，但可能撕裂，設為選項預設關。
+
+### 4.5 媒體加密（`enc-v1`）
+
+0.2.0 起以自寫 ChaCha20-Poly1305 AEAD 保護 UDP 媒體。實作見 `crates/zapcast-core/src/crypto.rs`、`proto.rs`、`crates/zapcast-net/src/udp.rs`。
+
+**何時啟用。** Publisher 與 Viewer 的能力清單都含 `enc-v1`（`supports_encryption`）才走加密。目前正式版雙方都會宣告。
+
+**金鑰交換（TCP signaling，臨時 X25519）。**
+1. Viewer 接受 `start` 後綁 UDP，並在 `start-ok` 帶 `enc_pubkey`：自己的臨時 X25519 公鑰，小寫 hex、64 字元（32 bytes）。
+2. Viewer 在金鑰就緒前以 `bind_awaiting_crypto` 收包：這段期間到達的 UDP 一律丟棄，不當成明文。
+3. Publisher 檢查 `enc_pubkey` 存在且可解碼，產生自己的臨時金鑰對，做 Diffie-Hellman。對端公鑰若是低階點（`was_contributory` 為假）則失敗。
+4. Publisher 送 `encryption-ready`，欄位 `pubkey` 為自己的臨時公鑰（同樣 64 字元 hex）。
+5. 雙方用同一把 session key 加解密。Viewer 若 10 秒內沒收到有效的 `encryption-ready`，回 `auth-failed` 並結束。
+
+公鑰走明文 TCP，被動竊聽者看得到公鑰，但算不出 DH 共享密鑰。主動中間人仍可替換公鑰；PIN 配對開啟時，配對金鑰會再綁進媒體金鑰，沒有配對金鑰解不開。
+
+**金鑰推導（HKDF-SHA256）。**
+- salt：64 bytes。前 32 bytes 為 DH 共享密鑰；後 32 bytes 在已配對時為 PIN 配對金鑰，未配對則為全 0。
+- IKM：ASCII `zapcast-media-v1`。
+- expand info：`session_id` 的 4-byte 大端。
+- 輸出 32-byte ChaCha20-Poly1305 金鑰。每個 session 重新抽臨時金鑰，`session_id` 也換新。
+
+**封包保護。**
+- 先把 header `flags` 設上 `FLAG_ENCRYPTED`，再以整個 32-byte header 當 AAD。
+- payload 原地加密，封包尾端附加 16-byte Poly1305 tag。
+- 12-byte nonce：`[session_id:4 大端][stream_kind:1][direction:1][0:2][packet_seq:4 大端]`。
+- `stream_kind` 與 header 相同：`1` 影像、`2` 音訊、`3` 游標。三種 packetizer 各自從 0 編號，所以 kind 必須進 nonce，否則同序號會重用 nonce。
+- `direction`：`0` = Publisher → Viewer（目前媒體只走這個方向）；`1` = Viewer → Publisher（保留，避免反射封包重用 nonce）。
+- `packet_seq` 為該串流的 UDP 序號。實務上單一 session 不會用滿 2^32 包；新 session 一定換新金鑰。
+
+**接收與重放。**
+- 已啟用加密時，沒有 `FLAG_ENCRYPTED` 的封包直接丟，並計入 `decrypt_failures`。
+- 先做 AEAD 驗證；header、payload 或 tag 被改過即丟棄。
+- 驗證成功後，依 `StreamKind` 各走一個滑動重放窗（影像、音訊、**游標**分開）。窗寬 128 包：重複序號、或比目前最高序號舊 128 以上的封包丟棄，計入 `replay_drops`。必須先驗證再滑窗，避免偽造序號把窗推走。
+- 解密後才做原本的重組與丟包統計。
+
+游標 overlay 的明文格式仍見 §12.3；加密開啟時，那些 bytes 就是 AEAD payload。
 
 ---
 
@@ -182,7 +220,7 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 2. **P1 產品化**：mDNS 發現、裝置列表、視窗選擇、設備名稱、搶佔邏輯、音訊擷取與對齊、被擠掉通知。
 3. **P2 AirPlay**：UxPlay 整合（process 隔離）、同步策略改造、H.265/60fps 請求、與 session manager 整合搶佔。
 4. **P3 打磨**：PIN 配對、投屏需確認、丟包降碼率、tearing 選項、統計 overlay（延遲/碼率/fps）。
-5. **評估期**：Miracast、延伸桌面（IddCx）、macOS/Linux 移植、SRTP 加密。
+5. **評估期**：Miracast、延伸桌面（IddCx）、Android / Android TV。macOS／Linux 擷取層與 `enc-v1` 媒體加密已在 0.2.0 落地；signaling 仍為明文。
 6. **下一期：Android / Android TV**（見 §13）。Windows alpha 實機測過後開始；先做 Android TV Viewer（只收自家協議），再做手機 Publisher。
 
 ---
@@ -228,7 +266,7 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 
 ### 12.3 滑鼠游標合成
 - DXGI Desktop Duplication 的畫面不含游標。雙方都宣告 `cursor-overlay` 且投整個螢幕時，Publisher 把游標從畫面拿掉，另開 UDP `StreamKind::Cursor = 3` 傳送位置、可見性與形狀；Viewer 在 letterbox 後的畫布上疊加。
-- 游標封包（小端）：`u64 pts_us | i32 x | i32 y | u8 visible | u8 has_shape`，若 `has_shape=1` 再接 `u64 shape_id | u32 width | u32 height | u32 hotspot_x | u32 hotspot_y | u32 pixels_len | pixels`。`pixels` 為 BGRA，長度 `width * height * 4`；`pixels_len = 0` 表示沿用 Viewer 已快取的同一 `shape_id`。
+- 游標封包（小端）：`u64 pts_us | i32 x | i32 y | u8 visible | u8 has_shape`，若 `has_shape=1` 再接 `u64 shape_id | u32 width | u32 height | u32 hotspot_x | u32 hotspot_y | u32 pixels_len | pixels`。`pixels` 為 BGRA，長度 `width * height * 4`；`pixels_len = 0` 表示沿用 Viewer 已快取的同一 `shape_id`。雙方宣告 `enc-v1` 時，此 payload 與影像、音訊一樣走 §4.5 加密，並使用獨立的游標重放窗。
 - `shape_id` 為寬、高、熱點與像素的 FNV-1a。形狀不變時只送參考；Publisher 至少每秒重送一次完整點陣圖，避免 UDP 丟包或傳送佇列滿了之後 Viewer 一直沒有游標圖。讀取 DXGI 游標形狀失敗時沿用上一張，不因此重建擷取。
 - 舊版對端、視窗投屏、Linux/macOS，以及 DXGI 退回 WGC 時，游標仍畫進畫面（WGC 由系統合成游標）。
 - 視窗投屏時游標座標換算到視窗相對座標，游標在視窗外不顯示。
@@ -277,7 +315,7 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 
 ### 12.13 統一 PIN 存取控制
 - Viewer 設定單一 4 位 PIN，自家協議與 AirPlay 共用同一組，設定改一次兩邊生效。
-- 自家協議：Publisher 首次連線輸入 PIN 配對，交換共享密鑰後免輸；AirPlay：UxPlay 固定 PIN 模式（`-pin nnnn`）傳入同一組數字，iPhone 配對後建立信任免重輸。兩邊皆配對制，行為一致。
+- 自家協議：Publisher 首次連線輸入 PIN 配對，交換共享密鑰後免輸；配對金鑰會混進 `enc-v1` 的 HKDF salt（§4.5），之後 signaling 帶 HMAC。AirPlay：UxPlay 固定 PIN 模式（`-pin nnnn`）傳入同一組數字，iPhone 配對後建立信任免重輸。兩邊皆配對制，行為一致。
 - 模式切換：固定 PIN（方便，預設）或隨機 PIN（每次連線 Viewer 待機畫面顯示新碼，防蹭投，會議室場景）；隨機模式自家協議同步顯示動態 PIN。
 - PIN 可完全關閉（家用區網預設關，開啟後才要求配對）。
 - 信任清單可檢視與撤銷（自家協議密鑰清單 + UxPlay `-reg` 註冊檔統一呈現）。
