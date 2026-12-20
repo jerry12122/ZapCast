@@ -10,7 +10,7 @@
 //! and 60 fps with `-fps 60`.
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -133,8 +133,19 @@ impl Supervisor {
 
     pub fn start(&self) -> std::io::Result<()> {
         self.stop();
+        // uxplay-windows 2.0 is a Qt tray app: it reads options from arguments.txt and
+        // ignores (or mishandles) the classic UxPlay command line ZapCast would pass.
+        if classify_binary(&self.cfg.binary) == UxPlayKind::WindowsStandalone {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "uxplay-windows.exe does not accept UxPlay command-line options",
+            ));
+        }
         let mut cmd = Command::new(&self.cfg.binary);
         cmd.args(self.cfg.args()).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+        if let Some(dir) = self.cfg.binary.parent() {
+            cmd.current_dir(dir);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -195,21 +206,106 @@ impl Drop for Supervisor {
     }
 }
 
-/// Look for `uxplay` next to the ZapCast executable, then on PATH, then where
-/// Homebrew and Linux packages put programs (an app opened from Finder or a desktop
-/// menu may not have those folders on its PATH).
+/// How a found AirPlay binary can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UxPlayKind {
+    /// Classic `uxplay` / `uxplay.exe` that accepts command-line options.
+    Cli,
+    /// uxplay-windows 2.0 Qt tray app. Options live in `arguments.txt`.
+    WindowsStandalone,
+}
+
+/// An AirPlay receiver binary found on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UxPlayInstall {
+    pub path: PathBuf,
+    pub kind: UxPlayKind,
+}
+
+impl UxPlayInstall {
+    pub fn from_path(path: PathBuf) -> Self {
+        let kind = classify_binary(&path);
+        UxPlayInstall { path, kind }
+    }
+
+    pub fn accepts_cli_args(&self) -> bool {
+        self.kind == UxPlayKind::Cli
+    }
+}
+
+/// Classify by file name. `uxplay-windows.exe` is the 2.0 tray app; anything else
+/// named like UxPlay is treated as the CLI that ZapCast can start with options.
+pub fn classify_binary(path: &Path) -> UxPlayKind {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if name == "uxplay-windows.exe" || name == "uxplay-windows" {
+        UxPlayKind::WindowsStandalone
+    } else {
+        UxPlayKind::Cli
+    }
+}
+
+/// Folders searched for UxPlay. Tests fill this in; production uses [`current_search_roots`].
+#[derive(Clone, Debug)]
+pub struct SearchRoots {
+    pub near_exe: Vec<PathBuf>,
+    pub path_dirs: Vec<PathBuf>,
+    pub well_known: Vec<PathBuf>,
+    pub windows_dirs: Vec<PathBuf>,
+    pub cli_name: &'static str,
+    pub standalone_name: Option<&'static str>,
+}
+
+/// Look for a CLI `uxplay` first, then (on Windows) the 2.0 `uxplay-windows.exe` tray app.
+/// CLI copies win even when a tray app is also installed, so ZapCast can still pass PIN
+/// and other options.
+pub fn find_install() -> Option<UxPlayInstall> {
+    find_install_in(&current_search_roots())
+}
+
+/// CLI binary ZapCast can start with command-line options. The 2.0 tray app is omitted.
 pub fn find_uxplay() -> Option<PathBuf> {
-    let exe = if cfg!(windows) { "uxplay.exe" } else { "uxplay" };
-    if let Ok(me) = std::env::current_exe() {
-        for dir in [me.parent().map(|p| p.join("uxplay")), me.parent().map(|p| p.to_path_buf())].into_iter().flatten() {
-            let p = dir.join(exe);
-            if p.is_file() {
-                return Some(p);
-            }
+    find_install().filter(UxPlayInstall::accepts_cli_args).map(|i| i.path)
+}
+
+pub fn find_install_in(roots: &SearchRoots) -> Option<UxPlayInstall> {
+    if let Some(path) = find_named(roots, roots.cli_name) {
+        return Some(UxPlayInstall { path, kind: UxPlayKind::Cli });
+    }
+    let name = roots.standalone_name?;
+    find_named(roots, name).map(|path| UxPlayInstall { path, kind: UxPlayKind::WindowsStandalone })
+}
+
+fn find_named(roots: &SearchRoots, name: &str) -> Option<PathBuf> {
+    search_dirs(roots).into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+fn search_dirs(roots: &SearchRoots) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for d in roots.near_exe.iter().chain(&roots.path_dirs).chain(&roots.well_known).chain(&roots.windows_dirs) {
+        if !dirs.iter().any(|seen| seen == d) {
+            dirs.push(d.clone());
         }
     }
-    let on_path = std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(exe)).find(|p| p.is_file()));
-    on_path.or_else(|| well_known_dirs().iter().map(|d| PathBuf::from(d).join(exe)).find(|p| p.is_file()))
+    dirs
+}
+
+pub fn current_search_roots() -> SearchRoots {
+    let mut near_exe = Vec::new();
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(parent) = me.parent() {
+            near_exe.push(parent.join("uxplay"));
+            near_exe.push(parent.to_path_buf());
+        }
+    }
+    let path_dirs = std::env::var_os("PATH").map(|paths| std::env::split_paths(&paths).collect()).unwrap_or_default();
+    SearchRoots {
+        near_exe,
+        path_dirs,
+        well_known: well_known_dirs().iter().map(PathBuf::from).collect(),
+        windows_dirs: windows_uxplay_dirs(),
+        cli_name: if cfg!(windows) { "uxplay.exe" } else { "uxplay" },
+        standalone_name: cfg!(windows).then_some("uxplay-windows.exe"),
+    }
 }
 
 /// Folders package managers install programs into, checked after PATH.
@@ -221,6 +317,44 @@ pub fn well_known_dirs() -> &'static [&'static str] {
     } else {
         &["/usr/bin", "/usr/local/bin"]
     }
+}
+
+/// Common uxplay-windows install folders, built from the process environment.
+pub fn windows_uxplay_dirs() -> Vec<PathBuf> {
+    windows_uxplay_dirs_from(
+        env_path(&["ProgramFiles", "PROGRAMFILES"]).as_deref(),
+        env_path(&["ProgramFiles(x86)", "PROGRAMFILES(X86)"]).as_deref(),
+        env_path(&["ProgramW6432", "PROGRAMW6432"]).as_deref(),
+        env_path(&["LOCALAPPDATA", "LocalAppData"]).as_deref(),
+    )
+}
+
+fn env_path(keys: &[&str]) -> Option<PathBuf> {
+    keys.iter().find_map(|k| std::env::var_os(k).map(PathBuf::from))
+}
+
+/// Build the uxplay-windows search list from explicit roots so unit tests do not
+/// need a real Windows install.
+pub fn windows_uxplay_dirs_from(
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    program_w6432: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !dirs.iter().any(|seen| seen == &p) {
+            dirs.push(p);
+        }
+    };
+    for root in [program_files, program_w6432, program_files_x86].into_iter().flatten() {
+        push(root.join("uxplay-windows"));
+    }
+    if let Some(local) = local_app_data {
+        push(local.join("Programs").join("uxplay-windows"));
+        push(local.join("uxplay-windows"));
+    }
+    dirs
 }
 
 #[cfg(test)]
@@ -256,5 +390,106 @@ mod tests {
         let s = Supervisor::new(UxPlayConfig::new("/nonexistent/uxplay", "x"));
         assert!(s.start().is_err());
         assert!(!s.is_running());
+    }
+
+    #[test]
+    fn classifies_cli_and_windows_tray_binaries() {
+        assert_eq!(classify_binary(Path::new("uxplay")), UxPlayKind::Cli);
+        assert_eq!(classify_binary(Path::new("uxplay.exe")), UxPlayKind::Cli);
+        assert_eq!(classify_binary(Path::new(r"C:\Tools\uxplay.exe")), UxPlayKind::Cli);
+        assert_eq!(classify_binary(Path::new("uxplay-windows.exe")), UxPlayKind::WindowsStandalone);
+        assert_eq!(classify_binary(Path::new("UxPlay-Windows.EXE")), UxPlayKind::WindowsStandalone);
+        assert_eq!(classify_binary(Path::new("/opt/uxplay-windows")), UxPlayKind::WindowsStandalone);
+    }
+
+    #[test]
+    fn windows_dirs_cover_msi_and_per_user_installs() {
+        let dirs = windows_uxplay_dirs_from(
+            Some(Path::new(r"C:\Program Files")),
+            Some(Path::new(r"C:\Program Files (x86)")),
+            Some(Path::new(r"C:\Program Files")),
+            Some(Path::new(r"C:\Users\Ada\AppData\Local")),
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from(r"C:\Program Files").join("uxplay-windows"),
+                PathBuf::from(r"C:\Program Files (x86)").join("uxplay-windows"),
+                PathBuf::from(r"C:\Users\Ada\AppData\Local").join("Programs").join("uxplay-windows"),
+                PathBuf::from(r"C:\Users\Ada\AppData\Local").join("uxplay-windows"),
+            ]
+        );
+    }
+
+    fn touch(path: &Path) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(path, b"").unwrap();
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("zapcast-uxplay-{label}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn windows_roots(cli_dir: PathBuf, tray_dir: PathBuf) -> SearchRoots {
+        SearchRoots {
+            near_exe: vec![],
+            path_dirs: vec![],
+            well_known: vec![],
+            windows_dirs: vec![cli_dir, tray_dir],
+            cli_name: "uxplay.exe",
+            standalone_name: Some("uxplay-windows.exe"),
+        }
+    }
+
+    #[test]
+    fn finds_cli_uxplay_in_program_files() {
+        let root = temp_root("pf");
+        let pf = root.join("Program Files").join("uxplay-windows");
+        touch(&pf.join("uxplay.exe"));
+        let found = find_install_in(&windows_roots(pf.clone(), root.join("missing"))).unwrap();
+        assert_eq!(found.kind, UxPlayKind::Cli);
+        assert_eq!(found.path, pf.join("uxplay.exe"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_tray_app_when_cli_is_absent() {
+        let root = temp_root("tray");
+        let local = root.join("AppData").join("Local").join("Programs").join("uxplay-windows");
+        touch(&local.join("uxplay-windows.exe"));
+        let found = find_install_in(&windows_roots(root.join("missing"), local.clone())).unwrap();
+        assert_eq!(found.kind, UxPlayKind::WindowsStandalone);
+        assert_eq!(found.path, local.join("uxplay-windows.exe"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_cli_uxplay_over_tray_app() {
+        let root = temp_root("prefer");
+        let cli_dir = root.join("cli");
+        let tray_dir = root.join("tray");
+        touch(&cli_dir.join("uxplay.exe"));
+        touch(&tray_dir.join("uxplay-windows.exe"));
+        let found = find_install_in(&windows_roots(cli_dir.clone(), tray_dir)).unwrap();
+        assert_eq!(found.kind, UxPlayKind::Cli);
+        assert_eq!(found.path, cli_dir.join("uxplay.exe"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standalone_binary_is_not_started_with_cli_args() {
+        let root = temp_root("refuse");
+        let exe = root.join("uxplay-windows.exe");
+        touch(&exe);
+        let s = Supervisor::new(UxPlayConfig::new(&exe, "x"));
+        let err = s.start().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!s.is_running());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -246,3 +246,23 @@ ZapCast 已經在執行。	ZapCast is already running.	ZapCast 已经在运行�
 配對被拒絕。請看接收端螢幕上的 PIN，再試一次。	Pairing was rejected. Check the PIN on the receiver and try again.	配对被拒绝。请看接收端屏幕上的 PIN，再试一次。
 TCP 已連上，但一直沒收到畫面資料。UDP 媒體流量可能被 Windows 防火牆或路由器擋住了。請在接收端允許 ZapCast 的 UDP，並確認兩台在同一個區網。	TCP connected, but no picture data arrived. UDP media may be blocked by Windows Firewall or the router. Allow ZapCast UDP on the receiver and confirm both devices are on the same LAN.	TCP 已连上，但一直没收到画面数据。UDP 媒体流量可能被 Windows 防火墙或路由器挡住了。请在接收端允许 ZapCast 的 UDP，并确认两台在同一局域网。
 記錄檔在 ZapCast 的設定資料夾裡	Logs live in ZapCast's settings folder	日志在 ZapCast 的设置文件夹里
+uxplay-windows 獨立版，ZapCast 不會帶參數啟動它	uxplay-windows standalone app; ZapCast will not start it with command-line options	uxplay-windows 独立版，ZapCast 不会带参数启动它
+偵測到 uxplay-windows 獨立版。它是系統列應用，不接受 ZapCast 的命令列參數，因此 ZapCast 不會用傳統 UxPlay 參數啟動它。	Found the uxplay-windows standalone app. It is a tray app and does not accept ZapCast's command-line options, so ZapCast will not start it with classic UxPlay arguments.	检测到 uxplay-windows 独立版。它是系统托盘应用，不接受 ZapCast 的命令行参数，因此 ZapCast 不会用传统 UxPlay 参数启动它。
+你可以一鍵啟動它，再從系統列開始或停止 AirPlay。這時 iPhone 會看到 uxplay-windows 自己的名稱，ZapCast 的 PIN、裝置名稱和搶佔都不會套用。	You can start it with one click, then start or stop AirPlay from the tray. iPhones will see uxplay-windows' own name; ZapCast's PIN, device name and preemption will not apply.	你可以一键启动它，再从系统托盘开始或停止 AirPlay。这时 iPhone 会看到 uxplay-windows 自己的名称，ZapCast 的 PIN、设备名称和抢占都不会套用。
+進階參數寫在 %APPDATA%/leapbtw/uxplay-windows/arguments.txt，或全機的 %ProgramData%/uxplay-windows/arguments.txt。預設是 -n uxplay-windows -nh。	Advanced options go in %APPDATA%/leapbtw/uxplay-windows/arguments.txt, or the machine-wide %ProgramData%/uxplay-windows/arguments.txt. The default is -n uxplay-windows -nh.	高级参数写在 %APPDATA%/leapbtw/uxplay-windows/arguments.txt，或全机的 %ProgramData%/uxplay-windows/arguments.txt。默认是 -n uxplay-windows -nh。
+若要讓 ZapCast 接管 PIN 與搶佔，需要可直接帶參數啟動的 uxplay.exe（例如舊版 1.72 內含的執行檔），並放在 ZapCast 同一個資料夾、PATH，或 uxplay-windows 的安裝資料夾。	To let ZapCast control the PIN and preemption, you need a CLI uxplay.exe (for example the one shipped with 1.72) in the ZapCast folder, on PATH, or in the uxplay-windows install folder.	若要让 ZapCast 接管 PIN 与抢占，需要可直接带参数启动的 uxplay.exe（例如旧版 1.72 内含的执行档），并放在 ZapCast 同一个文件夹、PATH，或 uxplay-windows 的安装文件夹。
+啟動 uxplay-windows	Start uxplay-windows	启动 uxplay-windows
+重新偵測	Detect again	重新检测
+開啟資料夾	Open folder	打开文件夹
+打開下載頁	Open download page	打开下载页
+找不到 UxPlay。Windows 請安裝 uxplay-windows，或把 uxplay.exe 放在 ZapCast 同一個資料夾，或加到 PATH。	UxPlay was not found. On Windows, install uxplay-windows, or put uxplay.exe in the same folder as ZapCast or add it to PATH.	找不到 UxPlay。Windows 请安装 uxplay-windows，或把 uxplay.exe 放在 ZapCast 同一个文件夹，或加到 PATH。
+1. 下載並安裝 uxplaywindows-installer.msi，或解壓免安裝的 uxplay-windows.zip。	1. Download and install uxplaywindows-installer.msi, or extract the portable uxplay-windows.zip.	1. 下载并安装 uxplaywindows-installer.msi，或解压免安装的 uxplay-windows.zip。
+2. 若 Windows SmartScreen 跳出警示，點「其他資訊」再點「仍要執行」。安裝檔目前沒有程式碼簽章。	2. If Windows SmartScreen warns you, click More info, then Run anyway. The installer is currently unsigned.	2. 若 Windows SmartScreen 弹出警告，点“更多信息”再点“仍要运行”。安装包目前没有代码签名。
+3. 若 Windows 防火牆詢問，請選擇允許。2.0 已內建 mDNSResponder，不必另外安裝 Apple Bonjour。	3. If Windows Firewall asks, choose Allow. Version 2.0 includes mDNSResponder, so Apple Bonjour is not required.	3. 若 Windows 防火墙询问，请选择允许。2.0 已内置 mDNSResponder，不必另外安装 Apple Bonjour。
+4. 裝好後按「重新偵測」。若裝的是 2.0 系統列版，ZapCast 會說明如何配合使用；若資料夾裡有 uxplay.exe，ZapCast 會直接帶參數啟動。	4. After installing, click Detect again. If you installed the 2.0 tray app, ZapCast will explain how to use it alongside; if the folder contains uxplay.exe, ZapCast will start it with options.	4. 装好后按“重新检测”。若装的是 2.0 系统托盘版，ZapCast 会说明如何配合使用；若文件夹里有 uxplay.exe，ZapCast 会直接带参数启动。
+已安裝獨立版	Standalone app installed	已安装独立版
+配合 uxplay-windows 使用	Use with uxplay-windows	配合 uxplay-windows 使用
+AirPlay 請用 uxplay-windows 接收	Receive AirPlay with uxplay-windows	AirPlay 请用 uxplay-windows 接收
+點一下看如何配合使用	Click to see how to use it with ZapCast	点一下看如何配合使用
+無法啟動 uxplay-windows：{e}	Could not start uxplay-windows: {e}	无法启动 uxplay-windows：{e}
+無法開啟資料夾：{e}	Could not open the folder: {e}	无法打开文件夹：{e}

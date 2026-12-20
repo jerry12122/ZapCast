@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 pub struct Env<'a> {
     /// UxPlay binary found on this computer.
     pub uxplay: Option<String>,
+    /// True when the found binary is the uxplay-windows 2.0 tray app.
+    pub uxplay_standalone: bool,
     pub airplay_enabled: bool,
     pub uxplay_install: &'a Arc<Mutex<InstallState>>,
     /// macOS screen recording permission; None elsewhere.
@@ -26,6 +28,8 @@ pub struct Out {
     /// The person doesn't need AirPlay: turn it off.
     pub airplay_off: bool,
     pub open_screen_settings: bool,
+    pub launch_uxplay_windows: bool,
+    pub open_uxplay_folder: bool,
 }
 
 pub fn page(ui: &mut Ui, env: &Env) -> Out {
@@ -41,12 +45,14 @@ pub fn page(ui: &mut Ui, env: &Env) -> Out {
         theme::group(ui, "", |g| {
             let ffmpeg_desc = if cfg!(windows) { t("畫面和聲音的編碼解碼，已經包含在 ZapCast 裡") } else { t("畫面和聲音的編碼解碼，這台電腦已經裝好") };
             g.row("FFmpeg", ffmpeg_desc, |ui| status(ui, p.ok, t("已就緒")));
-            let (dot, text) = match (&env.uxplay, env.airplay_enabled) {
-                (Some(_), _) => (p.ok, t("已安裝")),
-                (None, false) => (p.faint, t("AirPlay 已關閉")),
-                (None, true) => (p.warn, t("還沒安裝")),
+            let (dot, text) = match (&env.uxplay, env.uxplay_standalone, env.airplay_enabled) {
+                (Some(_), true, _) => (p.warn, t("已安裝獨立版")),
+                (Some(_), false, _) => (p.ok, t("已安裝")),
+                (None, _, false) => (p.faint, t("AirPlay 已關閉")),
+                (None, _, true) => (p.warn, t("還沒安裝")),
             };
             let desc = match &env.uxplay {
+                Some(_) if env.uxplay_standalone => t("uxplay-windows 獨立版，ZapCast 不會帶參數啟動它"),
                 Some(path) => path.as_str(),
                 None => t("接收 iPhone、iPad、Mac 的 AirPlay 投影時才需要"),
             };
@@ -56,9 +62,12 @@ pub fn page(ui: &mut Ui, env: &Env) -> Out {
                 g.row(t("螢幕錄製權限"), t("把這台的畫面投出去時需要，只接收的話不用"), |ui| status(ui, dot, text));
             }
         });
-        if env.uxplay.is_none() && env.airplay_enabled {
-            section(ui, t("安裝 UxPlay"));
-            crate::settings_page::uxplay_guide(ui, env.uxplay_install);
+        if env.airplay_enabled && (env.uxplay.is_none() || env.uxplay_standalone) {
+            section(ui, if env.uxplay_standalone { t("配合 uxplay-windows 使用") } else { t("安裝 UxPlay") });
+            let guide = crate::settings_page::uxplay_guide(ui, env.uxplay_install, env.uxplay.as_deref(), env.uxplay_standalone);
+            out.recheck |= guide.recheck;
+            out.launch_uxplay_windows |= guide.launch_standalone;
+            out.open_uxplay_folder |= guide.open_folder;
         }
         if env.screen_access == Some(false) {
             section(ui, t("螢幕錄製權限"));
@@ -80,7 +89,7 @@ pub fn page(ui: &mut Ui, env: &Env) -> Out {
         if theme::primary_button(ui, t("開始使用"), true, None, 160.0).clicked() {
             out.done = true;
         }
-        if env.uxplay.is_none() && env.airplay_enabled {
+        if env.airplay_enabled && (env.uxplay.is_none() || env.uxplay_standalone) {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if theme::ghost_button(ui, Some(Icon::Refresh), t("重新檢查")).clicked() {
                     out.recheck = true;

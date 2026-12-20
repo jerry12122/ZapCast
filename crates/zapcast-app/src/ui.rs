@@ -71,7 +71,7 @@ pub struct ZapApp {
     // First-run checklist
     show_setup: bool,
     /// UxPlay on this computer, rechecked every few seconds.
-    uxplay_found: Option<std::path::PathBuf>,
+    uxplay_found: Option<zapcast_airplay::UxPlayInstall>,
     /// macOS screen recording permission, rechecked with UxPlay.
     screen_access: Option<bool>,
     checked_at: Instant,
@@ -201,28 +201,61 @@ impl ZapApp {
         self.viewers_at = Instant::now() - Duration::from_secs(10);
     }
 
+    /// CLI UxPlay that ZapCast can start with PIN and other options.
+    fn uxplay_cli(&self) -> Option<std::path::PathBuf> {
+        self.uxplay_found.as_ref().filter(|i| i.accepts_cli_args()).map(|i| i.path.clone())
+    }
+
+    fn uxplay_standalone(&self) -> bool {
+        self.uxplay_found.as_ref().is_some_and(|i| !i.accepts_cli_args())
+    }
+
+    fn resolve_uxplay(&self) -> Option<zapcast_airplay::UxPlayInstall> {
+        if let Some(path) = &self.settings.uxplay_path {
+            if path.is_file() {
+                return Some(zapcast_airplay::UxPlayInstall::from_path(path.clone()));
+            }
+        }
+        zapcast_airplay::find_install()
+    }
+
     /// Look again for UxPlay (and macOS screen permission).
     fn recheck(&mut self) {
         self.checked_at = Instant::now();
-        self.uxplay_found = self.settings.uxplay_path.clone().or_else(zapcast_airplay::find_uxplay);
+        self.uxplay_found = self.resolve_uxplay();
         self.screen_access = crate::setup_page::screen_access();
     }
 
-    /// Every few seconds: when UxPlay shows up after the receiver started without it,
+    /// Every few seconds: when a CLI UxPlay shows up after the receiver started without it,
     /// restart the receiver so AirPlay works without restarting ZapCast.
     fn poll_prerequisites(&mut self) {
         if self.checked_at.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.recheck();
-        if self.settings.mode != Mode::Viewer || !self.settings.airplay_enabled || self.viewer_uxplay.is_some() || self.uxplay_found.is_none() {
+        if self.settings.mode != Mode::Viewer || !self.settings.airplay_enabled || self.viewer_uxplay.is_some() || self.uxplay_cli().is_none() {
             return;
         }
         let Some(v) = &self.viewer else { return };
         let idle = v.shared.lock().unwrap().display.unwrap_or(DisplayState::Idle) == DisplayState::Idle;
         if idle {
-            log::info!("UxPlay found at {:?}; restarting the receiver to turn AirPlay on", self.uxplay_found);
+            log::info!("UxPlay found at {:?}; restarting the receiver to turn AirPlay on", self.uxplay_cli());
             self.start_viewer();
+        }
+    }
+
+    fn launch_uxplay_windows(&mut self) {
+        let Some(install) = self.uxplay_found.as_ref().filter(|i| !i.accepts_cli_args()) else { return };
+        if let Err(e) = crate::uxplay_setup::launch_standalone(&install.path) {
+            self.notice = Some(tf("無法啟動 uxplay-windows：{e}", &[("e", &e)]));
+        }
+    }
+
+    fn open_uxplay_folder(&mut self) {
+        let Some(install) = &self.uxplay_found else { return };
+        let Some(dir) = install.path.parent() else { return };
+        if let Err(e) = crate::uxplay_setup::open_folder(dir) {
+            self.notice = Some(tf("無法開啟資料夾：{e}", &[("e", &e)]));
         }
     }
 
@@ -234,7 +267,7 @@ impl ZapApp {
         self.viewer = None;
         self.recheck();
         let s = &self.settings;
-        let uxplay = if s.airplay_enabled { self.uxplay_found.clone() } else { None };
+        let uxplay = if s.airplay_enabled { self.uxplay_cli() } else { None };
         self.viewer_uxplay = uxplay.clone();
         let pin_mode = if s.pin_mode == PinMode::Fixed && s.effective_fixed_pin().is_none() { PinMode::Off } else { s.pin_mode };
         let cfg = ViewerConfig {
@@ -633,8 +666,11 @@ impl ZapApp {
         drop(g);
 
         let failed_prefix = tf("AirPlay 無法啟動：{e}", &[("e", &"")]);
-        let airplay_missing = self.settings.airplay_enabled && self.viewer_uxplay.is_none();
-        let airplay = if airplay_missing {
+        let airplay_standalone = self.settings.airplay_enabled && self.viewer_uxplay.is_none() && self.uxplay_standalone();
+        let airplay_missing = self.settings.airplay_enabled && self.viewer_uxplay.is_none() && !airplay_standalone;
+        let airplay = if airplay_standalone {
+            (p.warn, t("AirPlay 請用 uxplay-windows 接收").to_string(), Some(t("點一下看如何配合使用").to_string()))
+        } else if airplay_missing {
             (p.warn, t("AirPlay 要先安裝 UxPlay").to_string(), Some(t("點一下看安裝步驟").to_string()))
         } else if !self.settings.airplay_enabled || airplay_status == t("AirPlay 未啟用") {
             (p.faint, t("AirPlay 未開啟").to_string(), None)
@@ -706,7 +742,7 @@ impl ZapApp {
                         pin: pin.as_deref(),
                         airplay_on: self.settings.airplay_enabled,
                         airplay: airplay.clone(),
-                        airplay_fix: airplay_missing,
+                        airplay_fix: airplay_missing || airplay_standalone,
                         fullscreen: self.fullscreen,
                         error: None,
                     },
@@ -767,7 +803,8 @@ impl ZapApp {
                 zapcast_net::interfaces().into_iter().filter(|i| i.ip.is_ipv4() && !i.is_loopback).filter(|i| seen.insert(i.name.clone())).map(|i| (i.name.clone(), i.ip.to_string())).collect()
             },
             auto_nics: zapcast_net::selected_interfaces(&zapcast_core::nic::NicChoice::Auto).into_iter().map(|i| i.name).collect(),
-            uxplay: self.uxplay_found.as_ref().map(|p| p.display().to_string()),
+            uxplay: self.uxplay_found.as_ref().map(|p| p.path.display().to_string()),
+            uxplay_standalone: self.uxplay_standalone(),
             uxplay_install: self.uxplay_install.clone(),
         };
         let mut out = crate::settings_page::Out::default();
@@ -820,6 +857,15 @@ impl ZapApp {
                 self.notice = Some(tf("無法開啟記錄檔資料夾：{e}", &[("e", &e)]));
             }
         }
+        if out.recheck_uxplay {
+            self.recheck();
+        }
+        if out.launch_uxplay_windows {
+            self.launch_uxplay_windows();
+        }
+        if out.open_uxplay_folder {
+            self.open_uxplay_folder();
+        }
     }
 
     /// Encoder already open for a cast or browser share, if any. Diagnostics must
@@ -845,7 +891,8 @@ impl ZapApp {
     fn setup_ui(&mut self, ctx: &egui::Context) {
         let p = pal(ctx);
         let env = crate::setup_page::Env {
-            uxplay: self.uxplay_found.as_ref().map(|p| p.display().to_string()),
+            uxplay: self.uxplay_found.as_ref().map(|p| p.path.display().to_string()),
+            uxplay_standalone: self.uxplay_standalone(),
             airplay_enabled: self.settings.airplay_enabled,
             uxplay_install: &self.uxplay_install,
             screen_access: self.screen_access,
@@ -860,6 +907,12 @@ impl ZapApp {
         }
         if out.open_screen_settings {
             crate::setup_page::open_screen_settings();
+        }
+        if out.launch_uxplay_windows {
+            self.launch_uxplay_windows();
+        }
+        if out.open_uxplay_folder {
+            self.open_uxplay_folder();
         }
         if out.airplay_off {
             self.settings.airplay_enabled = false;
