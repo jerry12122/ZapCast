@@ -1,10 +1,10 @@
 # 畫面和系統聲音擷取
 
-Windows、macOS、Linux 共用一個擷取介面（`crates/zapcast-media/src/capture/`、`loopback.rs`）。每個平台都交出 CPU 上的 BGRA 畫面和 48 kHz 立體聲 10 ms 音訊，編碼器和 `publisher.rs` 不用分平台。
+Windows、macOS、Linux 共用一個擷取介面（`crates/zapcast-media/src/capture/`、`loopback.rs`）。每個平台都交出 BGRA 畫面（Windows 在硬體編碼可用時可留在 D3D11 texture）和 48 kHz 立體聲 10 ms 音訊。
 
 | 平台 | 畫面 | 怎麼選來源 | 系統聲音 |
 |---|---|---|---|
-| Windows 10 1903+ | Windows.Graphics.Capture | ZapCast 列出螢幕和視窗 | WASAPI loopback（預設輸出） |
+| Windows 10 1903+ | 整個螢幕用 DXGI Desktop Duplication，失敗則退回 Windows.Graphics.Capture；視窗用 WGC | ZapCast 列出螢幕和視窗 | WASAPI loopback（預設輸出） |
 | macOS 12.3+ | ScreenCaptureKit | ZapCast 列出螢幕和視窗 | ScreenCaptureKit 系統聲音（macOS 13+），不含 ZapCast 自己的聲音 |
 | Linux Wayland | xdg-desktop-portal ScreenCast + PipeWire | 桌面自己的系統對話框 | 預設輸出的 monitor（`@DEFAULT_MONITOR@`，PulseAudio 和 PipeWire 都適用） |
 | Linux X11 | MIT-SHM `GetImage`（RandR 列螢幕） | ZapCast 列出螢幕和視窗 | 同上 |
@@ -33,4 +33,4 @@ Linux 預設看 `WAYLAND_DISPLAY` 選 Wayland，否則用 X11；可以用環境�
 
 - X11 視窗擷取會把蓋在視窗上面的其他視窗一起拍進去（還沒用 Composite）。
 - PipeWire 只收得到可以對應到記憶體的畫面；只給 DMA-BUF 的合成器還不支援。PipeWire 的裁切資訊先忽略。
-- 畫面都先複製到 CPU 再編碼，零拷貝的 GPU 路徑之後再做。
+- Windows 在硬體編碼可用、且 DXGI 沒有把游標畫進畫面時，擷取 texture 可留在 GPU 上轉成 NV12 再編碼。軟體編碼、測試圖樣、`allow_hardware = false`，以及 DXGI 把游標畫進畫面時，仍走 CPU 路徑。

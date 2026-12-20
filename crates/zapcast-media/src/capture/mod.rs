@@ -2,20 +2,22 @@
 //!
 //! | OS | Backend | Picker |
 //! |---|---|---|
-//! | Windows 10 1903+ | Windows.Graphics.Capture (`windows.rs`) | ZapCast lists screens and windows |
+//! | Windows 10 1903+ | DXGI Desktop Duplication for monitors, WGC fallback and windows (`windows.rs`) | ZapCast lists screens and windows |
 //! | macOS 12.3+ | ScreenCaptureKit (`macos.rs`) | ZapCast lists screens and windows |
 //! | Linux, Wayland | xdg-desktop-portal ScreenCast + PipeWire (`linux/portal.rs`) | the desktop's own dialog |
 //! | Linux, X11 | MIT-SHM `GetImage` (`linux/x11.rs`) | ZapCast lists screens and windows |
 //!
 //! Backends hand [`CapturedFrame`]s to the encoder. Non-Windows platforms always
-//! deliver CPU BGRA frames. On Windows, `gpu_frames` asks the WGC backend to keep
-//! D3D11 textures when a hardware encoder can use them.
+//! deliver CPU BGRA frames. On Windows, `gpu_frames` asks DXGI and WGC to keep
+//! D3D11 textures when a hardware encoder can use them. Cursor overlay events
+//! travel beside those frames.
 //! Every OS also offers a moving test pattern for checks without a desktop.
 use crate::{CapturedFrame, VideoFrame};
 use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use zapcast_core::cursor::CursorUpdate;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -49,6 +51,9 @@ pub struct SourceInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureOptions {
     pub cursor: bool,
+    /// When true, DXGI monitor capture leaves the pointer out of the frame and
+    /// emits [`CaptureEvent::Cursor`] instead. Other backends still bake the cursor.
+    pub cursor_overlay: bool,
     pub max_fps: u32,
     /// Request GPU frames when possible. Non-Windows backends ignore this and
     /// always deliver CPU frames. TestPattern always delivers CPU frames.
@@ -58,6 +63,8 @@ pub struct CaptureOptions {
 #[derive(Debug)]
 pub enum CaptureEvent {
     Frame(CapturedFrame),
+    /// Pointer position and shape for the overlay channel. Only DXGI emits this.
+    Cursor(CursorUpdate),
     /// The window was closed, the screen went away, or the user stopped the
     /// share from the OS (§12.4).
     Ended,
@@ -247,12 +254,13 @@ mod tests {
     fn test_pattern_is_always_listed_and_starts() {
         assert!(list_sources().iter().any(|s| s.kind == SourceKind::TestPattern));
         let (tx, rx) = crossbeam_channel::bounded(2);
-        let h = start(&SourceKind::TestPattern, CaptureOptions { cursor: false, max_fps: 30, gpu_frames: false }, tx).unwrap();
+        let h = start(&SourceKind::TestPattern, CaptureOptions { cursor: false, cursor_overlay: false, max_fps: 30, gpu_frames: false }, tx).unwrap();
         match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
             CaptureEvent::Frame(f) => {
                 let f = f.to_cpu().unwrap();
                 assert_eq!((f.width, f.height, f.data.len()), (1280, 720, 1280 * 720 * 4));
             }
+            CaptureEvent::Cursor(_) => panic!("cursor"),
             CaptureEvent::Ended => panic!("ended"),
         }
         drop(h);

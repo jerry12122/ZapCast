@@ -31,6 +31,7 @@ cd ffmpeg
   --disable-avformat --disable-avfilter --disable-avdevice \
   --enable-avcodec --enable-avutil --enable-swscale --enable-swresample \
   --enable-ffnvcodec --enable-nvenc --enable-amf --enable-mediafoundation --enable-d3d11va \
+  --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2 \
   --enable-libopus \
   --enable-decoder=h264,hevc,opus,libopus \
   --enable-encoder=h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_mf,hevc_mf,libopus \

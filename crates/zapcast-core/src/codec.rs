@@ -13,6 +13,30 @@ pub enum Vendor {
     Software,
 }
 
+/// Whether an opened encoder can change bitrate without being reopened.
+///
+/// Only classify an encoder as [`BitrateCapability::Seamless`] when FFmpeg is
+/// known to re-read `AVCodecContext.bit_rate` after `avcodec_open2`. AMF and
+/// Media Foundation copy rate-control settings at open and ignore later writes,
+/// so they must be reopened or ABR bitrate drops never take effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitrateCapability {
+    /// FFmpeg re-reads bitrate / VBV on later frames (NVENC).
+    Seamless,
+    /// Bitrate is applied by reopening the encoder.
+    RequiresReopen,
+}
+
+impl BitrateCapability {
+    /// Short label for logs and diagnostics.
+    pub fn log_label(self) -> &'static str {
+        match self {
+            BitrateCapability::Seamless => "seamless",
+            BitrateCapability::RequiresReopen => "reopen",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderCandidate {
     pub ffmpeg_name: &'static str,
@@ -24,6 +48,21 @@ impl EncoderCandidate {
     pub fn is_hardware(&self) -> bool {
         self.vendor != Vendor::Software
     }
+
+    /// Runtime bitrate-change support for this encoder.
+    ///
+    /// NVENC is the only encoder in the Windows slim FFmpeg build that re-reads
+    /// bitrate after open. AMF (`h264_amf` / `hevc_amf`) and Media Foundation
+    /// (`*_mf`) keep the values from `avcodec_open2`. QSV is not in that build;
+    /// it is classified with the other reopen encoders. Software fallbacks
+    /// (`libx264`, `libopenh264`) also reopen.
+    pub fn bitrate_capability(&self) -> BitrateCapability {
+        match self.vendor {
+            Vendor::Nvidia => BitrateCapability::Seamless,
+            Vendor::Amd | Vendor::Intel | Vendor::MediaFoundation | Vendor::Software => BitrateCapability::RequiresReopen,
+        }
+    }
+
     /// Shown in the publisher stats line.
     pub fn label(&self) -> String {
         let v = match self.vendor {
@@ -85,5 +124,28 @@ mod tests {
         let sw = chain(true, false);
         assert!(sw.iter().all(|e| !e.is_hardware()));
         assert_eq!(sw.len(), 2);
+    }
+
+    #[test]
+    fn bitrate_capability_only_nvenc_is_seamless() {
+        for e in ALL {
+            let cap = e.bitrate_capability();
+            if e.vendor == Vendor::Nvidia {
+                assert_eq!(cap, BitrateCapability::Seamless, "{}", e.ffmpeg_name);
+                assert_eq!(cap.log_label(), "seamless");
+            } else {
+                assert_eq!(cap, BitrateCapability::RequiresReopen, "{}", e.ffmpeg_name);
+                assert_eq!(cap.log_label(), "reopen");
+            }
+        }
+        // AMF and Media Foundation must reopen: FFmpeg does not re-read bit_rate.
+        assert_eq!(
+            ALL.iter().find(|e| e.ffmpeg_name == "h264_amf").unwrap().bitrate_capability(),
+            BitrateCapability::RequiresReopen
+        );
+        assert_eq!(
+            ALL.iter().find(|e| e.ffmpeg_name == "hevc_mf").unwrap().bitrate_capability(),
+            BitrateCapability::RequiresReopen
+        );
     }
 }

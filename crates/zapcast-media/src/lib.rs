@@ -4,7 +4,8 @@
 //!
 //! # Windows D3D11 GPU path
 //!
-//! On Windows, capture can keep D3D11 textures from Windows.Graphics.Capture.
+//! On Windows, capture can keep D3D11 textures from DXGI Desktop Duplication
+//! (full-monitor) or Windows.Graphics.Capture (windows and DXGI fallback).
 //! When a compatible hardware encoder is active, a D3D11 Video Processor converts
 //! BGRA to NV12 (and scales for ABR) on the GPU. The encoder then either:
 //!
@@ -20,9 +21,12 @@
 
 pub mod audio;
 pub mod capture;
+pub mod cursor_shape;
 pub mod decoder;
 #[cfg(windows)]
 pub mod d3d11;
+#[cfg(windows)]
+pub mod dxgi;
 pub mod encoder;
 pub mod gpu_path;
 mod loopback;
@@ -185,6 +189,12 @@ pub fn self_check() -> Result<(), String> {
     }
     if crate::encoder::available_encoders().is_empty() {
         return Err("no video encoder".into());
+    }
+    // Packaged Windows builds ship the slim FFmpeg. Without the D3D11VA hwaccels the
+    // viewer would compile, start, and then silently decode in software.
+    #[cfg(windows)]
+    if !crate::decoder::ffmpeg_has_d3d11va() {
+        return Err("FFmpeg is missing D3D11VA hardware decoding for H.264/HEVC".into());
     }
     Ok(())
 }

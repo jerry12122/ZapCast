@@ -308,7 +308,7 @@ mod tests {
         assert!(list.iter().any(|s| matches!(s.kind, SourceKind::Monitor { .. })), "{list:?}");
         let (tx, rx) = crossbeam_channel::bounded(4);
         let stop = Arc::new(AtomicBool::new(false));
-        X11.start(&SourceKind::Monitor { index: 0 }, CaptureOptions { cursor: true, max_fps: 30, gpu_frames: false }, tx, stop.clone()).unwrap();
+        X11.start(&SourceKind::Monitor { index: 0 }, CaptureOptions { cursor: true, cursor_overlay: false, max_fps: 30, gpu_frames: false }, tx, stop.clone()).unwrap();
         let mut got = 0;
         let t = Instant::now();
         while got < 10 && t.elapsed() < Duration::from_secs(5) {

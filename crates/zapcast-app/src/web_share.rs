@@ -120,11 +120,14 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
     let fps = req.refresh_hz.clamp(30, 60);
     let (ctx, crx) = bounded::<CaptureEvent>(4);
     let want_gpu = req.allow_hardware && !matches!(req.source, SourceKind::TestPattern);
-    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, max_fps: fps, gpu_frames: want_gpu }, ctx)?;
-    let first = match crx.recv_timeout(Duration::from_secs(5)) {
-        Ok(CaptureEvent::Frame(f)) => f,
-        Ok(CaptureEvent::Ended) => anyhow::bail!("{}", t("要投的畫面已經關閉")),
-        Err(_) => anyhow::bail!("{}", t("擷取不到畫面")),
+    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, cursor_overlay: false, max_fps: fps, gpu_frames: want_gpu }, ctx)?;
+    let first = loop {
+        match crx.recv_timeout(Duration::from_secs(5)) {
+            Ok(CaptureEvent::Frame(f)) => break f,
+            Ok(CaptureEvent::Cursor(_)) => {}
+            Ok(CaptureEvent::Ended) => anyhow::bail!("{}", t("要投的畫面已經關閉")),
+            Err(_) => anyhow::bail!("{}", t("擷取不到畫面")),
+        }
     };
     let (w, h) = ((first.width() & !1).max(2), (first.height() & !1).max(2));
     let kbps = zapcast_core::abr::start_kbps(w, h, fps).min(MAX_KBPS);
@@ -165,6 +168,7 @@ fn stream(req: &WebShareRequest, srv: &WatchServer, stop: &AtomicBool, st: &Mute
             Some(f) => f,
             None => match crx.recv_timeout(Duration::from_millis(100)) {
                 Ok(CaptureEvent::Frame(f)) => f,
+                Ok(CaptureEvent::Cursor(_)) => continue,
                 Ok(CaptureEvent::Ended) => break Err(anyhow::anyhow!("{}", t("要投的視窗已經關閉"))),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => match last_frame.clone() {
                     // A still screen sends no frames; resend the last one so new

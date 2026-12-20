@@ -176,7 +176,7 @@ mod tests {
         };
         let (tx, rx) = crossbeam_channel::bounded(4);
         let stop = Arc::new(AtomicBool::new(false));
-        spawn(None, Some(node), CaptureOptions { cursor: false, max_fps: 30, gpu_frames: false }, tx, stop.clone(), Box::new(())).unwrap();
+        spawn(None, Some(node), CaptureOptions { cursor: false, cursor_overlay: false, max_fps: 30, gpu_frames: false }, tx, stop.clone(), Box::new(())).unwrap();
         let mut got = 0;
         let t = Instant::now();
         while got < 10 && t.elapsed() < Duration::from_secs(5) {

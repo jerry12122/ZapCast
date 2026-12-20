@@ -1,10 +1,10 @@
 //! D3D11 helpers for the Windows GPU capture-to-encode path.
 //!
-//! Capture copies each WGC texture into an owned BGRA texture. Encode then uses
-//! the D3D11 Video Processor to convert and scale that texture to NV12. When the
-//! hardware encoder accepts `AV_PIX_FMT_D3D11`, the NV12 texture is submitted
-//! without a CPU round trip. Otherwise NV12 is mapped back (still skipping BGRA
-//! readback and `swscale`).
+//! Capture copies each DXGI or WGC texture into an owned BGRA texture. Encode
+//! then uses the D3D11 Video Processor to convert and scale that texture to NV12.
+//! When the hardware encoder accepts `AV_PIX_FMT_D3D11`, the NV12 texture is
+//! submitted without a CPU round trip. Otherwise NV12 is mapped back (still
+//! skipping BGRA readback and `swscale`).
 
 use crate::{GpuFrame, VideoFrame};
 use ffmpeg_next as ff;
@@ -108,8 +108,8 @@ pub fn adapter_info(device: &ID3D11Device) -> anyhow::Result<AdapterInfo> {
     Ok(AdapterInfo { name, vendor_id: desc.VendorId })
 }
 
-/// Copy a capture texture into an owned GPU frame. Used by WGC today and by any
-/// later DXGI Desktop Duplication backend that hands over an `ID3D11Texture2D`.
+/// Copy a capture texture into an owned GPU frame. Used by DXGI Desktop
+/// Duplication and by Windows.Graphics.Capture.
 pub fn gpu_frame_from_texture(src: &ID3D11Texture2D, width: u32, height: u32, pts_us: u64) -> anyhow::Result<crate::GpuFrame> {
     let device = unsafe { src.GetDevice() }.map_err(|e| anyhow::anyhow!("texture GetDevice: {e}"))?;
     let context = unsafe { device.GetImmediateContext() }.map_err(|e| anyhow::anyhow!("GetImmediateContext: {e}"))?;
@@ -118,7 +118,7 @@ pub fn gpu_frame_from_texture(src: &ID3D11Texture2D, width: u32, height: u32, pt
     Ok(crate::GpuFrame { texture, device, context, width, height, pts_us })
 }
 
-/// Copy a WGC texture into a new DEFAULT BGRA texture owned by the pipeline.
+/// Copy a capture texture into a new DEFAULT BGRA texture owned by the pipeline.
 pub fn copy_bgra_texture(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,

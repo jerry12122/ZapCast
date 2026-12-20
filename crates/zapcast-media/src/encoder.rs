@@ -13,7 +13,7 @@ use crate::{CapturedFrame, GpuPathStatus, VideoFrame};
 use ffmpeg_next as ff;
 use ff::format::Pixel;
 use ff::software::scaling;
-use zapcast_core::codec::{chain, EncoderCandidate, Vendor};
+use zapcast_core::codec::{chain, BitrateCapability, EncoderCandidate, Vendor};
 use zapcast_core::proto::VideoCodec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,17 @@ pub struct EncodedPacket {
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub pts_us: u64,
+}
+
+/// Result of a bitrate change attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitrateChangeResult {
+    /// No change needed (bitrate already at requested value).
+    NoOp,
+    /// Bitrate changed in place; the encoder was not reopened.
+    Seamless,
+    /// Encoder was reopened to apply the new bitrate.
+    Reopened,
 }
 
 pub struct VideoEncoder {
@@ -220,8 +231,14 @@ impl VideoEncoder {
                 Ok(mut me) => {
                     me.skipped = skipped;
                     log::info!(
-                        "encoder: using {} ({}x{} @{} {} kbps); {}",
-                        c.ffmpeg_name, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, me.gpu_status
+                        "encoder: using {} ({}x{} @{} {} kbps); {}; bitrate change: {}",
+                        c.ffmpeg_name,
+                        cfg.width,
+                        cfg.height,
+                        cfg.fps,
+                        cfg.bitrate_kbps,
+                        me.gpu_status,
+                        c.bitrate_capability().log_label()
                     );
                     return Ok(me);
                 }
@@ -397,22 +414,53 @@ impl VideoEncoder {
         self.force_key = true;
     }
 
-    /// Change bitrate. NVENC changes it in place; other encoders are reopened (§12.10).
-    /// GPU hardware-frame encoders keep their D3D11 frames context across the change.
-    pub fn set_bitrate(&mut self, kbps: u32) -> anyhow::Result<()> {
+    /// Change bitrate for the next frames (§12.10).
+    ///
+    /// NVENC re-reads `AVCodecContext.bit_rate` (and the matching VBV fields) on
+    /// later frames, so the live context is updated in place. AMF and Media
+    /// Foundation copy the rate-control settings at `avcodec_open2` and ignore
+    /// later writes, so those encoders — and the software fallbacks — are
+    /// reopened. GPU hardware-frame encoders keep their D3D11 frames context
+    /// across that reopen.
+    pub fn set_bitrate(&mut self, kbps: u32) -> anyhow::Result<BitrateChangeResult> {
         if kbps == self.cfg.bitrate_kbps {
-            return Ok(());
+            return Ok(BitrateChangeResult::NoOp);
         }
+        let old_kbps = self.cfg.bitrate_kbps;
         self.cfg.bitrate_kbps = kbps;
-        if self.candidate.vendor == Vendor::Nvidia {
-            unsafe {
-                let p = self.enc.as_mut_ptr();
-                (*p).bit_rate = kbps as i64 * 1000;
-                (*p).rc_max_rate = kbps as i64 * 1000;
-                (*p).rc_buffer_size = (kbps as i64 * 1000 / self.cfg.fps.max(1) as i64) as i32;
+        match self.candidate.bitrate_capability() {
+            BitrateCapability::Seamless => {
+                self.apply_bitrate_inplace(kbps);
+                log::info!(
+                    "encoder: {} seamless bitrate change {} → {} kbps",
+                    self.candidate.ffmpeg_name,
+                    old_kbps,
+                    kbps
+                );
+                Ok(BitrateChangeResult::Seamless)
             }
-            return Ok(());
+            BitrateCapability::RequiresReopen => self.reopen_for_bitrate(old_kbps, kbps),
         }
+    }
+
+    /// Apply bitrate, max rate, and one-frame VBV on the live context.
+    fn apply_bitrate_inplace(&mut self, kbps: u32) {
+        unsafe {
+            let p = self.enc.as_mut_ptr();
+            (*p).bit_rate = kbps as i64 * 1000;
+            (*p).rc_max_rate = kbps as i64 * 1000;
+            (*p).rc_buffer_size = (kbps as i64 * 1000 / self.cfg.fps.max(1) as i64) as i32;
+        }
+    }
+
+    fn reopen_for_bitrate(&mut self, old_kbps: u32, new_kbps: u32) -> anyhow::Result<BitrateChangeResult> {
+        log::info!(
+            "encoder: {} reopening for bitrate change {} → {} kbps ({})",
+            self.candidate.ffmpeg_name,
+            old_kbps,
+            new_kbps,
+            self.candidate.bitrate_capability().log_label()
+        );
         let hw_refs = {
             #[cfg(windows)]
             {
@@ -426,7 +474,17 @@ impl VideoEncoder {
         let (enc, _) = open_one_with_hw(&self.candidate, &self.cfg, self.browser, hw_refs).map_err(anyhow::Error::msg)?;
         self.enc = enc;
         self.force_key = true;
-        Ok(())
+        Ok(BitrateChangeResult::Reopened)
+    }
+
+    /// Whether this encoder applies ABR bitrate steps without reopening.
+    pub fn supports_seamless_bitrate(&self) -> bool {
+        self.candidate.bitrate_capability() == BitrateCapability::Seamless
+    }
+
+    /// Bitrate-change classification for logs and diagnostics.
+    pub fn bitrate_capability(&self) -> BitrateCapability {
+        self.candidate.bitrate_capability()
     }
 
     pub fn encode(&mut self, f: &VideoFrame) -> anyhow::Result<Vec<EncodedPacket>> {
@@ -461,10 +519,34 @@ impl VideoEncoder {
     /// Encode a captured frame on the GPU path when possible, otherwise CPU.
     pub fn encode_captured(&mut self, frame: CapturedFrame) -> anyhow::Result<Vec<EncodedPacket>> {
         match frame {
-            CapturedFrame::Cpu(f) => self.encode(&f),
+            CapturedFrame::Cpu(f) => {
+                #[cfg(windows)]
+                if self.gpu.is_some() || self.pix == Pixel::D3D11 {
+                    self.fallback_to_cpu_encode()?;
+                }
+                self.encode(&f)
+            }
             #[cfg(windows)]
             CapturedFrame::Gpu(f) => self.encode_gpu_frame(f),
         }
+    }
+
+    /// A CPU frame arrived after the encoder opened for GPU frames. Reopen on
+    /// the NV12 path so a DXGI/WGC copy fallback can keep encoding.
+    #[cfg(windows)]
+    fn fallback_to_cpu_encode(&mut self) -> anyhow::Result<()> {
+        log::warn!("encoder: CPU frame on the GPU path; falling back to CPU encode");
+        self.gpu = None;
+        self.gpu_status = GpuPathStatus::Fallback("CPU frame after GPU capture".into());
+        if self.pix == Pixel::D3D11 {
+            self.pix = Pixel::NV12;
+            let (enc, _) = open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
+            self.enc = enc;
+            self.scaler = scaling::Context::get(Pixel::BGRA, self.cfg.src_width, self.cfg.src_height, Pixel::NV12, self.cfg.width, self.cfg.height, scaling::Flags::FAST_BILINEAR)?;
+            self.dst = new_frame(Pixel::NV12, self.cfg.width, self.cfg.height);
+            self.force_key = true;
+        }
+        Ok(())
     }
 
     #[cfg(windows)]

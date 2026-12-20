@@ -29,6 +29,14 @@ pub struct Out {
     pub clear_airplay_pairing: bool,
     /// Open the first-run checklist of software to install.
     pub open_setup: bool,
+    /// The Windows logon auto-start toggle changed.
+    pub autostart: bool,
+    /// Quit even when the receiver is set to stay resident.
+    pub quit_app: bool,
+    /// Write a diagnostic zip of logs, adapters and encoders.
+    pub export_diagnostics: bool,
+    /// Open the folder that holds zapcast.log.
+    pub open_log_folder: bool,
 }
 
 pub const TABS: usize = 5;
@@ -112,6 +120,16 @@ fn general(ui: &mut Ui, s: &mut Settings, out: &mut Out) {
                 out.open_setup = true;
             }
         });
+        g.row(t("匯出診斷資訊"), t("診斷壓縮檔含目前與上次的記錄、版本、網卡與編碼器，PIN、配對金鑰和網頁代碼會先拿掉。回報問題時附上即可。"), |ui| {
+            if theme::ghost_button(ui, None, t("匯出診斷資訊")).clicked() {
+                out.export_diagnostics = true;
+            }
+        });
+        g.row(t("開啟記錄檔資料夾"), t("記錄檔在 ZapCast 的設定資料夾裡"), |ui| {
+            if theme::ghost_button(ui, None, t("開啟記錄檔資料夾")).clicked() {
+                out.open_log_folder = true;
+            }
+        });
     });
 }
 
@@ -147,6 +165,12 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
                 }
             });
         }
+        g.row(t("使用顯示卡硬體解碼"), t("Windows 用 D3D11VA 解 H.264 / HEVC，高解析度時比較省 CPU。畫面有問題可以關掉"), |ui| {
+            if theme::toggle(ui, &mut s.allow_hardware_decoding).changed() {
+                out.restart = true;
+                out.changed = true;
+            }
+        });
     });
     theme::group(ui, "AirPlay", |g| {
         g.row(t("接收 AirPlay"), t("讓 iPhone、iPad、Mac 投影到這台"), |ui| {
@@ -178,6 +202,28 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
     });
     theme::group(ui, t("顯示"), |g| {
         g.row(t("待機時保持螢幕開啟"), t("接收端待機時不讓螢幕關閉或進入睡眠"), |ui| out.changed |= theme::toggle(ui, &mut s.keep_awake_standby).changed());
+    });
+    theme::group(ui, t("常駐"), |g| {
+        g.row(t("關閉視窗時保持接收"), t("接收模式關掉視窗會改成最小化，投影不會中斷"), |ui| {
+            out.changed |= theme::toggle(ui, &mut s.keep_receiver_resident).changed();
+        });
+        g.row(t("啟動後先最小化"), t("上次是接收模式時，打開後先縮到工作列"), |ui| {
+            out.changed |= theme::toggle(ui, &mut s.receiver_start_minimized).changed();
+        });
+        #[cfg(windows)]
+        g.row(t("開機時自動啟動"), t("登入 Windows 後自動打開 ZapCast"), |ui| {
+            if theme::toggle(ui, &mut s.receiver_autostart).changed() {
+                out.autostart = true;
+                out.changed = true;
+            }
+        });
+        if s.keep_receiver_resident {
+            g.row(t("結束 ZapCast"), t("常駐時從這裡結束，接收才會停"), |ui| {
+                if theme::ghost_button(ui, None, t("結束")).clicked() {
+                    out.quit_app = true;
+                }
+            });
+        }
     });
 }
 

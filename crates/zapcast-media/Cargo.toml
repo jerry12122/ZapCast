@@ -18,12 +18,15 @@ zapcast-net.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.4"
-# Same major as windows-capture 1.5.0 so COM types unify across the two crates.
-windows = { version = "0.61.3", features = [
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
+# Pin to the same 0.61.3 that windows-capture 1.5.0 uses so COM types unify.
+windows = { version = "=0.61.3", features = [
+    "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
