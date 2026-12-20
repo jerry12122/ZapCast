@@ -2,6 +2,7 @@
 //! v6 screens in `views` and `settings_page`.
 use crate::i18n::{t, tf};
 use crate::monitors;
+use crate::present::{self, TextureAction};
 use crate::publisher::{CastRequest, CastSession, PubState};
 use crate::settings::{Mode, Settings};
 use crate::theme::{self, pal};
@@ -62,6 +63,10 @@ pub struct ZapApp {
     cursor_shape_id: u64,
     shown_cursor_seq: u64,
     fullscreen: bool,
+    /// When we last asked the OS to change fullscreen. The viewport flag can lag.
+    fullscreen_requested_at: Option<Instant>,
+    /// Video is filling the window; the glow clear colour should stay black.
+    video_fill: bool,
     // Shared
     show_settings: bool,
     settings_tab: usize,
@@ -81,6 +86,19 @@ pub struct ZapApp {
     allow_exit: bool,
     start_minimized: bool,
     last_geom_save: Instant,
+}
+
+/// True only for the first press, not OS key-repeat.
+fn fresh_key(ctx: &egui::Context, key: egui::Key) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key: pressed_key, pressed: true, repeat, .. }
+                    if *pressed_key == key && present::fresh_key_press(true, *repeat)
+            )
+        })
+    })
 }
 
 fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8], mipmap: bool) -> egui::TextureHandle {
@@ -156,6 +174,8 @@ impl ZapApp {
             cursor_shape_id: 0,
             shown_cursor_seq: 0,
             fullscreen: false,
+            fullscreen_requested_at: None,
+            video_fill: false,
             show_settings: false,
             settings_tab: 0,
             pending_restart: false,
@@ -591,6 +611,7 @@ impl ZapApp {
 
     fn viewer_ui(&mut self, ctx: &egui::Context) {
         let p = pal(ctx);
+        self.video_fill = false;
         let Some(v) = &self.viewer else {
             let mut out = views::StandbyOut::default();
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.bg)).show(ctx, |ui| {
@@ -613,6 +634,7 @@ impl ZapApp {
             if out.retry {
                 self.start_viewer();
             }
+            ctx.request_repaint_after(Duration::from_millis(250));
             return;
         };
         let shared = v.shared.clone();
@@ -626,18 +648,28 @@ impl ZapApp {
             self.notice = Some(n);
         }
         // Upload a new frame.
+        let mut new_picture = false;
         if g.frame_seq != self.shown_seq {
             self.shown_seq = g.frame_seq;
             if let Some(f) = &g.frame {
                 if f.data.len() == (f.width as usize) * (f.height as usize) * 4 {
                     let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.data);
                     let size = [f.width as usize, f.height as usize];
-                    match &mut self.texture {
-                        // Phone rotate and camera flip change the picture size. Replace the
-                        // texture in the same UI frame so the old image is not drawn stretched.
-                        Some(t) if t.size() == size => t.set(img, egui::TextureOptions::LINEAR),
-                        _ => self.texture = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR)),
+                    // Phone rotate and camera flip change the picture size. Replace the
+                    // texture in the same UI frame so the old image is not drawn stretched.
+                    // Same-size frames must not call load_texture: rebuilding every frame
+                    // flashes the whole cast view on some Windows OpenGL drivers.
+                    match present::texture_action(self.texture.as_ref().map(|t| t.size()), size) {
+                        TextureAction::Update => {
+                            if let Some(t) = &mut self.texture {
+                                t.set(img, egui::TextureOptions::LINEAR);
+                            }
+                        }
+                        TextureAction::Rebuild => {
+                            self.texture = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR));
+                        }
                     }
+                    new_picture = true;
                 }
             }
         }
@@ -692,6 +724,7 @@ impl ZapApp {
 
         let mut standby_out = views::StandbyOut::default();
         let mut play_out = views::PlayingOut::default();
+        self.video_fill = has_video;
         let bg = if has_video { egui::Color32::BLACK } else { p.bg };
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ctx, |ui| {
             let rect = ui.max_rect();
@@ -786,19 +819,40 @@ impl ZapApp {
                 }
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.fullscreen {
+        if fresh_key(ctx, egui::Key::Escape) && self.fullscreen {
             self.set_fullscreen(ctx, false);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+        if fresh_key(ctx, egui::Key::F11) {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
-        // The decode thread updates the frame slot; poll at display rate.
-        ctx.request_repaint();
+        // Poll for the next decoded picture without spinning the Windows swap chain.
+        let live = casting || matches!(display, DisplayState::Casting);
+        let delay = present::viewer_repaint_delay(new_picture, live);
+        if delay.is_zero() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        let Some(on) = present::fullscreen_command(self.fullscreen, on) else {
+            return;
+        };
         self.fullscreen = on;
+        self.fullscreen_requested_at = Some(Instant::now());
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    /// If the OS left fullscreen on its own, put the title bar back. Do not
+    /// re-send Fullscreen every frame while the viewport flag is catching up.
+    fn sync_fullscreen(&mut self, ctx: &egui::Context) {
+        let viewport = ctx.input(|i| i.viewport().fullscreen);
+        let age = self.fullscreen_requested_at.map(|t| t.elapsed());
+        if let Some(on) = present::follow_os_fullscreen(self.fullscreen, viewport, age) {
+            self.fullscreen = on;
+            self.fullscreen_requested_at = None;
+        }
     }
 
     // ---------- Settings ----------
@@ -1047,10 +1101,23 @@ impl ZapApp {
 }
 
 impl eframe::App for ZapApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // eframe's default clear is translucent dark grey. On Windows that can
+        // flash through an OpenGL window between frames. Use an opaque fill.
+        if self.video_fill {
+            egui::Color32::BLACK.to_normalized_gamma_f32()
+        } else if visuals.dark_mode {
+            theme::DARK.bg.to_normalized_gamma_f32()
+        } else {
+            theme::LIGHT.bg.to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_startup_window(ctx);
         self.handle_close(ctx);
         self.persist_geom(ctx, false);
+        self.sync_fullscreen(ctx);
         if !self.fullscreen {
             let bar = views::TitleBar {
                 logo: &self.logo,
@@ -1089,15 +1156,18 @@ impl eframe::App for ZapApp {
         }
         self.poll_prerequisites();
         if self.show_settings && !self.fullscreen {
+            self.video_fill = false;
             self.settings_ui(ctx);
             return;
         }
         if self.setup_visible() && !self.fullscreen {
+            self.video_fill = false;
             self.setup_ui(ctx);
             return;
         }
         match self.settings.mode {
             Mode::Publisher => {
+                self.video_fill = false;
                 self.publisher_ui(ctx);
                 ctx.request_repaint_after(Duration::from_millis(500));
             }

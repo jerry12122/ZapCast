@@ -7,6 +7,7 @@ pub mod instance;
 pub mod logs;
 pub mod monitors;
 pub mod power;
+pub mod present;
 pub mod publisher;
 pub mod settings;
 pub mod settings_page;

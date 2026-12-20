@@ -1032,6 +1032,7 @@ impl Inner {
         let (mut frames, mut bytes) = (0u32, 0usize);
         let mut tick = Instant::now();
         let mut waiting_key = false;
+        let mut last_pts = None;
         loop {
             if let Ok(cmd) = rx.try_recv() {
                 match cmd {
@@ -1068,8 +1069,10 @@ impl Inner {
                                 s.stats.decoder_mode = dec.mode.short_name().to_string();
                                 s.stats.decoder_hw_skip = dec.hw_skip_reason.clone();
                             }
-                            if let Some(mut p) = pics.into_iter().last() {
-                                p.pts_us = pts_us;
+                            if let Some(mut p) = crate::present::newest_in_order(pics, |pic| pic.pts_us, &mut last_pts) {
+                                // Keep the decoder presentation time for ordering; arrival time is only for A/V sync.
+                                let arrival = pts_us;
+                                p.pts_us = arrival;
                                 if let Some(pl) = &player {
                                     pl.video_shown(p.pts_us);
                                 }
@@ -1097,7 +1100,7 @@ impl Inner {
                     }
                 }
                 Ok(IngestEvent::Closed) => {
-                    if let Some(mut p) = dec.flush().into_iter().last() {
+                    if let Some(mut p) = crate::present::newest_in_order(dec.flush(), |pic| pic.pts_us, &mut last_pts) {
                         p.pts_us = now_us();
                         let mut s = self.shared.lock().unwrap();
                         s.frame = Some(p);
@@ -1322,6 +1325,7 @@ fn spawn_media_threads(
                     allow_reorder: false,
                 };
                 let mut dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
+                let mut last_pts = None;
                 // Report initial decoder mode.
                 if let Some(d) = &dec {
                     let mut s = shared.lock().unwrap();
@@ -1335,6 +1339,7 @@ fn spawn_media_threads(
                     let want = *codec_now.lock().unwrap();
                     if want != cur || dec.is_none() {
                         cur = want;
+                        last_pts = None;
                         dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
                         // Report decoder mode change.
                         if let Some(d) = &dec {
@@ -1356,7 +1361,7 @@ fn spawn_media_threads(
                             if f.keyframe && !pics.is_empty() {
                                 gate.lock().unwrap().on_keyframe();
                             }
-                            if let Some(p) = pics.into_iter().last() {
+                            if let Some(p) = crate::present::newest_in_order(pics, |pic| pic.pts_us, &mut last_pts) {
                                 let lat = clock
                                     .lock()
                                     .unwrap()
