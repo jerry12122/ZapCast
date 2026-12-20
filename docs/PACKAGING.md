@@ -43,7 +43,8 @@ avcodec 91 MB, avfilter 31 MB, avformat 19 MB, swscale 12.7 MB, avdevice 4.8 MB.
   - optional UxPlay component (see section 4).
 - Also publish a portable zip for people who don't want an installer.
 - Updates: check GitHub Releases on start and offer a download link (no silent
-  auto-update in the first version).
+  auto-update in the first version). Planned auto-update: see
+  [plan/auto-update.md](plan/auto-update.md).
 
 ## 3. Code signing
 
