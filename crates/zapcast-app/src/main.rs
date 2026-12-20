@@ -59,6 +59,8 @@ fn main() -> eframe::Result {
         vsync: !settings.allow_tearing,
         persist_window: false,
         centered: settings.window.is_none(),
+        multisampling: 0,
+        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         ..Default::default()
     };
     eframe::run_native("ZapCast", options, Box::new(move |cc| Ok(Box::new(zapcast_app::ui::ZapApp::new(cc, settings)))))
@@ -72,7 +74,8 @@ fn viewport(geom: zapcast_app::window_geom::WindowGeom, start_minimized: bool) -
         .with_inner_size([geom.w, geom.h])
         .with_min_inner_size([MIN_W, MIN_H])
         .with_position([geom.x, geom.y])
-        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/zapcast-256.png")).unwrap_or_default());
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/zapcast-256.png")).unwrap_or_default())
+        .with_transparent(false);
     if start_minimized {
         // eframe 0.33 has no with_minimized; hide until the first frame sends Minimized(true).
         vp = vp.with_visible(false);

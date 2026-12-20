@@ -39,8 +39,9 @@ pub fn page(ui: &mut Ui, env: &Env) -> Out {
     ui.add_space(4.0);
     ui.add(egui::Label::new(egui::RichText::new(t("ZapCast 先檢查這台電腦需要的軟體。缺的可以之後再裝，裝好後這裡會自己更新，不用重開 ZapCast。")).size(14.0).color(p.muted)).wrap());
     ui.add_space(10.0);
-    let footer_h = 64.0;
-    egui::ScrollArea::vertical().id_salt("setup").max_height(ui.available_height() - footer_h).auto_shrink([false, true]).show(ui, |ui| {
+    let footer_h = 72.0;
+    let scroll_h = (ui.available_height() - footer_h).max(0.0);
+    egui::ScrollArea::vertical().id_salt("setup").max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width() - 4.0);
         theme::group(ui, "", |g| {
             let ffmpeg_desc = if cfg!(windows) { t("畫面和聲音的編碼解碼，已經包含在 ZapCast 裡") } else { t("畫面和聲音的編碼解碼，這台電腦已經裝好") };
@@ -87,7 +88,9 @@ pub fn page(ui: &mut Ui, env: &Env) -> Out {
     });
     ui.add_space(12.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if theme::primary_button(ui, t("開始使用"), true, None, 160.0).clicked() {
+        let start_label = t("開始使用");
+        let start_w = ui.painter().layout_no_wrap(start_label.to_string(), theme::bold(16.0), p.text).size().x + 48.0;
+        if theme::primary_button(ui, start_label, true, None, start_w.max(160.0)).clicked() {
             out.done = true;
         }
         if env.airplay_enabled && env.uxplay.is_none() {
