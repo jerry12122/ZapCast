@@ -16,3 +16,4 @@ hex = "0.4"
 chacha20poly1305 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
+minisign-verify = "0.2"
