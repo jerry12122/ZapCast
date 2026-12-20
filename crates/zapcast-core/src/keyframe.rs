@@ -9,6 +9,8 @@ pub const MIN_INTERVAL_MS: u64 = 1_000;
 pub struct KeyframeGate {
     broken_since: Option<u64>,
     last_request: Option<u64>,
+    /// Next poll should fire even if the picture has not been broken for 500 ms.
+    immediate: bool,
 }
 
 impl KeyframeGate {
@@ -20,6 +22,14 @@ impl KeyframeGate {
     /// A keyframe arrived and decoded: the picture is clean again.
     pub fn on_keyframe(&mut self) {
         self.broken_since = None;
+        self.immediate = false;
+    }
+
+    /// Ask on the next poll, without waiting for the 500 ms broken-picture window.
+    /// Used when the decoder falls back from hardware to software and needs a fresh keyframe.
+    pub fn request_now(&mut self, now_ms: u64) {
+        self.on_damage(now_ms);
+        self.immediate = true;
     }
 
     /// Returns true when a request should be sent now.
@@ -33,7 +43,8 @@ impl KeyframeGate {
                 return false;
             }
         }
-        if keyframe_lost || now_ms.saturating_sub(since) >= BROKEN_THRESHOLD_MS {
+        if self.immediate || keyframe_lost || now_ms.saturating_sub(since) >= BROKEN_THRESHOLD_MS {
+            self.immediate = false;
             self.last_request = Some(now_ms);
             return true;
         }
@@ -64,5 +75,15 @@ mod tests {
         let mut g = KeyframeGate::default();
         assert!(g.poll(10, true));
         assert!(!g.poll(20, true));
+    }
+
+    #[test]
+    fn request_now_skips_the_broken_picture_wait() {
+        let mut g = KeyframeGate::default();
+        g.request_now(100);
+        assert!(g.poll(100, false));
+        assert!(!g.poll(200, false));
+        g.on_keyframe();
+        assert!(!g.poll(300, false));
     }
 }

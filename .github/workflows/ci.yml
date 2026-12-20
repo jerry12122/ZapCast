@@ -60,6 +60,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq mingw-w64 nasm pkg-config autoconf automake libtool
           OUT=$PWD/ffmpeg-slim ci/build-ffmpeg-win.sh
+      - name: Confirm D3D11VA hwaccels
+        run: ci/check-ffmpeg-d3d11va.sh ffmpeg-slim
       - uses: actions/upload-artifact@v4
         with:
           name: ffmpeg-slim-win64

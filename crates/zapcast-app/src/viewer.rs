@@ -563,6 +563,13 @@ impl Inner {
                     let Some(d) = dec.as_mut() else { continue };
                     match d.decode(&f.data, f.pts_us) {
                         Ok(pics) => {
+                            if d.take_need_keyframe() {
+                                // Hardware decode failed mid-stream and we switched to software.
+                                gate.lock().unwrap().request_now(now_us() / 1000);
+                                let mut s = shared.lock().unwrap();
+                                s.stats.decoder_mode = d.mode.short_name().to_string();
+                                s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
+                            }
                             if f.keyframe && !pics.is_empty() {
                                 gate.lock().unwrap().on_keyframe();
                             }
@@ -825,6 +832,13 @@ impl Inner {
                     waiting_key = false;
                     match dec.decode(&data, pts_us) {
                         Ok(pics) => {
+                            if dec.take_need_keyframe() {
+                                waiting_key = true;
+                                cast.ingest.request_keyframe();
+                                let mut s = self.shared.lock().unwrap();
+                                s.stats.decoder_mode = dec.mode.short_name().to_string();
+                                s.stats.decoder_hw_skip = dec.hw_skip_reason.clone();
+                            }
                             if let Some(p) = pics.into_iter().last() {
                                 if let Some(pl) = &player {
                                     pl.video_shown(p.pts_us);
