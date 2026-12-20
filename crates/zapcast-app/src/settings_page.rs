@@ -33,6 +33,10 @@ pub struct Out {
     pub autostart: bool,
     /// Quit even when the receiver is set to stay resident.
     pub quit_app: bool,
+    /// Write a diagnostic zip of logs, adapters and encoders.
+    pub export_diagnostics: bool,
+    /// Open the folder that holds zapcast.log.
+    pub open_log_folder: bool,
 }
 
 pub const TABS: usize = 5;
@@ -114,6 +118,16 @@ fn general(ui: &mut Ui, s: &mut Settings, out: &mut Out) {
         g.row(t("前置軟體"), t("檢查 FFmpeg、UxPlay 這些可能要另外裝的軟體"), |ui| {
             if theme::ghost_button(ui, None, t("打開")).clicked() {
                 out.open_setup = true;
+            }
+        });
+        g.row(t("匯出診斷資訊"), t("診斷壓縮檔含目前與上次的記錄、版本、網卡與編碼器，PIN、配對金鑰和網頁代碼會先拿掉。回報問題時附上即可。"), |ui| {
+            if theme::ghost_button(ui, None, t("匯出診斷資訊")).clicked() {
+                out.export_diagnostics = true;
+            }
+        });
+        g.row(t("開啟記錄檔資料夾"), t("記錄檔在 ZapCast 的設定資料夾裡"), |ui| {
+            if theme::ghost_button(ui, None, t("開啟記錄檔資料夾")).clicked() {
+                out.open_log_folder = true;
             }
         });
     });

@@ -35,4 +35,4 @@
 
 - 不同顯示卡上「編碼器」顯示的是哪個，以及跳過的原因。
 - 統計 overlay（設定裡打開）的延遲、fps、丟包。
-- 記錄檔在 `%APPDATA%\ZapCast\zapcast.log`，回報問題時附上最方便。
+- 記錄檔在 `%APPDATA%\ZapCast\zapcast.log`（上次執行在 `zapcast.prev.log`）。設定 → 一般 →「匯出診斷資訊」會打包記錄、版本、網卡與編碼器，並拿掉 PIN 與配對金鑰；回報問題時附上這個 zip 最方便。

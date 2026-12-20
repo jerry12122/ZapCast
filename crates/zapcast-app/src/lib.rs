@@ -1,8 +1,10 @@
 //! ZapCast app library: settings, the Publisher and Viewer engines, and the UI.
 pub mod autostart;
+pub mod diagnostics;
 pub mod i18n;
 pub mod icons;
 pub mod instance;
+pub mod logs;
 pub mod monitors;
 pub mod power;
 pub mod publisher;
