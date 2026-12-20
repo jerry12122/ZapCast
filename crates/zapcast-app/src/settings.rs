@@ -1,4 +1,5 @@
 //! Persistent settings (§2.1, §12.1, §12.13).
+use crate::window_geom::WindowGeom;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use zapcast_core::nic::NicChoice;
@@ -31,6 +32,8 @@ pub struct Settings {
     /// "zh-TW", "en" or "zh-CN"; None follows the system language.
     pub language: Option<String>,
     pub allow_hardware_encoding: bool,
+    /// Enable hardware video decoding (D3D11VA on Windows).
+    pub allow_hardware_decoding: bool,
     pub airplay_enabled: bool,
     pub uxplay_path: Option<PathBuf>,
     /// Viewer side: publishers that paired with our PIN.
@@ -39,6 +42,22 @@ pub struct Settings {
     pub paired_viewers: TrustStore,
     /// Shown once before the first whole-screen cast (§12.9).
     pub screen_notice_seen: bool,
+    /// Viewer: let phones and browsers cast in over WebRTC (default off).
+    pub web_receive_enabled: bool,
+    /// "light" or "dark"; None follows the system.
+    pub appearance: Option<String>,
+    /// The first-run checklist was closed with "start using"; it then only opens from settings.
+    pub setup_seen: bool,
+    /// Viewer: closing the window minimizes it and keeps receiving.
+    pub keep_receiver_resident: bool,
+    /// If the last mode was Viewer, start minimized. Ignored until the first-run checklist is done.
+    pub receiver_start_minimized: bool,
+    /// Windows: launch ZapCast at logon.
+    pub receiver_autostart: bool,
+    /// Last outer position and inner size; validated against monitors on start.
+    pub window: Option<WindowGeom>,
+    /// The one-time hint after the first close-to-minimize has been shown.
+    pub resident_close_hint_seen: bool,
 }
 
 impl Default for Settings {
@@ -59,11 +78,20 @@ impl Default for Settings {
             show_stats: false,
             language: None,
             allow_hardware_encoding: true,
+            allow_hardware_decoding: true,
             airplay_enabled: true,
             uxplay_path: None,
             trusted_publishers: TrustStore::default(),
             paired_viewers: TrustStore::default(),
             screen_notice_seen: false,
+            web_receive_enabled: false,
+            appearance: None,
+            setup_seen: false,
+            keep_receiver_resident: false,
+            receiver_start_minimized: false,
+            receiver_autostart: false,
+            window: None,
+            resident_close_hint_seen: false,
         }
     }
 }
@@ -100,6 +128,11 @@ impl Settings {
     pub fn effective_fixed_pin(&self) -> Option<String> {
         (self.pin_mode == PinMode::Fixed && zapcast_core::pairing::is_valid_pin(&self.fixed_pin)).then(|| self.fixed_pin.clone())
     }
+
+    /// Start minimized only after the first-run checklist, and only in Viewer mode.
+    pub fn start_receiver_minimized(&self) -> bool {
+        self.setup_seen && self.mode == Mode::Viewer && self.receiver_start_minimized
+    }
 }
 
 #[cfg(test)]
@@ -116,5 +149,66 @@ mod tests {
         assert!(partial.keep_awake_standby);
         assert!(!partial.confirm_required);
         assert_eq!(partial.pin_mode, PinMode::Off);
+        // People upgrading from a version without the checklist see it once.
+        assert!(!partial.setup_seen);
+        assert!(!partial.keep_receiver_resident);
+        assert!(!partial.receiver_start_minimized);
+        assert!(!partial.receiver_autostart);
+        assert!(partial.window.is_none());
+        assert!(!partial.resident_close_hint_seen);
+        assert!(!partial.screen_notice_seen);
+    }
+
+    #[test]
+    fn last_mode_and_window_roundtrip() {
+        let s = Settings {
+            mode: Mode::Viewer,
+            keep_receiver_resident: true,
+            receiver_start_minimized: true,
+            screen_notice_seen: true,
+            setup_seen: true,
+            window: Some(crate::window_geom::WindowGeom::new(40.0, 50.0, 960.0, 600.0)),
+            ..Settings::default()
+        };
+        let j = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.mode, Mode::Viewer);
+        assert!(back.keep_receiver_resident);
+        assert!(back.receiver_start_minimized);
+        assert!(back.screen_notice_seen);
+        assert_eq!(back.window, s.window);
+    }
+
+    #[test]
+    fn old_settings_json_without_new_fields_still_loads() {
+        let s = Settings { device_name: "客廳 ZapCast".into(), mode: Mode::Viewer, confirm_required: true, screen_notice_seen: true, setup_seen: true, web_receive_enabled: true, appearance: Some("dark".into()), ..Settings::default() };
+        let mut v = serde_json::to_value(&s).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        for k in ["keep_receiver_resident", "receiver_start_minimized", "receiver_autostart", "window", "resident_close_hint_seen"] {
+            obj.remove(k);
+        }
+        let loaded: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(loaded.device_name, "客廳 ZapCast");
+        assert_eq!(loaded.mode, Mode::Viewer);
+        assert!(loaded.confirm_required);
+        assert!(loaded.screen_notice_seen);
+        assert!(loaded.setup_seen);
+        assert!(loaded.web_receive_enabled);
+        assert_eq!(loaded.appearance.as_deref(), Some("dark"));
+        assert!(!loaded.keep_receiver_resident);
+        assert!(!loaded.receiver_start_minimized);
+        assert!(!loaded.receiver_autostart);
+        assert!(loaded.window.is_none());
+        assert!(!loaded.resident_close_hint_seen);
+    }
+
+    #[test]
+    fn start_minimized_waits_for_the_first_run_checklist() {
+        let mut s = Settings { mode: Mode::Viewer, receiver_start_minimized: true, setup_seen: false, ..Settings::default() };
+        assert!(!s.start_receiver_minimized());
+        s.setup_seen = true;
+        assert!(s.start_receiver_minimized());
+        s.mode = Mode::Publisher;
+        assert!(!s.start_receiver_minimized());
     }
 }

@@ -1,0 +1,46 @@
+//! The browser pages, built into the program.
+pub const WATCH_HTML: &str = include_str!("../web/watch.html");
+pub const SEND_HTML: &str = include_str!("../web/send.html");
+pub const GUIDE_HTML: &str = include_str!("../web/guide.html");
+
+/// Escape text for HTML element content and attribute values.
+pub fn escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// Fill `{{key}}` placeholders; values are escaped.
+pub fn render(tpl: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = tpl.to_string();
+    for (k, v) in vars {
+        out = out.replace(&format!("{{{{{k}}}}}"), &escape(v));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_escapes() {
+        assert_eq!(render("<b>{{name}}</b>", &[("name", "<Tom & \"Ann\">")]), "<b>&lt;Tom &amp; &quot;Ann&quot;&gt;</b>");
+    }
+
+    #[test]
+    fn pages_have_placeholders() {
+        assert!(WATCH_HTML.contains("{{name}}"));
+        assert!(SEND_HTML.contains("{{name}}"));
+        assert!(GUIDE_HTML.contains("{{https}}"));
+    }
+}

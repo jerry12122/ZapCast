@@ -5,16 +5,24 @@ use std::collections::BTreeMap;
 pub const MAGIC: u16 = 0x5A43; // "ZC"
 pub const WIRE_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 32;
-/// Payload bytes per UDP packet; keeps packets under a 1500-byte Ethernet MTU with room for IP/UDP and VPN overhead.
+/// AEAD tag length (ChaCha20-Poly1305).
+pub const AEAD_TAG_LEN: usize = 16;
+/// Payload bytes per UDP packet for unencrypted streams; keeps packets under a 1500-byte Ethernet MTU with room for IP/UDP and VPN overhead.
 pub const MAX_PAYLOAD: usize = 1200;
+/// Payload bytes per UDP packet for encrypted streams; accounts for the 16-byte AEAD tag.
+pub const MAX_PAYLOAD_ENCRYPTED: usize = MAX_PAYLOAD - AEAD_TAG_LEN;
 
 pub const FLAG_KEYFRAME: u8 = 1;
+/// Set on packets whose payload is ChaCha20-Poly1305 ciphertext || tag.
+pub const FLAG_ENCRYPTED: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StreamKind {
     Video = 1,
     Audio = 2,
+    /// Cursor overlay updates. Ignored by peers that do not advertise `cursor-overlay`.
+    Cursor = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +76,7 @@ impl Header {
         let kind = match buf[3] {
             1 => StreamKind::Video,
             2 => StreamKind::Audio,
+            3 => StreamKind::Cursor,
             k => return Err(PacketError::Kind(k)),
         };
         let h = Header {
@@ -93,15 +102,39 @@ pub struct Packetizer {
     pub session_id: u32,
     next_seq: u32,
     next_frame: u32,
+    encrypted: bool,
 }
 
 impl Packetizer {
     pub fn new(session_id: u32) -> Self {
-        Packetizer { session_id, next_seq: 0, next_frame: 0 }
+        Packetizer { session_id, next_seq: 0, next_frame: 0, encrypted: false }
     }
 
+    /// Create a packetizer for encrypted streams (uses smaller payload chunks).
+    pub fn new_encrypted(session_id: u32) -> Self {
+        Packetizer { session_id, next_seq: 0, next_frame: 0, encrypted: true }
+    }
+
+    /// Set whether this packetizer produces encrypted packets.
+    pub fn set_encrypted(&mut self, encrypted: bool) {
+        self.encrypted = encrypted;
+    }
+
+    /// Whether encryption mode is enabled.
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
+    }
+
+    /// Maximum payload size for the current mode.
+    pub fn max_payload(&self) -> usize {
+        if self.encrypted { MAX_PAYLOAD_ENCRYPTED } else { MAX_PAYLOAD }
+    }
+
+    /// Packetize a frame. Each returned packet has: header (32 bytes) + payload.
+    /// For encrypted mode, the caller must encrypt the payload and append the tag.
     pub fn packetize(&mut self, kind: StreamKind, pts_us: u64, keyframe: bool, data: &[u8]) -> Vec<Vec<u8>> {
-        let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(MAX_PAYLOAD).collect() };
+        let max_payload = self.max_payload();
+        let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(max_payload).collect() };
         let frag_count = chunks.len().min(u16::MAX as usize) as u16;
         let frame_id = self.next_frame;
         self.next_frame = self.next_frame.wrapping_add(1);
@@ -118,15 +151,21 @@ impl Packetizer {
                     pts_us,
                     frag_idx: i as u16,
                     frag_count,
-                    flags: if keyframe { FLAG_KEYFRAME } else { 0 },
+                    flags: (if keyframe { FLAG_KEYFRAME } else { 0 }) | if self.encrypted { FLAG_ENCRYPTED } else { 0 },
                 };
                 self.next_seq = self.next_seq.wrapping_add(1);
-                let mut out = Vec::with_capacity(HEADER_LEN + c.len());
+                let reserve = HEADER_LEN + c.len() + if self.encrypted { AEAD_TAG_LEN } else { 0 };
+                let mut out = Vec::with_capacity(reserve);
                 h.write(&mut out);
                 out.extend_from_slice(c);
                 out
             })
             .collect()
+    }
+
+    /// Return the current packet sequence number (for external tracking).
+    pub fn current_seq(&self) -> u32 {
+        self.next_seq
     }
 }
 
@@ -288,6 +327,15 @@ mod tests {
     }
 
     #[test]
+    fn cursor_kind_roundtrip() {
+        let h = Header { kind: StreamKind::Cursor, session_id: 1, packet_seq: 2, frame_id: 3, pts_us: 4, frag_idx: 0, frag_count: 1, flags: 0 };
+        let mut b = Vec::new();
+        h.write(&mut b);
+        let (h2, _) = Header::parse(&b).unwrap();
+        assert_eq!(h2.kind, StreamKind::Cursor);
+    }
+
+    #[test]
     fn header_roundtrip() {
         let h = Header { kind: StreamKind::Audio, session_id: 7, packet_seq: 99, frame_id: 3, pts_us: 123456789, frag_idx: 1, frag_count: 2, flags: 1 };
         let mut b = Vec::new();
@@ -359,5 +407,35 @@ mod tests {
         let f = feed(&mut r, &pk);
         assert_eq!(f.len(), 1);
         assert!(f[0].data.is_empty());
+    }
+
+    #[test]
+    fn encrypted_packetizer_uses_smaller_chunks() {
+        let mut plain = Packetizer::new(1);
+        let mut enc = Packetizer::new_encrypted(1);
+        assert_eq!(plain.max_payload(), MAX_PAYLOAD);
+        assert_eq!(enc.max_payload(), MAX_PAYLOAD_ENCRYPTED);
+        assert_eq!(MAX_PAYLOAD - MAX_PAYLOAD_ENCRYPTED, AEAD_TAG_LEN);
+
+        let data: Vec<u8> = (0..2500u32).map(|i| i as u8).collect();
+        let plain_pkts = plain.packetize(StreamKind::Video, 0, true, &data);
+        let enc_pkts = enc.packetize(StreamKind::Video, 0, true, &data);
+        // Encrypted mode should produce more packets due to smaller payload size
+        assert!(enc_pkts.len() >= plain_pkts.len());
+
+        // Each packet should have room for the tag
+        for pkt in &enc_pkts {
+            let (_, payload) = Header::parse(pkt).unwrap();
+            assert!(payload.len() <= MAX_PAYLOAD_ENCRYPTED);
+        }
+    }
+
+    #[test]
+    fn packetizer_set_encrypted() {
+        let mut p = Packetizer::new(1);
+        assert!(!p.is_encrypted());
+        p.set_encrypted(true);
+        assert!(p.is_encrypted());
+        assert_eq!(p.max_payload(), MAX_PAYLOAD_ENCRYPTED);
     }
 }

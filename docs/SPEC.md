@@ -1,6 +1,6 @@
-# ZapCast（瞬投）— 區網投屏應用規格
+# ZapCast — 區網投屏應用規格
 
-> 版本：v1.3（2026-12-18，追加 §12.15 裝置命名與 AirPlay 開關、§13 Android / Android TV；v1.2 追加 §12.10–12.14；產品名定為 ZapCast，中文名瞬投）
+> 版本：v1.3（2026-12-18，追加 §12.15 裝置命名與 AirPlay 開關、§13 Android / Android TV；v1.2 追加 §12.10–12.14；產品名定為 ZapCast，不另取中文名）
 > 定位：區網內 AirPlay 式投屏，極限效能，只投屏不控制。取代微軟無線顯示（Miracast）的慢與抖。
 > 參考對象：TailRemote（效能上限）、Screego（房間模型，已簡化）、UxPlay（AirPlay 接收）、Mirlow（音訊同步策略）。
 
@@ -19,7 +19,7 @@
 - **原生對原生，零 SSL**：自家協議 signaling 明文（區網信任模型，可選 PIN 配對）。不碰瀏覽器，避開 secure context 憑證問題。
 
 ### 1.3 非目標
-- 遠端控制、檔案傳輸、語音通話、錄影、多人同時投屏分屏、跨網際網路投屏、延伸桌面虛擬驅動（IddCx，第二期評估）。
+- 遠端控制、檔案傳輸、語音通話、錄影、多人同時投屏分屏、跨網際網路投屏、延伸桌面虛擬驅動（IddCx，第二期評估；延伸桌面與 macOS／Linux 投出去的規劃見 `docs/plan/extended-desktop-and-cast-out.md`）。
 
 ---
 
@@ -94,7 +94,8 @@
 
 ### 4.1 發現（mDNS）
 - 服務類型：`_zapcast._tcp.local`
-- TXT 記錄：`name=<設備名稱>`、`proto=1`（協議版本）、`caps=hevc,h264,opus`、`state=idle|busy`、`busy_by=<設備名>`（busy 時）
+- TXT 記錄：`name=<設備名稱>`、`proto=1`（協議版本）、`caps=hevc,h264,opus,enc-v1,cursor-overlay`、`state=idle|busy`、`busy_by=<設備名>`（busy 時）
+- `cursor-overlay`：雙方都宣告時，整螢幕投屏的游標走獨立 UDP 通道（§12.3）。舊版對端沒有此能力時，游標仍畫進畫面。
 - Viewer 狀態變更時更新 TXT，Publisher 列表即時反映占用狀態。
 
 ### 4.2 媒體參數
@@ -105,7 +106,7 @@
 
 ### 4.3 傳輸
 - Signaling：TCP，JSON 訊息：`hello`（能力協商）、`start`、`stop`、`preempted`（被擠掉通知）、`keyframe-request`、`ping/pong`（延遲量測）。
-- 媒體：UDP。封包遺失不重傳一般幀（等下一幀），僅關鍵幀遺失時 viewer 請求 publisher 補發 I-frame。
+- 媒體：UDP。封包遺失不重傳一般幀（等下一幀），僅關鍵幀遺失時 viewer 請求 publisher 補發 I-frame。串流種類：`1` 影像、`2` 音訊、`3` 游標 overlay（僅雙方宣告 `cursor-overlay` 時發送；舊版忽略未知種類）。
 - 擁塞控制：區網假設頻寬充足，固定高碼率；偵測到持續丟包（>2%）才階梯降碼率，恢復後緩升。TWCC 類即時回饋為第二期。
 - 加密：預設無（區網信任）。可選 PIN 配對：首次連線 viewer 顯示 PIN，publisher 輸入後交換共享密鑰，之後 signaling 帶 HMAC。媒體加密（SRTP）第二期。
 
@@ -136,7 +137,7 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 - 其他優化：要求 iPhone 送 H.265（請求高於 1080 線的畫面觸發）、請求 60fps（UxPlay 預設 30）、硬體解碼。
 - Bonjour 廣播設備名稱，與自家 mDNS 服務並存。
 
-### 5.3 Miracast（第二期評估）
+### 5.3 Miracast（預計支援，規劃見 docs/plan/miracast-receiver.md）
 - Windows 當 Miracast receiver 需 Wi-Fi Direct 發現，第三方實作困難（AirShow 在 Linux 用 wpa_supplicant 做到，Windows 無成熟開源方案）。
 - 第一期不做。需要時用系統內建「投影到此電腦」頂替，與本應用並存（搶佔邏輯不涵蓋系統功能，屬已知限制）。
 
@@ -226,7 +227,10 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 - 驗收補充：連續投屏 2 小時音畫差仍 ≤ ±10ms。
 
 ### 12.3 滑鼠游標合成
-- DXGI 擷取不含游標。Publisher 端另取游標形狀與位置，作為獨立 metadata 隨幀傳送（位置變化才送），Viewer 端在呈現時合成。
+- DXGI Desktop Duplication 的畫面不含游標。雙方都宣告 `cursor-overlay` 且投整個螢幕時，Publisher 把游標從畫面拿掉，另開 UDP `StreamKind::Cursor = 3` 傳送位置、可見性與形狀；Viewer 在 letterbox 後的畫布上疊加。
+- 游標封包（小端）：`u64 pts_us | i32 x | i32 y | u8 visible | u8 has_shape`，若 `has_shape=1` 再接 `u64 shape_id | u32 width | u32 height | u32 hotspot_x | u32 hotspot_y | u32 pixels_len | pixels`。`pixels` 為 BGRA，長度 `width * height * 4`；`pixels_len = 0` 表示沿用 Viewer 已快取的同一 `shape_id`。
+- `shape_id` 為寬、高、熱點與像素的 FNV-1a。形狀不變時只送參考；Publisher 至少每秒重送一次完整點陣圖，避免 UDP 丟包或傳送佇列滿了之後 Viewer 一直沒有游標圖。讀取 DXGI 游標形狀失敗時沿用上一張，不因此重建擷取。
+- 舊版對端、視窗投屏、Linux/macOS，以及 DXGI 退回 WGC 時，游標仍畫進畫面（WGC 由系統合成游標）。
 - 視窗投屏時游標座標換算到視窗相對座標，游標在視窗外不顯示。
 - 設定可關閉游標顯示（看影片場景）。
 

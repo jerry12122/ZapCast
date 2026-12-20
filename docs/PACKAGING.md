@@ -27,6 +27,14 @@ avcodec 91 MB, avfilter 31 MB, avformat 19 MB, swscale 12.7 MB, avdevice 4.8 MB.
 - Format: **MSI via WiX v4** (`cargo-wix` or plain `wix build`). MSI works with
   Intune/GPO for IT users and gives a clean uninstall. Per-user install by default
   (no admin prompt), per-machine as an option.
+- Version: plain Semantic Versioning `major.minor.patch`, no pre-release tag, so
+  the MSI and zapcast.exe carry the same numbers (`0.2.0` → MSI `0.2.0`, exe
+  `0.2.0.0`). Windows Installer only compares these three fields, so each release
+  raises one: patch for fixes, minor for features (or breaking changes while 0.x),
+  major for 1.0 and later breaking changes. Pre-1.0 releases are marked as
+  pre-releases on GitHub. The build refuses a version like `0.1.0-alpha.2`, because
+  MSI can't tell alpha.1 from alpha.2 (rules in
+  `crates/zapcast-core/src/installer_version.rs`).
 - Installer does:
   - installs to `%LOCALAPPDATA%\Programs\ZapCast` (per-user) or Program Files;
   - Start menu shortcut, optional "start with Windows" checkbox (receiver use);
@@ -35,7 +43,8 @@ avcodec 91 MB, avfilter 31 MB, avformat 19 MB, swscale 12.7 MB, avdevice 4.8 MB.
   - optional UxPlay component (see section 4).
 - Also publish a portable zip for people who don't want an installer.
 - Updates: check GitHub Releases on start and offer a download link (no silent
-  auto-update in the first version).
+  auto-update in the first version). Planned auto-update: see
+  [plan/auto-update.md](plan/auto-update.md).
 
 ## 3. Code signing
 
@@ -77,3 +86,19 @@ avcodec 91 MB, avfilter 31 MB, avformat 19 MB, swscale 12.7 MB, avdevice 4.8 MB.
 Core crates (`zapcast-core`, `zapcast-net`) are already platform-neutral; each new
 platform adds a capture backend and a packaging job. Proposed CI matrix:
 `windows-2022` (x64, cross ARM64), `macos-14` (universal), `ubuntu-24.04` (x64).
+
+## 6. Status and remaining work (2026-12-18)
+
+Development is paused: the items below are planned, not being built.
+
+| Item | State | What is left |
+|---|---|---|
+| Slim FFmpeg (Windows) | Done, merged to develop (PR #11). DLLs about 8 MB, zip 7 MB. | Test on real hardware that NVENC, AMF and Media Foundation encoders open. QSV and the libx264/openh264 software encoders are not in the slim build; Media Foundation is the fallback. |
+| Windows MSI (per-user, unsigned) | Done, merged to develop (PR #11). | Real-machine install, upgrade and uninstall test. Code signing: not buying a certificate for now. |
+| Linux x64 build | Merged to develop (PR #12). CI packages a tar.gz; tagged releases include it. | It uses the system FFmpeg, so it runs where FFmpeg 6+ libraries are installed; an AppImage that bundles them is the next step. Not tested on a real Linux desktop. |
+| macOS build (Apple silicon) | Merged to develop (PR #12). Packaged in the `capture-macos` job on `macos-15` (macos-14 is refused for this account); tagged releases include the tar.gz. | Needs `brew install ffmpeg@8` (the binary links Homebrew's FFmpeg 8; Homebrew's default `ffmpeg` is now 9). Bundle FFmpeg in a signed .app later. Not tested on a real Mac. |
+| First-run checklist and FFmpeg launcher | On develop. The app opens on a checklist (FFmpeg, UxPlay, macOS screen permission) until "start using" is pressed; Settings → General reopens it. The receiver restarts itself when UxPlay appears. In the macOS/Linux tar.gz, `zapcast` is a launcher script and the program is `zapcast-bin`; without FFmpeg the launcher shows what to install instead of failing silently (`ci/launcher-test.sh`). | Not tested on a real Mac or Linux desktop; the macOS dialog (osascript) and the screen-permission check only compile in CI. |
+| UxPlay setup guide | Merged to develop (PR #12), in the v6 settings page (Receive tab). | One-click install on macOS (Homebrew) and Linux (apt, dnf, pacman via pkexec); Windows shows steps and a link, because UxPlay must be built by hand there with Bonjour and GStreamer. A Windows one-click install would need us to build and host a UxPlay package (GPL-3.0, shipped as a separate download with its source). Needs a real-machine test on each OS. |
+| Casting from macOS / Linux | Capture layer merged to develop (PR #22). | See docs/CAPTURE.md. |
+| Android / Android TV | Not started. | See SPEC.md §13. |
+| Web receiver | Plan only (PR #13). | See docs/plan/web-receiver.md. |

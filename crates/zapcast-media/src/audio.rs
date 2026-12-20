@@ -1,6 +1,13 @@
-//! Audio: Opus 48 kHz stereo 10 ms frames (§4.2), system-audio capture (WASAPI loopback
-//! on Windows through cpal), and playback where audio follows video (§6).
+//! Audio: Opus 48 kHz stereo 10 ms frames (§4.2), system-audio capture (see
+//! [`crate::loopback`]), and playback where audio follows video (§6).
+//!
+//! On Windows 10 2004+ (Build 19041+), casting a single window can capture only
+//! that process tree with WASAPI Process Loopback so unrelated apps and
+//! notifications stay out of the stream. Full-monitor casts keep system-wide
+//! loopback. See [`start_capture_with_config`].
 use crossbeam_channel::Sender;
+#[cfg(windows)]
+use crossbeam_channel::bounded;
 use ffmpeg_next as ff;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,8 +176,111 @@ impl Default for Chunker {
     }
 }
 
+/// Configuration for audio capture.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioCaptureConfig {
+    /// Target process ID for per-app audio capture (Windows only).
+    /// When `Some(pid)` with `pid > 0`, Windows 10 2004+ tries WASAPI Process Loopback.
+    /// Falls back to system-wide capture if unsupported, activation fails, or `pid == 0`.
+    pub target_pid: Option<u32>,
+    /// Window handle used to resolve UWP / Store apps whose PID is ApplicationFrameHost.exe.
+    pub target_hwnd: Option<u64>,
+}
+
+/// Diagnostic info about the audio capture method being used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioCaptureMethod {
+    /// System-wide capture (all computer audio).
+    SystemLoopback,
+    /// Per-process WASAPI loopback (Windows 10 2004+ only).
+    ProcessLoopback { pid: u32 },
+}
+
+impl std::fmt::Display for AudioCaptureMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SystemLoopback => write!(f, "system loopback"),
+            Self::ProcessLoopback { pid } => write!(f, "process loopback (PID {pid})"),
+        }
+    }
+}
+
+/// Why process loopback was not used. Platform-neutral so it can be unit-tested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessLoopbackSkip {
+    NotWindows,
+    NoTargetPid,
+    PidZero,
+    OsTooOld { build: u32 },
+}
+
+impl std::fmt::Display for ProcessLoopbackSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotWindows => write!(f, "process loopback is Windows-only"),
+            Self::NoTargetPid => write!(f, "no target process (full-monitor or test capture)"),
+            Self::PidZero => write!(f, "window PID is 0"),
+            Self::OsTooOld { build } => write!(f, "Windows build {build} is older than 19041 (Windows 10 2004)"),
+        }
+    }
+}
+
+/// Windows 10 2004 / May 2020 Update, first build with WASAPI Process Loopback.
+pub const PROCESS_LOOPBACK_MIN_BUILD: u32 = 19041;
+
+/// Decide whether a capture request should try per-process loopback.
+pub fn process_loopback_plan(config: &AudioCaptureConfig, windows: bool, os_build: Option<u32>) -> Result<u32, ProcessLoopbackSkip> {
+    if !windows {
+        return Err(ProcessLoopbackSkip::NotWindows);
+    }
+    let Some(pid) = config.target_pid else {
+        return Err(ProcessLoopbackSkip::NoTargetPid);
+    };
+    if pid == 0 {
+        return Err(ProcessLoopbackSkip::PidZero);
+    }
+    if let Some(build) = os_build {
+        if build < PROCESS_LOOPBACK_MIN_BUILD {
+            return Err(ProcessLoopbackSkip::OsTooOld { build });
+        }
+    }
+    Ok(pid)
+}
+
+/// True when `path` is ApplicationFrameHost.exe (UWP / Store window host).
+pub fn is_application_frame_host(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+}
+
+/// How long an unresolved process-loopback capture may stay silent before
+/// falling back to system capture. Resolved app PIDs stay on process loopback
+/// even if the window is quiet, so a paused browser does not pick up other apps.
+pub const SILENCE_FALLBACK_MS: u64 = 4_000;
+
+/// Silence fallback is only for a window PID we could not map to the audio process.
+pub fn silence_fallback_allowed(pid_unresolved: bool) -> bool {
+    pid_unresolved
+}
+
+/// Peak absolute sample below which a chunk is treated as silence.
+pub const SILENCE_PEAK: f32 = 0.0005;
+
+pub fn chunk_is_silent(samples: &[f32]) -> bool {
+    samples.iter().all(|s| s.abs() < SILENCE_PEAK)
+}
+
 pub struct AudioCapture {
     stop: Arc<AtomicBool>,
+    method: AudioCaptureMethod,
+}
+
+impl AudioCapture {
+    /// Capture method chosen at start. An unresolved-PID silence fallback is
+    /// logged when it happens; this value stays the method selected at start.
+    pub fn method(&self) -> &AudioCaptureMethod {
+        &self.method
+    }
 }
 
 impl Drop for AudioCapture {
@@ -179,72 +289,119 @@ impl Drop for AudioCapture {
     }
 }
 
-/// Capture what the computer is playing (Windows: loopback of the default output).
-/// Elsewhere this records the default input device.
+/// Capture what the computer is playing, never the microphone: WASAPI loopback on
+/// Windows, the default output's monitor on Linux, ScreenCaptureKit on macOS 13+.
+/// See [`crate::loopback`].
 pub fn start_capture(tx: Sender<AudioChunk>) -> anyhow::Result<AudioCapture> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    let stop = Arc::new(AtomicBool::new(false));
-    let st = stop.clone();
-    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
-    std::thread::Builder::new().name("audio-capture".into()).spawn(move || {
-        let run = || -> anyhow::Result<cpal::Stream> {
-            let host = cpal::default_host();
-            let (device, config) = if cfg!(windows) {
-                let d = host.default_output_device().ok_or_else(|| anyhow::anyhow!("no output device"))?;
-                let c = d.default_output_config()?;
-                (d, c)
-            } else {
-                let d = host.default_input_device().ok_or_else(|| anyhow::anyhow!("no input device"))?;
-                let c = d.default_input_config()?;
-                (d, c)
-            };
-            let in_rate = config.sample_rate().0;
-            let channels = config.channels() as usize;
-            let mut resampler = Resampler::new(CHANNELS);
-            let mut chunker = Chunker::new();
-            let ratio = in_rate as f64 / RATE as f64;
-            let mut stereo = Vec::new();
-            let mut resampled = Vec::new();
-            let mut handle = move |data: &[f32]| {
-                stereo.clear();
-                resampled.clear();
-                to_stereo(data, channels, &mut stereo);
-                resampler.process(&stereo, ratio, &mut resampled);
-                for c in chunker.push(&resampled, zapcast_core::now_us()) {
-                    let _ = tx.try_send(c);
+    start_capture_with_config(tx, AudioCaptureConfig::default())
+}
+
+/// Capture audio with the given configuration.
+///
+/// Window casts on Windows 10 2004+ try WASAPI Process Loopback for `target_pid`.
+/// UWP windows hosted by ApplicationFrameHost.exe are remapped to the real app
+/// process. Silence fallback to [`crate::loopback`] is used only when that
+/// mapping fails.
+pub fn start_capture_with_config(tx: Sender<AudioChunk>, config: AudioCaptureConfig) -> anyhow::Result<AudioCapture> {
+    #[cfg(windows)]
+    {
+        match process_loopback_plan(&config, true, crate::process_loopback::os_build()) {
+            Ok(pid) => {
+                let resolved = crate::process_loopback::resolve_capture_pid(pid, config.target_hwnd);
+                let pid = resolved.pid;
+                let (inner_tx, inner_rx) = bounded::<AudioChunk>(64);
+                match crate::process_loopback::try_start(inner_tx, pid) {
+                    Ok(process_stop) => {
+                        log::info!("audio capture: process loopback active for PID {pid}");
+                        match spawn_process_forward(tx.clone(), inner_rx, process_stop.clone(), silence_fallback_allowed(resolved.unresolved)) {
+                            Ok(stop) => {
+                                return Ok(AudioCapture { stop, method: AudioCaptureMethod::ProcessLoopback { pid } });
+                            }
+                            Err(e) => {
+                                process_stop.store(true, Ordering::Relaxed);
+                                log::warn!("audio capture: process loopback forwarder failed to start: {e}; falling back to system loopback");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("audio capture: process loopback unavailable for PID {pid}: {e}; falling back to system loopback");
+                    }
                 }
-            };
-            let err = |e| log::warn!("audio capture: {e}");
-            let stream = match config.sample_format() {
-                cpal::SampleFormat::F32 => device.build_input_stream(&config.config(), move |d: &[f32], _: &cpal::InputCallbackInfo| handle(d), err, None)?,
-                cpal::SampleFormat::I16 => {
-                    let mut tmp = Vec::new();
-                    device.build_input_stream(&config.config(), move |d: &[i16], _: &cpal::InputCallbackInfo| {
-                        tmp.clear();
-                        tmp.extend(d.iter().map(|s| *s as f32 / 32768.0));
-                        handle(&tmp)
-                    }, err, None)?
-                }
-                f => anyhow::bail!("unsupported capture format {f:?}"),
-            };
-            stream.play()?;
-            Ok(stream)
-        };
-        match run() {
-            Ok(stream) => {
-                let _ = ready_tx.send(Ok(()));
-                while !st.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                drop(stream);
             }
-            Err(e) => {
-                let _ = ready_tx.send(Err(e));
+            Err(reason) => {
+                if config.target_pid.is_some() {
+                    log::info!("audio capture: using system loopback ({reason})");
+                }
             }
         }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(reason) = process_loopback_plan(&config, false, None) {
+            if config.target_pid.is_some() {
+                log::info!("audio capture: {reason}; using system capture");
+            }
+        }
+    }
+
+    start_system_capture(tx)
+}
+
+fn start_system_capture(tx: Sender<AudioChunk>) -> anyhow::Result<AudioCapture> {
+    log::info!("audio capture: system loopback active");
+    Ok(AudioCapture { stop: crate::loopback::start(tx)?, method: AudioCaptureMethod::SystemLoopback })
+}
+
+/// Forward process-loopback chunks to the encoder.
+///
+/// When `watch_silence` is set, the window PID could not be mapped to the audio
+/// process. A silent stream then falls back to system capture. A resolved app
+/// PID keeps process loopback even if the window is quiet.
+#[cfg(windows)]
+fn spawn_process_forward(tx: Sender<AudioChunk>, inner_rx: crossbeam_channel::Receiver<AudioChunk>, process_stop: Arc<AtomicBool>, watch_silence: bool) -> anyhow::Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = stop.clone();
+    std::thread::Builder::new().name("audio-process-forward".into()).spawn(move || {
+        let started = std::time::Instant::now();
+        let mut heard_sound = false;
+        let mut system_stop: Option<Arc<AtomicBool>> = None;
+        while !st.load(Ordering::Relaxed) {
+            if system_stop.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            match inner_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(chunk) => {
+                    if watch_silence && !chunk_is_silent(&chunk.samples) {
+                        heard_sound = true;
+                    }
+                    let _ = tx.try_send(chunk);
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+            if watch_silence && !heard_sound && started.elapsed() >= std::time::Duration::from_millis(SILENCE_FALLBACK_MS) {
+                log::warn!("audio capture: unresolved process loopback stayed silent for {SILENCE_FALLBACK_MS} ms; falling back to system loopback");
+                process_stop.store(true, Ordering::Relaxed);
+                match crate::loopback::start(tx.clone()) {
+                    Ok(s) => {
+                        log::info!("audio capture: system loopback active (unresolved PID silence fallback)");
+                        system_stop = Some(s);
+                    }
+                    Err(e) => {
+                        log::warn!("audio capture: silence fallback to system loopback failed: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        process_stop.store(true, Ordering::Relaxed);
+        if let Some(s) = system_stop {
+            s.store(true, Ordering::Relaxed);
+        }
     })?;
-    ready_rx.recv()??;
-    Ok(AudioCapture { stop })
+    Ok(stop)
 }
 
 /// Video reference for sync: which frame is on screen and when it was shown.
@@ -416,5 +573,51 @@ impl Drop for AudioPlayer {
         if Arc::strong_count(&self.stop) == 1 {
             self.stop.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_loopback_plan_requires_windows_pid_and_build() {
+        let window = AudioCaptureConfig { target_pid: Some(4242), target_hwnd: Some(1) };
+        assert_eq!(process_loopback_plan(&window, true, Some(19041)).unwrap(), 4242);
+        assert_eq!(process_loopback_plan(&window, false, Some(19041)).unwrap_err(), ProcessLoopbackSkip::NotWindows);
+        assert_eq!(process_loopback_plan(&AudioCaptureConfig::default(), true, Some(22000)).unwrap_err(), ProcessLoopbackSkip::NoTargetPid);
+        assert_eq!(
+            process_loopback_plan(&AudioCaptureConfig { target_pid: Some(0), target_hwnd: None }, true, Some(22000)).unwrap_err(),
+            ProcessLoopbackSkip::PidZero
+        );
+        assert_eq!(process_loopback_plan(&window, true, Some(18363)).unwrap_err(), ProcessLoopbackSkip::OsTooOld { build: 18363 });
+        // Unknown build still tries activation; failure falls back at runtime.
+        assert_eq!(process_loopback_plan(&window, true, None).unwrap(), 4242);
+    }
+
+    #[test]
+    fn application_frame_host_name_is_detected_from_paths() {
+        assert!(is_application_frame_host(r"C:\Windows\System32\ApplicationFrameHost.exe"));
+        assert!(is_application_frame_host("applicationframehost.exe"));
+        assert!(!is_application_frame_host(r"C:\Program Files\WindowsApps\Spotify.exe"));
+        assert!(!is_application_frame_host("chrome.exe"));
+    }
+
+    #[test]
+    fn silent_chunks_are_detected() {
+        assert!(chunk_is_silent(&[0.0, 0.0, 0.0001, -0.0001]));
+        assert!(!chunk_is_silent(&[0.0, 0.2]));
+    }
+
+    #[test]
+    fn silence_fallback_only_when_pid_unresolved() {
+        assert!(!silence_fallback_allowed(false));
+        assert!(silence_fallback_allowed(true));
+    }
+
+    #[test]
+    fn audio_capture_method_display() {
+        assert_eq!(AudioCaptureMethod::SystemLoopback.to_string(), "system loopback");
+        assert_eq!(AudioCaptureMethod::ProcessLoopback { pid: 1234 }.to_string(), "process loopback (PID 1234)");
     }
 }

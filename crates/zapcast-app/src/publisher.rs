@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zapcast_core::abr::{start_kbps, Abr, AbrDecision};
 use zapcast_core::clock::{sample, ClockSync};
+use zapcast_core::crypto::{pubkey_from_hex, pubkey_to_hex, KeyPair, SessionCrypto};
+use zapcast_core::diagnose::{classify_io_error, ConnectIssue, UdpWatch};
 use zapcast_core::layout::reduced_size;
 use zapcast_core::packet::StreamKind;
 use zapcast_core::pairing::{self, TrustStore};
-use zapcast_core::proto::{compat, Compat, Message, PROTO_MAJOR, PROTO_MINOR};
+use zapcast_core::proto::{compat, supports_encryption, Compat, ErrorCode, Message, PROTO_MAJOR, PROTO_MINOR};
 use zapcast_core::now_us;
-use zapcast_media::audio::{start_capture, AudioChunk, OpusEncoder};
+use zapcast_media::audio::{start_capture_with_config, AudioCaptureConfig, AudioChunk, OpusEncoder};
 use zapcast_media::capture::{self, CaptureEvent, CaptureOptions, SourceKind};
 use zapcast_media::encoder::{EncoderConfig, VideoEncoder};
 use zapcast_net::signaling::{Conn, SignalError};
@@ -53,7 +55,10 @@ pub struct PubStats {
     pub bitrate_kbps: u32,
     pub loss_pct: f32,
     pub rtt_ms: Option<f32>,
+    pub recv_kbps: u32,
     pub skipped: Vec<(String, String)>,
+    /// GPU path status (Windows) or the CPU fallback reason.
+    pub gpu_path: String,
 }
 
 pub struct PubShared {
@@ -70,6 +75,8 @@ pub struct PubShared {
     pub reconnect_attempt: u32,
     /// The cast reached Casting at least once (only then do we auto-reconnect).
     pub was_casting: bool,
+    /// TCP StartOk succeeded but the viewer reported no UDP media for a few seconds.
+    pub udp_blocked: bool,
 }
 
 /// Reconnect tries after a dropped link, with these waits in between.
@@ -84,7 +91,7 @@ pub struct CastSession {
 impl CastSession {
     pub fn start(req: CastRequest) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(PubShared { state: PubState::Connecting, stats: PubStats::default(), pin_reply: None, pin_wrong: false, new_trust: None, preempted_by: None, reconnect_attempt: 0, was_casting: false }));
+        let shared = Arc::new(Mutex::new(PubShared { state: PubState::Connecting, stats: PubStats::default(), pin_reply: None, pin_wrong: false, new_trust: None, preempted_by: None, reconnect_attempt: 0, was_casting: false, udp_blocked: false }));
         let (s2, sh2) = (stop.clone(), shared.clone());
         let viewer_name = req.viewer_name.clone();
         std::thread::Builder::new()
@@ -115,6 +122,7 @@ impl CastSession {
                         let mut g = sh2.lock().unwrap();
                         g.state = PubState::Connecting;
                         g.reconnect_attempt = attempt as u32 + 1;
+                        g.udp_blocked = false;
                     }
                     let until = Instant::now() + Duration::from_secs(RECONNECT_WAITS_S[attempt]);
                     while Instant::now() < until && !s2.load(Ordering::Relaxed) {
@@ -165,6 +173,37 @@ fn is_timeout(e: &SignalError) -> bool {
     matches!(e, SignalError::Io(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
 }
 
+fn connect_fail_message(name: &str, err: &std::io::Error) -> String {
+    log::info!("connect to {name} failed: {err}");
+    match classify_io_error(err) {
+        ConnectIssue::FirewallOrTimeout => tf(
+            "防火牆或連線逾時，連不上 {name}。請確認兩台都允許 ZapCast 通過防火牆（私人網路），然後再試一次。",
+            &[("name", &name)],
+        ),
+        _ => tf(
+            "找不到 {name}，或兩台不在同一個網段。請確認同一區網與網卡選擇，或改為直接輸入對方 IP。",
+            &[("name", &name)],
+        ),
+    }
+}
+
+fn handshake_fail_message(name: &str, err: &SignalError) -> String {
+    match err {
+        SignalError::Io(e) => connect_fail_message(name, e),
+        SignalError::Closed => tf(
+            "找不到 {name}，或兩台不在同一個網段。請確認同一區網與網卡選擇，或改為直接輸入對方 IP。",
+            &[("name", &name)],
+        ),
+        other => {
+            log::info!("handshake with {name} failed: {other}");
+            tf(
+                "找不到 {name}，或兩台不在同一個網段。請確認同一區網與網卡選擇，或改為直接輸入對方 IP。",
+                &[("name", &name)],
+            )
+        }
+    }
+}
+
 /// Ask the UI for a PIN; None means cancelled or stopped.
 fn ask_pin(sh: &Mutex<PubShared>, stop: &AtomicBool, wrong: bool) -> Option<String> {
     let (tx, rx) = bounded(1);
@@ -190,20 +229,25 @@ fn ask_pin(sh: &Mutex<PubShared>, stop: &AtomicBool, wrong: bool) -> Option<Stri
 }
 
 fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> anyhow::Result<String> {
-    let mut conn = Conn::connect(req.addr, Duration::from_secs(5)).map_err(|e| anyhow::anyhow!("{}", tf("連不上 {name}：{e}", &[("name", &req.viewer_name), ("e", &e)])))?;
+    let mut conn = Conn::connect(req.addr, Duration::from_secs(5)).map_err(|e| anyhow::anyhow!("{}", connect_fail_message(&req.viewer_name, &e)))?;
     conn.set_read_timeout(Some(Duration::from_secs(10)))?;
     conn.send(Message::Hello { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, device_id: req.device_id.clone(), name: req.device_name.clone(), caps: crate::local_caps() })?;
-    let (caps, pair_nonce, auth_nonce) = match conn.recv()? {
+    let (caps, pair_nonce, auth_nonce) = match conn.recv().map_err(|e| anyhow::anyhow!("{}", handshake_fail_message(&req.viewer_name, &e)))? {
         Message::Welcome { proto_major, proto_minor, caps, pair_nonce, auth_nonce, .. } => {
             if compat((PROTO_MAJOR, PROTO_MINOR), (proto_major, proto_minor)) == Compat::Incompatible {
                 anyhow::bail!("{}", tf("版本不相容：對方是 v{major}.{minor}，請兩邊都更新到同一版", &[("major", &proto_major), ("minor", &proto_minor)]));
             }
             (caps, pair_nonce, auth_nonce)
         }
+        Message::Error { code: ErrorCode::VersionIncompatible, message } => {
+            log::info!("viewer version incompatible: {message}");
+            anyhow::bail!("{}", t("版本不相容"));
+        }
         Message::Error { message, .. } => anyhow::bail!("{}", tf("對方拒絕連線：{message}", &[("message", &message)])),
         other => anyhow::bail!("{}", tf("對方回應不正確：{other}", &[("other", &format!("{other:?}"))])),
     };
-    // Pairing (§12.13).
+    // Pairing (§12.13). The pairing key, when present, is mixed into the media key.
+    let mut pairing_key: Option<[u8; 32]> = None;
     if let Some(nonce) = pair_nonce {
         let pin = ask_pin(&sh, &stop, false).ok_or_else(|| anyhow::anyhow!("{}", t("已取消配對")))?;
         let key = pairing::derive_key(pin.trim(), &nonce, &req.device_id);
@@ -211,39 +255,49 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         match conn.recv()? {
             Message::PairResult { ok: true } => {
                 conn.set_auth(key, nonce);
+                pairing_key = Some(key);
                 sh.lock().unwrap().new_trust = Some((req.viewer_id.clone(), req.viewer_name.clone(), key));
             }
             _ => {
                 sh.lock().unwrap().pin_wrong = true;
-                anyhow::bail!("{}", t("PIN 不正確"));
+                anyhow::bail!("{}", t("配對被拒絕。請看接收端螢幕上的 PIN，再試一次。"));
             }
         }
     } else if let Some(nonce) = auth_nonce {
         let key = req.trusted.key(&req.viewer_id).ok_or_else(|| anyhow::anyhow!("{}", t("對方記得這台電腦，但這台沒有配對紀錄。請在對方設定裡撤銷信任後重新配對")))?;
         conn.set_auth(key, nonce);
+        pairing_key = Some(key);
     }
     if stop.load(Ordering::Relaxed) {
         let _ = conn.send(Message::Stop);
         return Ok(t("已停止").into());
     }
     let viewer_hevc = caps.iter().any(|c| c == "hevc");
+    let use_encryption = supports_encryption(&crate::local_caps(), &caps);
 
     // Capture first so we know the size.
     // 60 fps is plenty for mirroring and halves the load on Wi-Fi links.
     let fps = req.refresh_hz.clamp(30, 60);
-    let (ctx, crx) = bounded::<CaptureEvent>(4);
-    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, max_fps: fps }, ctx)?;
+    let overlay = req.cursor
+        && matches!(req.source, SourceKind::Monitor { .. })
+        && zapcast_core::proto::supports_cursor_overlay(&crate::local_caps(), &caps);
+    let (ctx, crx) = bounded::<CaptureEvent>(16);
+    let want_gpu = req.allow_hardware && !matches!(req.source, SourceKind::TestPattern);
+    let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, cursor_overlay: overlay, max_fps: fps, gpu_frames: want_gpu }, ctx)?;
     let first = loop {
         match crx.recv_timeout(Duration::from_secs(5)) {
             Ok(CaptureEvent::Frame(f)) => break f,
+            Ok(CaptureEvent::Cursor(_)) => {}
             Ok(CaptureEvent::Ended) => anyhow::bail!("{}", t("要投的畫面已經關閉")),
             Err(_) => anyhow::bail!("{}", t("擷取不到畫面")),
         }
     };
-    let (sw, sh_px) = (first.width & !1, first.height & !1);
+    let (first_w, first_h) = (first.width(), first.height());
+    let (sw, sh_px) = (first_w & !1, first_h & !1);
     let kbps = start_kbps(sw, sh_px, fps);
-    let mut cfg = EncoderConfig { src_width: first.width, src_height: first.height, width: sw, height: sh_px, fps, bitrate_kbps: kbps };
-    let mut enc = VideoEncoder::open(cfg, viewer_hevc, req.allow_hardware)?;
+    let mut cfg = EncoderConfig { src_width: first_w, src_height: first_h, width: sw, height: sh_px, fps, bitrate_kbps: kbps };
+    let mut enc = open_encoder(cfg, viewer_hevc, req.allow_hardware, &first)?;
+    log::info!("publisher: capture/encode path {}", enc.gpu_status);
     {
         let mut g = sh.lock().unwrap();
         g.stats.encoder = enc.candidate.label();
@@ -251,13 +305,14 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         g.stats.width = sw;
         g.stats.height = sh_px;
         g.stats.bitrate_kbps = kbps;
+        g.stats.gpu_path = format!("{}", enc.gpu_status);
         g.state = PubState::WaitingAccept;
     }
     conn.send(Message::Start { codec: enc.codec(), width: sw, height: sh_px, fps, bitrate_kbps: kbps, audio: req.audio, source_label: req.source_label.clone() })?;
     conn.set_read_timeout(Some(Duration::from_millis(200)))?;
     let deadline = Instant::now() + Duration::from_secs(70);
     let mut last_ping = Instant::now();
-    let (udp_port, session_id) = loop {
+    let (udp_port, session_id, viewer_enc_pubkey) = loop {
         if stop.load(Ordering::Relaxed) {
             let _ = conn.send(Message::Stop);
             return Ok(t("已停止").into());
@@ -274,7 +329,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             last_ping = Instant::now();
         }
         match conn.recv() {
-            Ok(Message::StartOk { udp_port, session_id }) => break (udp_port, session_id),
+            Ok(Message::StartOk { udp_port, session_id, enc_pubkey }) => break (udp_port, session_id, enc_pubkey),
             Ok(Message::Rejected { reason }) => anyhow::bail!("{}", tf("對方拒絕：{reason}", &[("reason", &reason)])),
             Ok(Message::Preempted { by }) => {
                 sh.lock().unwrap().preempted_by = Some(by.clone());
@@ -288,9 +343,37 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         }
     };
     let local_ip = conn.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    let sender = Arc::new(Mutex::new(MediaSender::new(local_ip, SocketAddr::new(req.addr.ip(), udp_port), session_id)?));
+
+    // Key exchange for media encryption. If both sides advertised enc-v1, a missing
+    // or invalid viewer key is fatal: do not fall back to a plaintext stream.
+    let session_crypto: Option<SessionCrypto> = if use_encryption {
+        let Some(viewer_pubkey_hex) = viewer_enc_pubkey else {
+            anyhow::bail!("對方要求媒體加密，但沒有提供公鑰");
+        };
+        let Some(viewer_pubkey) = pubkey_from_hex(&viewer_pubkey_hex) else {
+            anyhow::bail!("對方的媒體加密公鑰無效");
+        };
+        let our_keypair = KeyPair::generate();
+        let our_pubkey_hex = pubkey_to_hex(&our_keypair.public_bytes());
+        let shared_secret = our_keypair
+            .diffie_hellman(&viewer_pubkey)
+            .map_err(|e| anyhow::anyhow!("媒體金鑰交換失敗：{e}"))?;
+        conn.send(Message::EncryptionReady { pubkey: our_pubkey_hex })?;
+        Some(SessionCrypto::derive(&shared_secret, session_id, pairing_key.as_ref()))
+    } else {
+        None
+    };
+
+    let sender = Arc::new(Mutex::new(if let Some(crypto) = session_crypto {
+        log::info!("media encryption enabled (ChaCha20-Poly1305)");
+        MediaSender::new_encrypted(local_ip, SocketAddr::new(req.addr.ip(), udp_port), session_id, crypto)?
+    } else {
+        MediaSender::new(local_ip, SocketAddr::new(req.addr.ip(), udp_port), session_id)?
+    }));
     sender.lock().unwrap().set_pace_kbps(pace_for(kbps));
     set_state(&sh, PubState::Casting);
+    let mut udp_watch = UdpWatch::start(Instant::now());
+    let mut udp_warned = false;
 
     // Control reader: everything the viewer says during the session.
     let keyframe = Arc::new(AtomicBool::new(true));
@@ -325,7 +408,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                                 break;
                             }
                             Message::Stop => {
-                                let _ = ev_tx.send(Ctrl::End(t("對方結束了投屏").into(), None));
+                                let _ = ev_tx.send(Ctrl::End(t("對方結束了投影").into(), None));
                                 break;
                             }
                             _ => {}
@@ -347,9 +430,20 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     }
 
     // Audio (§2.2): system loopback → Opus → UDP.
+    // For window captures, try per-process WASAPI loopback (Windows 10 2004+).
     let _audio = if req.audio {
         let (atx, arx) = bounded::<AudioChunk>(64);
-        match start_capture(atx) {
+        let audio_config = match &req.source {
+            SourceKind::Window { id, pid } => {
+                log::debug!("Window capture: requesting per-process audio for PID {pid}");
+                AudioCaptureConfig { target_pid: Some(*pid), target_hwnd: Some(*id) }
+            }
+            _ => {
+                log::debug!("Full monitor/test capture: using system-wide audio");
+                AudioCaptureConfig::default()
+            }
+        };
+        match start_capture_with_config(atx, audio_config) {
             Ok(capt) => {
                 let (sender, running) = (sender.clone(), running.clone());
                 std::thread::Builder::new().name("publisher-audio".into()).spawn(move || {
@@ -378,20 +472,25 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let mut abr = Abr::new(kbps, now_us() / 1000);
     let mut clock = ClockSync::default();
     let mut reduced = false;
-    let mut src_size = (first.width, first.height);
+    let mut src_size = (first.width(), first.height());
     let mut last_ping = Instant::now() - Duration::from_secs(5);
     let mut frames = 0u32;
     let mut fps_at = Instant::now();
-    let mut pending: Option<zapcast_media::VideoFrame> = Some(first);
+    let mut pending: Option<zapcast_media::CapturedFrame> = Some(first);
     // Windows only delivers a captured frame when the screen changes. Keep the
     // last one so a still screen still answers keyframe requests and refreshes
     // the viewer, otherwise one lost packet freezes the picture until something moves.
-    let mut last_frame: Option<zapcast_media::VideoFrame> = None;
+    let mut last_frame: Option<zapcast_media::CapturedFrame> = None;
     let mut last_sent = Instant::now();
     let reason = 'main: loop {
         if stop.load(Ordering::Relaxed) {
             let _ = writer.send(Message::Stop);
             break t("已停止").to_string();
+        }
+        if !udp_warned && udp_watch.udp_blocked(Instant::now()) {
+            udp_warned = true;
+            sh.lock().unwrap().udp_blocked = true;
+            log::warn!("TCP StartOk succeeded but the viewer reported no UDP media");
         }
         if last_ping.elapsed() >= Duration::from_secs(1) {
             last_ping = Instant::now();
@@ -409,8 +508,16 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                     clock.add(s);
                     sh.lock().unwrap().stats.rtt_ms = clock.rtt_us().map(|r| r as f32 / 1000.0);
                 }
-                Ctrl::Stats(loss, _kbps, _fps) => {
-                    sh.lock().unwrap().stats.loss_pct = loss;
+                Ctrl::Stats(loss, kbps, fps) => {
+                    {
+                        let mut g = sh.lock().unwrap();
+                        g.stats.loss_pct = loss;
+                        g.stats.recv_kbps = kbps;
+                        if kbps > 0 || fps > 0.5 {
+                            udp_watch.on_media();
+                            g.udp_blocked = false;
+                        }
+                    }
                     match abr.on_report(loss, now_us() / 1000) {
                         AbrDecision::Keep => {}
                         AbrDecision::SetBitrate(k) => {
@@ -432,6 +539,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                             let mut g = sh.lock().unwrap();
                             g.stats.width = cfg.width;
                             g.stats.height = cfg.height;
+                            g.stats.gpu_path = format!("{}", enc.gpu_status);
                         }
                     }
                 }
@@ -441,6 +549,14 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             Some(f) => f,
             None => match crx.recv_timeout(Duration::from_millis(100)) {
                 Ok(CaptureEvent::Frame(f)) => f,
+                Ok(CaptureEvent::Cursor(update)) => {
+                    if overlay {
+                        if let Err(e) = sender.lock().unwrap().send(StreamKind::Cursor, update.pts_us, false, &update.to_bytes()) {
+                            log::debug!("cursor send: {e}");
+                        }
+                    }
+                    continue;
+                }
                 Ok(CaptureEvent::Ended) => {
                     let _ = writer.send(Message::SourceEnded);
                     break t("要投的視窗已經關閉").into();
@@ -453,7 +569,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
                                 // Periodic refresh of a still screen: send it whole.
                                 keyframe.store(true, Ordering::Relaxed);
                             }
-                            f.pts_us = now_us();
+                            f.set_pts_us(now_us());
                             f
                         }
                         _ => continue,
@@ -463,11 +579,11 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             },
         };
         // Window resized: keep the session, reconfigure the stream (§12.4).
-        if (frame.width, frame.height) != src_size {
-            src_size = (frame.width, frame.height);
+        if (frame.width(), frame.height()) != src_size {
+            src_size = (frame.width(), frame.height());
             let (w, h) = if reduced { reduced_size(src_size.0 & !1, src_size.1 & !1) } else { (src_size.0 & !1, src_size.1 & !1) };
-            cfg.src_width = frame.width;
-            cfg.src_height = frame.height;
+            cfg.src_width = frame.width();
+            cfg.src_height = frame.height();
             cfg.width = (w & !1).max(2);
             cfg.height = (h & !1).max(2);
             cfg.bitrate_kbps = abr.current_kbps();
@@ -477,13 +593,14 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             let mut g = sh.lock().unwrap();
             g.stats.width = cfg.width;
             g.stats.height = cfg.height;
+            g.stats.gpu_path = format!("{}", enc.gpu_status);
         }
         if keyframe.swap(false, Ordering::Relaxed) {
             enc.request_keyframe();
         }
         last_sent = Instant::now();
-        let encoded = enc.encode(&frame);
-        last_frame = Some(frame);
+        last_frame = Some(frame.clone());
+        let encoded = enc.encode_captured(frame);
         match encoded {
             Ok(pkts) => {
                 let mut s = sender.lock().unwrap();
@@ -520,13 +637,62 @@ enum Ctrl {
     End(String, Option<String>),
 }
 
+fn open_encoder(cfg: EncoderConfig, viewer_hevc: bool, allow_hardware: bool, first: &zapcast_media::CapturedFrame) -> anyhow::Result<VideoEncoder> {
+    #[cfg(windows)]
+    {
+        let pipeline = match first {
+            zapcast_media::CapturedFrame::Gpu(f) => match zapcast_media::d3d11::GpuPipeline::from_frame(f) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    log::warn!("publisher: GPU pipeline setup failed: {e}");
+                    None
+                }
+            },
+            zapcast_media::CapturedFrame::Cpu(_) => None,
+        };
+        VideoEncoder::open_with_gpu(cfg, viewer_hevc, allow_hardware, false, pipeline)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = first;
+        VideoEncoder::open_with_gpu(cfg, viewer_hevc, allow_hardware, false, None)
+    }
+}
+
 /// Reopen with the same encoder family that worked, falling back to the whole chain.
 fn reopen(old: &VideoEncoder, cfg: EncoderConfig) -> anyhow::Result<VideoEncoder> {
-    match VideoEncoder::open_candidate(old.candidate, cfg) {
+    match old.reopen(cfg) {
         Ok(e) => Ok(e),
         Err(e) => {
             log::warn!("reopen {} failed: {e}; trying the full chain", old.candidate.ffmpeg_name);
-            VideoEncoder::open(cfg, old.codec() == zapcast_core::proto::VideoCodec::Hevc, true)
+            #[cfg(windows)]
+            {
+                VideoEncoder::open_with_gpu(cfg, old.codec() == zapcast_core::proto::VideoCodec::Hevc, true, false, old.gpu_pipeline())
+            }
+            #[cfg(not(windows))]
+            {
+                VideoEncoder::open(cfg, old.codec() == zapcast_core::proto::VideoCodec::Hevc, true)
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn connect_errors_are_human_readable() {
+        crate::i18n::set(crate::i18n::Lang::ZhTw);
+        let timeout = connect_fail_message("客廳", &Error::from(ErrorKind::TimedOut));
+        assert!(timeout.contains("防火牆"), "{timeout}");
+        assert!(timeout.contains("客廳"), "{timeout}");
+        assert!(!timeout.contains("os error"), "{timeout}");
+        let refused = connect_fail_message("客廳", &Error::from(ErrorKind::ConnectionRefused));
+        assert!(refused.contains("網段"), "{refused}");
+        assert!(!refused.contains("os error"), "{refused}");
+        let win = connect_fail_message("TV", &Error::other("connection timed out (os error 10060)"));
+        assert!(win.contains("防火牆"), "{win}");
     }
 }
