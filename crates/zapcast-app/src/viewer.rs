@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 use zapcast_airplay::{AirPlayEvent, Supervisor, UxPlayConfig};
 use zapcast_core::clock::{sample, ClockSync};
 use zapcast_core::crypto::{pubkey_from_hex, pubkey_to_hex, KeyPair, SessionCrypto};
+use zapcast_core::cursor::{bgra_to_rgba, CursorShape, CursorUpdate};
 use zapcast_core::keyframe::KeyframeGate;
 use zapcast_core::nic::NicChoice;
 use zapcast_core::pairing::{self, PinMode, TrustStore};
-use zapcast_core::proto::{compat, supports_encryption, Compat, ErrorCode, Message, VideoCodec, PROTO_MAJOR, PROTO_MINOR};
+use zapcast_core::proto::{
+    compat, supports_encryption, Compat, ErrorCode, Message, VideoCodec, PROTO_MAJOR, PROTO_MINOR,
+};
 use zapcast_core::session::{Action, DisplayState, MediaKind, Protocol, SessionManager, Source};
 use zapcast_core::{now_us, DEFAULT_SIGNAL_PORT};
 use zapcast_media::audio::{AudioPlayer, OpusDecoder};
@@ -50,6 +53,20 @@ pub struct WebReceiveInfo {
     pub code: String,
 }
 
+/// Cursor bitmap ready for the egui canvas. Pixels are RGBA.
+#[derive(Debug, Clone)]
+pub struct OverlayCursor {
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    pub shape_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ViewerStats {
     pub codec: String,
@@ -70,6 +87,9 @@ pub struct ViewerShared {
     /// Latest decoded picture and a counter that changes with each new one.
     pub frame: Option<VideoFrame>,
     pub frame_seq: u64,
+    /// Pointer drawn on top of the video when the overlay channel is active.
+    pub cursor: Option<OverlayCursor>,
+    pub cursor_seq: u64,
     /// Source name shown briefly when a cast starts (§2.3).
     pub overlay: Option<(String, Instant)>,
     pub stats: ViewerStats,
@@ -114,7 +134,11 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn start(cfg: ViewerConfig) -> anyhow::Result<Self> {
-        let shared = Arc::new(Mutex::new(ViewerShared { trusted: cfg.trusted.clone(), display: Some(DisplayState::Idle), ..Default::default() }));
+        let shared = Arc::new(Mutex::new(ViewerShared {
+            trusted: cfg.trusted.clone(),
+            display: Some(DisplayState::Idle),
+            ..Default::default()
+        }));
         let inner = Arc::new(Inner {
             manager: Mutex::new(SessionManager::new(cfg.confirm_required)),
             cfg: Mutex::new(cfg),
@@ -132,7 +156,9 @@ impl Viewer {
         inner.bind()?;
         inner.start_web();
         let i2 = inner.clone();
-        std::thread::Builder::new().name("viewer-nic-watch".into()).spawn(move || i2.watch_interfaces())?;
+        std::thread::Builder::new()
+            .name("viewer-nic-watch".into())
+            .spawn(move || i2.watch_interfaces())?;
         inner.start_airplay();
         Ok(Viewer { inner, shared })
     }
@@ -157,7 +183,9 @@ impl Viewer {
         let active = self.inner.manager.lock().unwrap().active().cloned();
         if let Some(src) = active {
             match src.protocol {
-                Protocol::Native | Protocol::Web => self.inner.send_conn(src.id, ConnCmd::Reject(t("對方結束了接收").into())),
+                Protocol::Native | Protocol::Web => self
+                    .inner
+                    .send_conn(src.id, ConnCmd::Reject(t("對方結束了接收").into())),
                 Protocol::AirPlay => self.inner.kick_airplay(),
             }
         }
@@ -188,7 +216,11 @@ impl Inner {
     fn bind(self: &Arc<Self>) -> anyhow::Result<()> {
         let cfg = self.cfg.lock().unwrap().clone();
         let ifaces = zapcast_net::selected_interfaces(&cfg.nic);
-        let ips: Vec<IpAddr> = if ifaces.is_empty() { vec![IpAddr::from([127, 0, 0, 1])] } else { ifaces.iter().map(|i| i.ip).collect() };
+        let ips: Vec<IpAddr> = if ifaces.is_empty() {
+            vec![IpAddr::from([127, 0, 0, 1])]
+        } else {
+            ifaces.iter().map(|i| i.ip).collect()
+        };
         // Publish the IP set before any accept loop starts: a loop whose IP isn't
         // in the set exits at once, which left multi-adapter hosts unreachable.
         *self.ips.lock().unwrap() = ips.iter().copied().collect();
@@ -199,7 +231,9 @@ impl Inner {
             port = l.local_addr()?.port();
             listen.push(l.local_addr()?);
             let me = self.clone();
-            std::thread::Builder::new().name("viewer-accept".into()).spawn(move || me.accept_loop(l))?;
+            std::thread::Builder::new()
+                .name("viewer-accept".into())
+                .spawn(move || me.accept_loop(l))?;
         }
         self.shared.lock().unwrap().listen = listen;
         if cfg.advertise {
@@ -212,7 +246,12 @@ impl Inner {
 
     fn advert(&self, port: u16) -> Advert {
         let cfg = self.cfg.lock().unwrap();
-        let busy_by = self.manager.lock().unwrap().active().map(|s| s.name.clone());
+        let busy_by = self
+            .manager
+            .lock()
+            .unwrap()
+            .active()
+            .map(|s| s.name.clone());
         Advert {
             device_id: cfg.device_id.clone(),
             name: cfg.name.clone(),
@@ -225,7 +264,14 @@ impl Inner {
     }
 
     fn republish(&self) {
-        let port = self.shared.lock().unwrap().listen.first().map(|a| a.port()).unwrap_or(DEFAULT_SIGNAL_PORT);
+        let port = self
+            .shared
+            .lock()
+            .unwrap()
+            .listen
+            .first()
+            .map(|a| a.port())
+            .unwrap_or(DEFAULT_SIGNAL_PORT);
         let ad = self.advert(port);
         if let Some(a) = self.advert.lock().unwrap().as_mut() {
             let _ = a.publish(&ad);
@@ -237,14 +283,18 @@ impl Inner {
         while !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_secs(5));
             let nic = self.cfg.lock().unwrap().nic.clone();
-            let now: HashSet<IpAddr> = zapcast_net::selected_interfaces(&nic).iter().map(|i| i.ip).collect();
+            let now: HashSet<IpAddr> = zapcast_net::selected_interfaces(&nic)
+                .iter()
+                .map(|i| i.ip)
+                .collect();
             let before = self.ips.lock().unwrap().clone();
             if !now.is_empty() && now != before {
                 log::info!("network changed: {before:?} -> {now:?}");
                 self.advert.lock().unwrap().take();
                 *self.ips.lock().unwrap() = now; // accept loops on dropped IPs exit by themselves
                 if let Err(e) = self.bind() {
-                    self.shared.lock().unwrap().notice = Some(tf("網路變更後重新綁定失敗：{e}", &[("e", &e)]));
+                    self.shared.lock().unwrap().notice =
+                        Some(tf("網路變更後重新綁定失敗：{e}", &[("e", &e)]));
                 }
             }
         }
@@ -263,13 +313,16 @@ impl Inner {
                 Ok((s, _)) => {
                     let _ = s.set_nonblocking(false);
                     let me = self.clone();
-                    std::thread::Builder::new().name("viewer-conn".into()).spawn(move || {
-                        if let Ok(c) = Conn::new(s) {
-                            if let Err(e) = me.clone().handle(c) {
-                                log::info!("connection ended: {e}");
+                    std::thread::Builder::new()
+                        .name("viewer-conn".into())
+                        .spawn(move || {
+                            if let Ok(c) = Conn::new(s) {
+                                if let Err(e) = me.clone().handle(c) {
+                                    log::info!("connection ended: {e}");
+                                }
                             }
-                        }
-                    }).ok();
+                        })
+                        .ok();
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
@@ -283,7 +336,9 @@ impl Inner {
                 Action::Preempt { old, by } => {
                     changed = true;
                     match old.protocol {
-                        Protocol::Native | Protocol::Web => self.send_conn(old.id, ConnCmd::Preempt(by)),
+                        Protocol::Native | Protocol::Web => {
+                            self.send_conn(old.id, ConnCmd::Preempt(by))
+                        }
                         Protocol::AirPlay => self.kick_airplay(),
                     }
                 }
@@ -293,6 +348,8 @@ impl Inner {
                         let mut s = self.shared.lock().unwrap();
                         s.overlay = Some((src.name.clone(), Instant::now()));
                         s.frame = None;
+                        s.cursor = None;
+                        s.cursor_seq += 1;
                         s.stats = ViewerStats::default();
                     }
                     if let Some(p) = self.audio.lock().unwrap().as_ref() {
@@ -304,13 +361,17 @@ impl Inner {
                 }
                 Action::AskConfirm(src) => self.shared.lock().unwrap().pending_confirm = Some(src),
                 Action::Reject(src) => match src.protocol {
-                    Protocol::Native | Protocol::Web => self.send_conn(src.id, ConnCmd::Reject(t("對方拒絕投影").into())),
+                    Protocol::Native | Protocol::Web => {
+                        self.send_conn(src.id, ConnCmd::Reject(t("對方拒絕投影").into()))
+                    }
                     Protocol::AirPlay => self.kick_airplay(),
                 },
                 Action::ShowStandby => {
                     changed = true;
                     let mut s = self.shared.lock().unwrap();
                     s.frame = None;
+                    s.cursor = None;
+                    s.cursor_seq += 1;
                     s.airplay_meta = (None, None);
                 }
             }
@@ -352,34 +413,68 @@ impl Inner {
     /// Native protocol connection: handshake, pairing, then the session.
     fn handle(self: Arc<Self>, mut conn: Conn) -> Result<(), SignalError> {
         conn.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let Message::Hello { proto_major, proto_minor, device_id, name, caps } = conn.recv()? else {
+        let Message::Hello {
+            proto_major,
+            proto_minor,
+            device_id,
+            name,
+            caps,
+        } = conn.recv()?
+        else {
             return Err(SignalError::BadMessage("expected hello".into()));
         };
         if compat((PROTO_MAJOR, PROTO_MINOR), (proto_major, proto_minor)) == Compat::Incompatible {
-            conn.send(Message::Error { code: ErrorCode::VersionIncompatible, message: format!("viewer speaks v{PROTO_MAJOR}, publisher v{proto_major}") })?;
+            conn.send(Message::Error {
+                code: ErrorCode::VersionIncompatible,
+                message: format!("viewer speaks v{PROTO_MAJOR}, publisher v{proto_major}"),
+            })?;
             return Ok(());
         }
         let cfg = self.cfg.lock().unwrap().clone();
         // Pairing / authentication (§12.13). Keep the pairing key for media-key binding.
         let mut pairing_key: Option<[u8; 32]> = None;
         if cfg.pin_mode != PinMode::Off {
-            let known = if cfg.pin_mode == PinMode::Fixed { cfg.trusted.key(&device_id) } else { None };
+            let known = if cfg.pin_mode == PinMode::Fixed {
+                cfg.trusted.key(&device_id)
+            } else {
+                None
+            };
             if let Some(key) = known {
                 let nonce = pairing::random_nonce();
-                conn.send(Message::Welcome { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, name: cfg.name.clone(), caps: crate::local_caps(), pair_nonce: None, auth_nonce: Some(nonce.clone()) })?;
+                conn.send(Message::Welcome {
+                    proto_major: PROTO_MAJOR,
+                    proto_minor: PROTO_MINOR,
+                    name: cfg.name.clone(),
+                    caps: crate::local_caps(),
+                    pair_nonce: None,
+                    auth_nonce: Some(nonce.clone()),
+                })?;
                 conn.set_auth(key, nonce);
                 pairing_key = Some(key);
             } else {
-                let pin = if cfg.pin_mode == PinMode::Random { pairing::random_pin() } else { cfg.fixed_pin.clone() };
+                let pin = if cfg.pin_mode == PinMode::Random {
+                    pairing::random_pin()
+                } else {
+                    cfg.fixed_pin.clone()
+                };
                 if cfg.pin_mode == PinMode::Random {
                     self.shared.lock().unwrap().pairing_pin = Some(pin.clone());
                 }
                 let nonce = pairing::random_nonce();
-                conn.send(Message::Welcome { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, name: cfg.name.clone(), caps: crate::local_caps(), pair_nonce: Some(nonce.clone()), auth_nonce: None })?;
+                conn.send(Message::Welcome {
+                    proto_major: PROTO_MAJOR,
+                    proto_minor: PROTO_MINOR,
+                    name: cfg.name.clone(),
+                    caps: crate::local_caps(),
+                    pair_nonce: Some(nonce.clone()),
+                    auth_nonce: None,
+                })?;
                 conn.set_read_timeout(Some(Duration::from_secs(120)))?;
                 let res = conn.recv();
                 self.shared.lock().unwrap().pairing_pin = None;
-                let Message::Pair { proof, .. } = res? else { return Err(SignalError::BadMessage("expected pair".into())) };
+                let Message::Pair { proof, .. } = res? else {
+                    return Err(SignalError::BadMessage("expected pair".into()));
+                };
                 match pairing::verify_proof(&pin, &nonce, &device_id, &proof) {
                     Some(key) => {
                         conn.send(Message::PairResult { ok: true })?;
@@ -399,26 +494,51 @@ impl Inner {
                 }
             }
         } else {
-            conn.send(Message::Welcome { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, name: cfg.name.clone(), caps: crate::local_caps(), pair_nonce: None, auth_nonce: None })?;
+            conn.send(Message::Welcome {
+                proto_major: PROTO_MAJOR,
+                proto_minor: PROTO_MINOR,
+                name: cfg.name.clone(),
+                caps: crate::local_caps(),
+                pair_nonce: None,
+                auth_nonce: None,
+            })?;
         }
         conn.set_read_timeout(Some(Duration::from_secs(30)))?;
         let (codec, audio) = loop {
             match conn.recv()? {
                 Message::Start { codec, audio, .. } => break (codec, audio),
-                Message::Ping { t1 } => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+                Message::Ping { t1 } => conn.send(Message::Pong {
+                    t1,
+                    t2: now_us(),
+                    t3: now_us(),
+                })?,
                 Message::Stop => return Ok(()),
                 other => log::debug!("ignored before start: {other:?}"),
             }
         };
-        if !caps.iter().any(|c| c == codec.cap_name()) && !crate::local_caps().iter().any(|c| c == codec.cap_name()) {
-            conn.send(Message::Error { code: ErrorCode::CodecUnsupported, message: format!("{codec:?}") })?;
+        if !caps.iter().any(|c| c == codec.cap_name())
+            && !crate::local_caps().iter().any(|c| c == codec.cap_name())
+        {
+            conn.send(Message::Error {
+                code: ErrorCode::CodecUnsupported,
+                message: format!("{codec:?}"),
+            })?;
             return Ok(());
         }
         let use_encryption = supports_encryption(&caps, &crate::local_caps());
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = bounded::<ConnCmd>(8);
         self.conns.lock().unwrap().insert(id, tx);
-        let result = self.clone().session(conn, id, name, codec, audio, rx, use_encryption, pairing_key);
+        let result = self.clone().session(
+            conn,
+            id,
+            name,
+            codec,
+            audio,
+            rx,
+            use_encryption,
+            pairing_key,
+        );
         self.conns.lock().unwrap().remove(&id);
         let acts = self.manager.lock().unwrap().ended(id);
         self.apply(acts);
@@ -436,7 +556,12 @@ impl Inner {
         use_encryption: bool,
         pairing_key: Option<[u8; 32]>,
     ) -> Result<(), SignalError> {
-        let src = Source { id, protocol: Protocol::Native, kind: MediaKind::Mirror, name: name.clone() };
+        let src = Source {
+            id,
+            protocol: Protocol::Native,
+            kind: MediaKind::Mirror,
+            name: name.clone(),
+        };
         let acts = self.manager.lock().unwrap().request(src);
         self.apply(acts);
         // Wait for the decision (instant unless the user must confirm).
@@ -456,14 +581,24 @@ impl Inner {
                 Err(_) => {}
             }
             if Instant::now() > deadline {
-                conn.send(Message::Rejected { reason: t("對方沒有回應").into() })?;
+                conn.send(Message::Rejected {
+                    reason: t("對方沒有回應").into(),
+                })?;
                 return Ok(());
             }
             match conn.recv() {
                 Ok(Message::Stop) => return Ok(()),
-                Ok(Message::Ping { t1 }) => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+                Ok(Message::Ping { t1 }) => conn.send(Message::Pong {
+                    t1,
+                    t2: now_us(),
+                    t3: now_us(),
+                })?,
                 Ok(_) => {}
-                Err(SignalError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(SignalError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -481,7 +616,11 @@ impl Inner {
         if use_encryption {
             let our_keypair = KeyPair::generate();
             let our_pubkey_hex = pubkey_to_hex(&our_keypair.public_bytes());
-            conn.send(Message::StartOk { udp_port: media.port, session_id, enc_pubkey: Some(our_pubkey_hex) })?;
+            conn.send(Message::StartOk {
+                udp_port: media.port,
+                session_id,
+                enc_pubkey: Some(our_pubkey_hex),
+            })?;
 
             conn.set_read_timeout(Some(Duration::from_millis(500)))?;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -490,35 +629,57 @@ impl Inner {
                 match conn.recv() {
                     Ok(Message::EncryptionReady { pubkey }) => {
                         let Some(pub_pubkey) = pubkey_from_hex(&pubkey) else {
-                            conn.send(Message::Error { code: ErrorCode::AuthFailed, message: "invalid encryption public key".into() })?;
+                            conn.send(Message::Error {
+                                code: ErrorCode::AuthFailed,
+                                message: "invalid encryption public key".into(),
+                            })?;
                             return Ok(());
                         };
                         let shared_secret = match our_keypair.diffie_hellman(&pub_pubkey) {
                             Ok(s) => s,
                             Err(_) => {
-                                conn.send(Message::Error { code: ErrorCode::AuthFailed, message: "weak encryption public key".into() })?;
+                                conn.send(Message::Error {
+                                    code: ErrorCode::AuthFailed,
+                                    message: "weak encryption public key".into(),
+                                })?;
                                 return Ok(());
                             }
                         };
-                        let crypto = SessionCrypto::derive(&shared_secret, session_id, pairing_key.as_ref());
+                        let crypto =
+                            SessionCrypto::derive(&shared_secret, session_id, pairing_key.as_ref());
                         media.set_crypto(crypto);
                         log::info!("media encryption enabled (ChaCha20-Poly1305)");
                         attached = true;
                         break;
                     }
                     Ok(Message::Stop) => return Ok(()),
-                    Ok(Message::Ping { t1 }) => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+                    Ok(Message::Ping { t1 }) => conn.send(Message::Pong {
+                        t1,
+                        t2: now_us(),
+                        t3: now_us(),
+                    })?,
                     Ok(_) => {}
-                    Err(SignalError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(SignalError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
                     Err(e) => return Err(e),
                 }
             }
             if !attached {
-                conn.send(Message::Error { code: ErrorCode::AuthFailed, message: "media encryption handshake timed out".into() })?;
+                conn.send(Message::Error {
+                    code: ErrorCode::AuthFailed,
+                    message: "media encryption handshake timed out".into(),
+                })?;
                 return Ok(());
             }
         } else {
-            conn.send(Message::StartOk { udp_port: media.port, session_id, enc_pubkey: None })?;
+            conn.send(Message::StartOk {
+                udp_port: media.port,
+                session_id,
+                enc_pubkey: None,
+            })?;
         }
 
         let gate = Arc::new(Mutex::new(KeyframeGate::default()));
@@ -529,57 +690,105 @@ impl Inner {
         let player = if audio { self.audio_player() } else { None };
         // Video decode thread.
         {
-            let (vrx, shared, gate, codec_now, running, clock, decoded, player) = (media.video_rx.clone(), self.shared.clone(), gate.clone(), codec_now.clone(), running.clone(), clock.clone(), decoded.clone(), player.clone());
-            std::thread::Builder::new().name("viewer-decode".into()).spawn(move || {
-                let mut cur = *codec_now.lock().unwrap();
-                let mut dec = VideoDecoder::new(cur).ok();
-                while running.load(Ordering::Relaxed) {
-                    let Ok(f) = vrx.recv_timeout(Duration::from_millis(200)) else { continue };
-                    let want = *codec_now.lock().unwrap();
-                    if want != cur || dec.is_none() {
-                        cur = want;
-                        dec = VideoDecoder::new(cur).ok();
-                    }
-                    let Some(d) = dec.as_mut() else { continue };
-                    match d.decode(&f.data, f.pts_us) {
-                        Ok(pics) => {
-                            if f.keyframe && !pics.is_empty() {
-                                gate.lock().unwrap().on_keyframe();
-                            }
-                            if let Some(p) = pics.into_iter().last() {
-                                let lat = clock.lock().unwrap().to_local(p.pts_us).map(|l| (now_us() as i64 - l) as f32 / 1000.0);
-                                if let Some(pl) = &player {
-                                    pl.video_shown(p.pts_us);
+            let (vrx, shared, gate, codec_now, running, clock, decoded, player) = (
+                media.video_rx.clone(),
+                self.shared.clone(),
+                gate.clone(),
+                codec_now.clone(),
+                running.clone(),
+                clock.clone(),
+                decoded.clone(),
+                player.clone(),
+            );
+            std::thread::Builder::new()
+                .name("viewer-decode".into())
+                .spawn(move || {
+                    let mut cur = *codec_now.lock().unwrap();
+                    let mut dec = VideoDecoder::new(cur).ok();
+                    while running.load(Ordering::Relaxed) {
+                        let Ok(f) = vrx.recv_timeout(Duration::from_millis(200)) else {
+                            continue;
+                        };
+                        let want = *codec_now.lock().unwrap();
+                        if want != cur || dec.is_none() {
+                            cur = want;
+                            dec = VideoDecoder::new(cur).ok();
+                        }
+                        let Some(d) = dec.as_mut() else { continue };
+                        match d.decode(&f.data, f.pts_us) {
+                            Ok(pics) => {
+                                if f.keyframe && !pics.is_empty() {
+                                    gate.lock().unwrap().on_keyframe();
                                 }
-                                decoded.fetch_add(1, Ordering::Relaxed);
-                                let mut s = shared.lock().unwrap();
-                                s.stats.width = p.width;
-                                s.stats.height = p.height;
-                                s.stats.latency_ms = lat;
-                                s.frame = Some(p);
-                                s.frame_seq += 1;
+                                if let Some(p) = pics.into_iter().last() {
+                                    let lat = clock
+                                        .lock()
+                                        .unwrap()
+                                        .to_local(p.pts_us)
+                                        .map(|l| (now_us() as i64 - l) as f32 / 1000.0);
+                                    if let Some(pl) = &player {
+                                        pl.video_shown(p.pts_us);
+                                    }
+                                    decoded.fetch_add(1, Ordering::Relaxed);
+                                    let mut s = shared.lock().unwrap();
+                                    s.stats.width = p.width;
+                                    s.stats.height = p.height;
+                                    s.stats.latency_ms = lat;
+                                    s.frame = Some(p);
+                                    s.frame_seq += 1;
+                                }
+                            }
+                            Err(e) => {
+                                log::debug!("decode error: {e}");
+                                gate.lock().unwrap().on_damage(now_us() / 1000);
                             }
                         }
-                        Err(e) => {
-                            log::debug!("decode error: {e}");
-                            gate.lock().unwrap().on_damage(now_us() / 1000);
-                        }
                     }
-                }
-            }).ok();
+                })
+                .ok();
+        }
+        // Cursor overlay thread: independent of video so the pointer stays low-latency.
+        {
+            let (crx, shared, running) = (
+                media.cursor_rx.clone(),
+                self.shared.clone(),
+                running.clone(),
+            );
+            std::thread::Builder::new()
+                .name("viewer-cursor".into())
+                .spawn(move || {
+                    let mut cached: Option<CursorShape> = None;
+                    while running.load(Ordering::Relaxed) {
+                        let Ok(f) = crx.recv_timeout(Duration::from_millis(200)) else {
+                            continue;
+                        };
+                        let Some(update) = CursorUpdate::from_bytes(&f.data) else {
+                            continue;
+                        };
+                        apply_cursor(&shared, &mut cached, update);
+                    }
+                })
+                .ok();
         }
         // Audio decode thread.
         if let Some(pl) = player.clone() {
             let (arx, running) = (media.audio_rx.clone(), running.clone());
-            std::thread::Builder::new().name("viewer-audio".into()).spawn(move || {
-                let Ok(mut dec) = OpusDecoder::new() else { return };
-                while running.load(Ordering::Relaxed) {
-                    let Ok(f) = arx.recv_timeout(Duration::from_millis(200)) else { continue };
-                    if let Ok(pcm) = dec.decode(&f.data) {
-                        pl.push(f.pts_us, pcm);
+            std::thread::Builder::new()
+                .name("viewer-audio".into())
+                .spawn(move || {
+                    let Ok(mut dec) = OpusDecoder::new() else {
+                        return;
+                    };
+                    while running.load(Ordering::Relaxed) {
+                        let Ok(f) = arx.recv_timeout(Duration::from_millis(200)) else {
+                            continue;
+                        };
+                        if let Ok(pcm) = dec.decode(&f.data) {
+                            pl.push(f.pts_us, pcm);
+                        }
                     }
-                }
-            }).ok();
+                })
+                .ok();
         }
         self.shared.lock().unwrap().stats.codec = codec.cap_name().to_uppercase();
 
@@ -605,7 +814,9 @@ impl Inner {
                 }
             }
             if !self.ips.lock().unwrap().contains(&local_ip) && !local_ip.is_loopback() {
-                break Err(SignalError::BadMessage("network interface went away".into()));
+                break Err(SignalError::BadMessage(
+                    "network interface went away".into(),
+                ));
             }
             let now = Instant::now();
             if now.duration_since(last_ping) >= Duration::from_secs(2) {
@@ -630,7 +841,11 @@ impl Inner {
                         conn.send(Message::KeyframeRequest)?;
                     }
                 }
-                conn.send(Message::Stats { loss_pct: loss, recv_kbps: kbps, fps })?;
+                conn.send(Message::Stats {
+                    loss_pct: loss,
+                    recv_kbps: kbps,
+                    fps,
+                })?;
                 let drift = player.as_ref().map(|p| p.drift_us() as f32 / 1000.0);
                 let mut s = self.shared.lock().unwrap();
                 s.stats.fps = fps;
@@ -650,7 +865,11 @@ impl Inner {
                     last_heard = Instant::now();
                     match msg {
                         Message::Stop | Message::SourceEnded => break Ok(()),
-                        Message::Ping { t1 } => conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?,
+                        Message::Ping { t1 } => conn.send(Message::Pong {
+                            t1,
+                            t2: now_us(),
+                            t3: now_us(),
+                        })?,
                         Message::Pong { t1, t2, t3 } => {
                             let mut c = clock.lock().unwrap();
                             c.add(sample(t1, t2, t3, now_us()));
@@ -658,12 +877,18 @@ impl Inner {
                         }
                         Message::Reconfigure { codec, .. } => {
                             *codec_now.lock().unwrap() = codec;
-                            self.shared.lock().unwrap().stats.codec = codec.cap_name().to_uppercase();
+                            self.shared.lock().unwrap().stats.codec =
+                                codec.cap_name().to_uppercase();
                         }
                         other => log::debug!("viewer ignored {other:?}"),
                     }
                 }
-                Err(SignalError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                Err(SignalError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
                     // Publisher pings every second; 5 s of silence means it slept or left (§12.7).
                     if last_heard.elapsed() > Duration::from_secs(5) {
                         break Err(SignalError::Closed);
@@ -673,6 +898,11 @@ impl Inner {
             }
         };
         running.store(false, Ordering::Relaxed);
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.cursor = None;
+            s.cursor_seq += 1;
+        }
         result
     }
 
@@ -682,47 +912,83 @@ impl Inner {
         if !cfg.web_receive {
             return;
         }
-        let ips: Vec<IpAddr> = self.ips.lock().unwrap().iter().copied().filter(|ip| !ip.is_unspecified()).collect();
+        let ips: Vec<IpAddr> = self
+            .ips
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_unspecified())
+            .collect();
         // A fixed PIN doubles as the browser code, so people only learn one number.
-        let code = (cfg.pin_mode == PinMode::Fixed && !cfg.fixed_pin.trim().is_empty()).then(|| cfg.fixed_pin.trim().to_string());
+        let code = (cfg.pin_mode == PinMode::Fixed && !cfg.fixed_pin.trim().is_empty())
+            .then(|| cfg.fixed_pin.trim().to_string());
         let dir = crate::settings::config_dir().join("web");
-        match SendServer::start(&cfg.name, code, &dir, &ips, zapcast_web::SEND_HTTP_PORT, zapcast_web::SEND_HTTPS_PORT) {
+        match SendServer::start(
+            &cfg.name,
+            code,
+            &dir,
+            &ips,
+            zapcast_web::SEND_HTTP_PORT,
+            zapcast_web::SEND_HTTPS_PORT,
+        ) {
             Ok(srv) => {
                 let srv = Arc::new(srv);
                 let mut sorted = ips.clone();
                 sorted.sort_by_key(|ip| (ip.is_loopback(), *ip));
                 let urls = sorted.iter().map(|ip| srv.guide_url(*ip)).collect();
-                self.shared.lock().unwrap().web = Some(WebReceiveInfo { urls, code: srv.access.code().to_string() });
+                self.shared.lock().unwrap().web = Some(WebReceiveInfo {
+                    urls,
+                    code: srv.access.code().to_string(),
+                });
                 *self.web.lock().unwrap() = Some(srv.clone());
                 let me = self.clone();
-                std::thread::Builder::new().name("viewer-web".into()).spawn(move || me.web_loop(srv)).ok();
+                std::thread::Builder::new()
+                    .name("viewer-web".into())
+                    .spawn(move || me.web_loop(srv))
+                    .ok();
             }
             Err(e) => {
                 log::warn!("web receive: {e}");
-                self.shared.lock().unwrap().notice = Some(tf("網頁投影無法啟動：{e}", &[("e", &e)]));
+                self.shared.lock().unwrap().notice =
+                    Some(tf("網頁投影無法啟動：{e}", &[("e", &e)]));
             }
         }
     }
 
     fn web_loop(self: Arc<Self>, srv: Arc<SendServer>) {
         while !self.stop.load(Ordering::Relaxed) {
-            let Ok(cast) = srv.incoming.recv_timeout(Duration::from_millis(300)) else { continue };
+            let Ok(cast) = srv.incoming.recv_timeout(Duration::from_millis(300)) else {
+                continue;
+            };
             let me = self.clone();
-            std::thread::Builder::new().name("viewer-web-cast".into()).spawn(move || me.handle_web(cast)).ok();
+            std::thread::Builder::new()
+                .name("viewer-web-cast".into())
+                .spawn(move || me.handle_web(cast))
+                .ok();
         }
     }
 
     /// One browser cast or camera: ask the session manager, then decode what it sends.
     fn handle_web(self: Arc<Self>, cast: IncomingCast) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let base = if cast.name.is_empty() { t("瀏覽器").to_string() } else { cast.name.clone() };
+        let base = if cast.name.is_empty() {
+            t("瀏覽器").to_string()
+        } else {
+            cast.name.clone()
+        };
         let name = match cast.mode {
             CastMode::Camera => tf("{name} 的鏡頭", &[("name", &base)]),
             CastMode::Screen => base,
         };
         let (tx, rx) = bounded::<ConnCmd>(8);
         self.conns.lock().unwrap().insert(id, tx);
-        let src = Source { id, protocol: Protocol::Web, kind: MediaKind::Mirror, name: name.clone() };
+        let src = Source {
+            id,
+            protocol: Protocol::Web,
+            kind: MediaKind::Mirror,
+            name: name.clone(),
+        };
         let acts = self.manager.lock().unwrap().request(src);
         self.apply(acts);
         let end = self.clone().web_session(&cast, &rx);
@@ -759,18 +1025,28 @@ impl Inner {
             if cast.state.lock().unwrap().is_over() {
                 return ended("");
             }
-            if let Ok(IngestEvent::Closed) = cast.ingest.events.recv_timeout(Duration::from_millis(100)) {
+            if let Ok(IngestEvent::Closed) =
+                cast.ingest.events.recv_timeout(Duration::from_millis(100))
+            {
                 return ended("");
             }
         }
         *cast.state.lock().unwrap() = CastState::Live;
         cast.ingest.request_keyframe();
-        let player = if cast.audio { self.audio_player() } else { None };
+        let player = if cast.audio {
+            self.audio_player()
+        } else {
+            None
+        };
         let mut dec = match VideoDecoder::new(VideoCodec::H264) {
             Ok(d) => d,
             Err(e) => return ended(&e.to_string()),
         };
-        let mut opus = if player.is_some() { OpusDecoder::new().ok() } else { None };
+        let mut opus = if player.is_some() {
+            OpusDecoder::new().ok()
+        } else {
+            None
+        };
         self.shared.lock().unwrap().stats.codec = "H264 (WebRTC)".into();
         let (mut frames, mut bytes) = (0u32, 0usize);
         let mut tick = Instant::now();
@@ -790,7 +1066,11 @@ impl Inner {
                 return ended("");
             }
             match cast.ingest.events.recv_timeout(Duration::from_millis(200)) {
-                Ok(IngestEvent::Video { data, keyframe, pts_us }) => {
+                Ok(IngestEvent::Video {
+                    data,
+                    keyframe,
+                    pts_us,
+                }) => {
                     bytes += data.len();
                     if waiting_key && !keyframe {
                         continue;
@@ -858,19 +1138,27 @@ impl Inner {
             PinMode::Fixed => Some(cfg.fixed_pin.clone()),
             PinMode::Random => Some(pairing::random_pin()),
         };
-        self.shared.lock().unwrap().airplay_pin = if cfg.pin_mode == PinMode::Random { ux.pin.clone() } else { None };
+        self.shared.lock().unwrap().airplay_pin = if cfg.pin_mode == PinMode::Random {
+            ux.pin.clone()
+        } else {
+            None
+        };
         let sup = Supervisor::new(ux);
         let events = sup.events();
         match sup.start() {
             Ok(()) => self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into(),
             Err(e) => {
-                self.shared.lock().unwrap().airplay_status = tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
+                self.shared.lock().unwrap().airplay_status =
+                    tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
                 return;
             }
         }
         *self.airplay.lock().unwrap() = Some(sup);
         let me = self.clone();
-        std::thread::Builder::new().name("airplay-events".into()).spawn(move || me.airplay_loop(events)).ok();
+        std::thread::Builder::new()
+            .name("airplay-events".into())
+            .spawn(move || me.airplay_loop(events))
+            .ok();
     }
 
     fn kick_airplay(&self) {
@@ -882,16 +1170,32 @@ impl Inner {
     fn airplay_loop(self: Arc<Self>, events: Receiver<AirPlayEvent>) {
         let mut client_name: Option<String> = None;
         while !self.stop.load(Ordering::Relaxed) {
-            let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) else { continue };
+            let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) else {
+                continue;
+            };
             let current = *self.airplay_source.lock().unwrap();
             match ev {
                 AirPlayEvent::ClientConnected { name } => client_name = name.or(client_name),
                 AirPlayEvent::MirrorStarted | AirPlayEvent::AudioOnlyStarted => {
-                    let kind = if matches!(ev, AirPlayEvent::MirrorStarted) { MediaKind::Mirror } else { MediaKind::AudioOnly };
-                    let id = current.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
+                    let kind = if matches!(ev, AirPlayEvent::MirrorStarted) {
+                        MediaKind::Mirror
+                    } else {
+                        MediaKind::AudioOnly
+                    };
+                    let id =
+                        current.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
                     *self.airplay_source.lock().unwrap() = Some(id);
-                    let src = Source { id, protocol: Protocol::AirPlay, kind, name: client_name.clone().unwrap_or_else(|| "iPhone".into()) };
-                    self.shared.lock().unwrap().airplay_status = if kind == MediaKind::Mirror { t("AirPlay 鏡像中").into() } else { t("AirPlay 音樂播放中").into() };
+                    let src = Source {
+                        id,
+                        protocol: Protocol::AirPlay,
+                        kind,
+                        name: client_name.clone().unwrap_or_else(|| "iPhone".into()),
+                    };
+                    self.shared.lock().unwrap().airplay_status = if kind == MediaKind::Mirror {
+                        t("AirPlay 鏡像中").into()
+                    } else {
+                        t("AirPlay 音樂播放中").into()
+                    };
                     let acts = self.manager.lock().unwrap().request(src);
                     self.apply(acts);
                 }
@@ -911,7 +1215,9 @@ impl Inner {
                     }
                     client_name = None;
                     self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into();
-                    if matches!(ev, AirPlayEvent::ProcessExited { .. }) && !self.stop.load(Ordering::Relaxed) {
+                    if matches!(ev, AirPlayEvent::ProcessExited { .. })
+                        && !self.stop.load(Ordering::Relaxed)
+                    {
                         std::thread::sleep(Duration::from_secs(2));
                         if let Some(a) = self.airplay.lock().unwrap().as_ref() {
                             if !a.is_running() {
@@ -926,6 +1232,61 @@ impl Inner {
     }
 }
 
+fn apply_cursor(
+    shared: &Mutex<ViewerShared>,
+    cached: &mut Option<CursorShape>,
+    update: CursorUpdate,
+) {
+    if let Some(shape) = update.shape {
+        if shape.is_reference() {
+            if cached.as_ref().map(|c| c.shape_id) != Some(shape.shape_id) {
+                // Wait for the full bitmap; keep the last drawn pointer.
+                let mut s = shared.lock().unwrap();
+                if let Some(cur) = s.cursor.as_mut() {
+                    cur.x = update.position.x;
+                    cur.y = update.position.y;
+                    cur.visible = update.position.visible && !cur.rgba.is_empty();
+                    s.cursor_seq += 1;
+                }
+                return;
+            }
+        } else {
+            *cached = Some(shape);
+        }
+    }
+    let mut s = shared.lock().unwrap();
+    if !update.position.visible {
+        s.cursor = Some(OverlayCursor {
+            x: update.position.x,
+            y: update.position.y,
+            visible: false,
+            shape_id: cached.as_ref().map(|c| c.shape_id).unwrap_or(0),
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: Vec::new(),
+        });
+        s.cursor_seq += 1;
+        return;
+    }
+    let Some(shape) = cached.as_ref() else { return };
+    s.cursor = Some(OverlayCursor {
+        x: update.position.x,
+        y: update.position.y,
+        visible: true,
+        shape_id: shape.shape_id,
+        width: shape.width,
+        height: shape.height,
+        hotspot_x: shape.hotspot_x,
+        hotspot_y: shape.hotspot_y,
+        rgba: bgra_to_rgba(&shape.pixels),
+    });
+    s.cursor_seq += 1;
+}
+
 fn conn_local_ip(conn: &Conn) -> IpAddr {
-    conn.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]))
+    conn.local_addr()
+        .map(|a| a.ip())
+        .unwrap_or(IpAddr::from([0, 0, 0, 0]))
 }

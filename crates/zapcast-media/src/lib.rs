@@ -4,7 +4,10 @@
 
 pub mod audio;
 pub mod capture;
+pub mod cursor_shape;
 pub mod decoder;
+#[cfg(windows)]
+pub mod dxgi;
 pub mod encoder;
 mod loopback;
 

@@ -9,6 +9,7 @@ use crate::views::{self, CastPhase, Chrome, DeviceRow, DeviceStatus, SourceArt, 
 use eframe::egui;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
+use zapcast_core::cursor::cursor_overlay_rect;
 use zapcast_core::layout::letterbox;
 use zapcast_core::pairing::PinMode;
 use zapcast_core::session::{DisplayState, MediaKind};
@@ -54,6 +55,9 @@ pub struct ZapApp {
     viewer_err: Option<String>,
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
+    cursor_tex: Option<egui::TextureHandle>,
+    cursor_shape_id: u64,
+    shown_cursor_seq: u64,
     fullscreen: bool,
     // Shared
     show_settings: bool,
@@ -139,6 +143,9 @@ impl ZapApp {
             viewer_err: None,
             texture: None,
             shown_seq: 0,
+            cursor_tex: None,
+            cursor_shape_id: 0,
+            shown_cursor_seq: 0,
             fullscreen: false,
             show_settings: false,
             settings_tab: 0,
@@ -161,6 +168,7 @@ impl ZapApp {
         self.viewer = None;
         self.browser = None;
         self.texture = None;
+        self.cursor_tex = None;
         match self.settings.mode {
             Mode::Publisher => {
                 crate::power::keep_awake(false);
@@ -564,7 +572,24 @@ impl ZapApp {
         let has_video = g.frame.is_some() && display == DisplayState::Casting && g.active.as_ref().map(|a| a.kind == MediaKind::Mirror).unwrap_or(false);
         if !has_video {
             self.texture = None;
+            self.cursor_tex = None;
         }
+        if g.cursor_seq != self.shown_cursor_seq {
+            self.shown_cursor_seq = g.cursor_seq;
+            if let Some(c) = g.cursor.as_ref().filter(|c| c.visible && c.width > 0 && c.height > 0 && c.rgba.len() == (c.width * c.height * 4) as usize) {
+                if self.cursor_shape_id != c.shape_id || self.cursor_tex.is_none() {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([c.width as usize, c.height as usize], &c.rgba);
+                    match &mut self.cursor_tex {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => self.cursor_tex = Some(ctx.load_texture("cursor", img, egui::TextureOptions::LINEAR)),
+                    }
+                    self.cursor_shape_id = c.shape_id;
+                }
+            } else {
+                self.cursor_tex = None;
+            }
+        }
+        let overlay_cursor = g.cursor.clone();
         let just_started = g.overlay.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(3));
         let stats = g.stats.clone();
         let pending = g.pending_confirm.clone();
@@ -604,6 +629,11 @@ impl ZapApp {
                 let r = letterbox(w as u32, h as u32, rect.width(), rect.height());
                 let dst = egui::Rect::from_min_size(rect.min + egui::vec2(r.x, r.y), egui::vec2(r.w, r.h));
                 ui.painter().image(tex.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                if let (Some(cur), Some(ctex)) = (overlay_cursor.as_ref().filter(|c| c.visible), &self.cursor_tex) {
+                    let cr = cursor_overlay_rect(cur.x, cur.y, cur.hotspot_x, cur.hotspot_y, cur.width, cur.height, w as u32, h as u32, &r);
+                    let cdst = egui::Rect::from_min_size(rect.min + egui::vec2(cr.x, cr.y), egui::vec2(cr.w, cr.h));
+                    ui.painter().image(ctex.id(), cdst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                }
                 let moved = ui.input(|i| i.pointer.time_since_last_movement() < 2.5 && i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
                 let stats_text = self.settings.show_stats.then(|| {
                     format!(
