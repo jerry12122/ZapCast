@@ -43,4 +43,18 @@ mod tests {
         assert!(SEND_HTML.contains("{{name}}"));
         assert!(GUIDE_HTML.contains("{{https}}"));
     }
+
+    #[test]
+    fn watch_page_does_not_reset_the_video_on_every_track() {
+        assert!(WATCH_HTML.contains("if (v.srcObject !== stream) v.srcObject = stream;"));
+        assert!(!WATCH_HTML.contains("connectionState === \"failed\" || pc.connectionState === \"disconnected\""));
+        assert!(WATCH_HTML.contains("pc.connectionState === \"disconnected\""));
+    }
+
+    #[test]
+    fn send_page_prefers_baseline_h264_without_b_frames() {
+        assert!(SEND_HTML.contains("42e01f"));
+        assert!(SEND_HTML.contains("42001f"));
+        assert!(SEND_HTML.contains("packetization-mode=1"));
+    }
 }

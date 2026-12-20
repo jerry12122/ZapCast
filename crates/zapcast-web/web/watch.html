@@ -80,11 +80,27 @@ async function connect() {
   pc.addTransceiver("video", { direction: "recvonly" });
   pc.addTransceiver("audio", { direction: "recvonly" });
   const stream = new MediaStream();
-  pc.ontrack = (e) => { stream.addTrack(e.track); v.srcObject = stream; };
+  pc.ontrack = (e) => {
+    stream.addTrack(e.track);
+    // Reassigning srcObject resets the video element and flashes the picture.
+    if (v.srcObject !== stream) v.srcObject = stream;
+  };
   pc.onconnectionstatechange = () => {
     if (!pc) return;
-    if (pc.connectionState === "connected") show(T.waiting);
-    if (pc.connectionState === "failed" || pc.connectionState === "disconnected") { show(T.lost); retry = setTimeout(connect, 2000); }
+    if (pc.connectionState === "connected") {
+      clearTimeout(retry);
+      if (v.videoWidth) hideMsg();
+      else show(T.waiting);
+    }
+    if (pc.connectionState === "failed") { show(T.lost); retry = setTimeout(connect, 2000); }
+    if (pc.connectionState === "disconnected") {
+      // ICE often passes through disconnected and recovers. Reconnecting at once
+      // tears down a live picture.
+      show(T.lost);
+      retry = setTimeout(() => {
+        if (pc && pc.connectionState !== "connected" && pc.connectionState !== "connecting") connect();
+      }, 3000);
+    }
   };
   await pc.setLocalDescription(await pc.createOffer());
   await waitIce(pc);

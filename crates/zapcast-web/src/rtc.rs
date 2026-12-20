@@ -17,6 +17,9 @@ use zapcast_core::now_us;
 
 /// Give up on a browser that never finishes connecting.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// ICE `Disconnected` often recovers on a phone. Tearing the cast down at once
+/// drops the picture and looks like a flash.
+const DISCONNECT_GRACE: Duration = Duration::from_secs(5);
 /// How often the per-browser thread looks for new media to send.
 const MEDIA_POLL: Duration = Duration::from_millis(4);
 
@@ -108,8 +111,21 @@ impl Driver {
     }
 }
 
-fn is_gone(e: &Event) -> bool {
+fn ice_disconnected(e: &Event) -> bool {
     matches!(e, Event::IceConnectionStateChange(IceConnectionState::Disconnected))
+}
+
+fn ice_connected(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed)
+    )
+}
+
+/// True when a broken access unit should be discarded. A non-contiguous non-keyframe
+/// paints garbage and looks like a flash; a keyframe can restart the decoder.
+pub fn accept_video_unit(contiguous: bool, keyframe: bool) -> bool {
+    contiguous || keyframe
 }
 
 /// Pick the H.264 payload type a browser can always decode: packetization mode 1,
@@ -316,6 +332,7 @@ fn run_sender(mut d: Driver, rx: Receiver<Media>, flags: &PeerFlags, key_wanted:
     let (mut vmid, mut amid): (Option<Mid>, Option<Mid>) = (None, None);
     let (mut vpt, mut apt): (Option<Pt>, Option<Pt>) = (None, None);
     let mut events = Vec::new();
+    let mut disconnected_at: Option<Instant> = None;
     loop {
         if flags.closed.load(Ordering::Relaxed) {
             d.rtc.disconnect();
@@ -323,8 +340,11 @@ fn run_sender(mut d: Driver, rx: Receiver<Media>, flags: &PeerFlags, key_wanted:
         }
         let next = d.poll(&mut events)?;
         for e in events.drain(..) {
-            if is_gone(&e) {
-                anyhow::bail!("browser left");
+            if ice_disconnected(&e) {
+                disconnected_at.get_or_insert_with(Instant::now);
+            }
+            if ice_connected(&e) {
+                disconnected_at = None;
             }
             match e {
                 Event::Connected => {
@@ -341,6 +361,9 @@ fn run_sender(mut d: Driver, rx: Receiver<Media>, flags: &PeerFlags, key_wanted:
         }
         if !flags.connected.load(Ordering::Relaxed) && start.elapsed() > CONNECT_TIMEOUT {
             anyhow::bail!("browser never connected");
+        }
+        if disconnected_at.is_some_and(|t| t.elapsed() > DISCONNECT_GRACE) {
+            anyhow::bail!("browser left");
         }
         while let Ok(m) = rx.try_recv() {
             let (mid, pt, data, time) = match m {
@@ -380,7 +403,8 @@ fn run_sender(mut d: Driver, rx: Receiver<Media>, flags: &PeerFlags, key_wanted:
 pub enum IngestEvent {
     Connected,
     /// H.264 access unit in Annex B form. `pts_us` is on `zapcast_core::now_us()`.
-    Video { data: Vec<u8>, keyframe: bool, pts_us: u64 },
+    /// `rtp_us` is the RTP presentation time, used to put B-frames back in order.
+    Video { data: Vec<u8>, keyframe: bool, pts_us: u64, rtp_us: u64 },
     /// One Opus packet.
     Audio { data: Vec<u8>, pts_us: u64 },
     Closed,
@@ -454,6 +478,7 @@ fn run_receiver(mut d: Driver, tx: &Sender<IngestEvent>, ctl: &IngestCtl) -> any
     let mut vmid: Option<Mid> = None;
     let mut last_key_req = Instant::now() - Duration::from_secs(10);
     let mut events = Vec::new();
+    let mut disconnected_at: Option<Instant> = None;
     loop {
         if ctl.close.load(Ordering::Relaxed) {
             d.rtc.disconnect();
@@ -462,8 +487,11 @@ fn run_receiver(mut d: Driver, tx: &Sender<IngestEvent>, ctl: &IngestCtl) -> any
         let next = d.poll(&mut events)?;
         let mut want_key = ctl.key.swap(false, Ordering::Relaxed);
         for e in events.drain(..) {
-            if is_gone(&e) {
-                anyhow::bail!("browser left");
+            if ice_disconnected(&e) {
+                disconnected_at.get_or_insert_with(Instant::now);
+            }
+            if ice_connected(&e) || matches!(e, Event::Connected) {
+                disconnected_at = None;
             }
             match e {
                 Event::Connected => {
@@ -479,7 +507,15 @@ fn run_receiver(mut d: Driver, tx: &Sender<IngestEvent>, ctl: &IngestCtl) -> any
                         if !m.contiguous {
                             want_key = true;
                         }
-                        IngestEvent::Video { keyframe: m.is_keyframe(), data: m.data.to_vec(), pts_us }
+                        if !accept_video_unit(m.contiguous, m.is_keyframe()) {
+                            continue;
+                        }
+                        IngestEvent::Video {
+                            keyframe: m.is_keyframe(),
+                            data: m.data.to_vec(),
+                            pts_us,
+                            rtp_us: m.time.as_micros(),
+                        }
                     } else if m.params.spec().codec == Codec::Opus {
                         IngestEvent::Audio { data: m.data.to_vec(), pts_us }
                     } else {
@@ -503,6 +539,9 @@ fn run_receiver(mut d: Driver, tx: &Sender<IngestEvent>, ctl: &IngestCtl) -> any
         }
         if !connected && start.elapsed() > CONNECT_TIMEOUT {
             anyhow::bail!("browser never connected");
+        }
+        if disconnected_at.is_some_and(|t| t.elapsed() > DISCONNECT_GRACE) {
+            anyhow::bail!("browser left");
         }
         d.wait(next, Duration::from_millis(50))?;
     }
@@ -621,9 +660,10 @@ mod tests {
         while start.elapsed() < Duration::from_secs(15) && !(connected && key && audio) {
             match ingest.events.recv_timeout(Duration::from_millis(100)) {
                 Ok(IngestEvent::Connected) => connected = true,
-                Ok(IngestEvent::Video { keyframe, data, pts_us }) => {
+                Ok(IngestEvent::Video { keyframe, data, pts_us, rtp_us }) => {
                     assert!(data.starts_with(&[0, 0, 0, 1]), "Annex B out");
                     assert!(pts_us <= now_us());
+                    let _ = rtp_us;
                     key |= keyframe;
                 }
                 Ok(IngestEvent::Audio { .. }) => audio = true,
@@ -635,6 +675,9 @@ mod tests {
         if let Err(e) = t.join() { std::panic::resume_unwind(e) }
         assert!(connected && key && audio, "connected {connected} keyframe {key} audio {audio}");
         ingest.close();
+        assert!(!accept_video_unit(false, false), "a broken delta frame must not be decoded");
+        assert!(accept_video_unit(false, true), "a keyframe can restart after a gap");
+        assert!(accept_video_unit(true, false));
         let closed = (0..30).any(|_| matches!(ingest.events.recv_timeout(Duration::from_millis(100)), Ok(IngestEvent::Closed)));
         assert!(closed, "closing ends the ingest");
     }

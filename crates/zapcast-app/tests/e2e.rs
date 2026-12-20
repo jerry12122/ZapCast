@@ -406,3 +406,32 @@ fn encrypted_session_delivers_initial_keyframe() {
     assert!(frame.width > 0 && frame.height > 0);
     session.stop();
 }
+
+#[test]
+fn preempt_keeps_the_last_picture_until_the_next_source_decodes() {
+    let _g = setup();
+    let v = viewer(PinMode::Off, false);
+    let a = CastSession::start(request(&v, "pc-a", TrustStore::default()));
+    assert!(wait(|| v.shared.lock().unwrap().frame_seq > 5, 20), "no frames decoded; state {:?}", a.state());
+
+    let b = CastSession::start(request(&v, "pc-b", TrustStore::default()));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_gap = false;
+    while Instant::now() < deadline {
+        let g = v.shared.lock().unwrap();
+        if g.display == Some(DisplayState::Casting) && g.frame.is_none() {
+            saw_gap = true;
+            break;
+        }
+        let switched = g.active.as_ref().map(|s| s.name == "PC pc-b").unwrap_or(false) && g.frame_seq > 8;
+        drop(g);
+        if switched {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!saw_gap, "switching sources cleared the picture and would flash the standby screen");
+    assert!(wait(|| v.shared.lock().unwrap().active.as_ref().map(|s| s.name == "PC pc-b").unwrap_or(false), 10));
+    b.stop();
+    a.stop();
+}

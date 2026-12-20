@@ -358,7 +358,8 @@ impl Inner {
                     {
                         let mut s = self.shared.lock().unwrap();
                         s.overlay = Some((src.name.clone(), Instant::now()));
-                        s.frame = None;
+                        // Keep the last picture until the new source produces one.
+                        // Clearing it drops the egui texture and flashes the standby screen.
                         s.cursor = None;
                         s.cursor_seq += 1;
                         s.stats = ViewerStats::default();
@@ -1011,6 +1012,7 @@ impl Inner {
         let allow_hw_decode = self.cfg.lock().unwrap().allow_hardware_decoding;
         let dec_cfg = DecoderConfig {
             allow_hardware: allow_hw_decode,
+            allow_reorder: true,
         };
         let mut dec = match VideoDecoder::with_config(VideoCodec::H264, &dec_cfg) {
             Ok(d) => d,
@@ -1049,13 +1051,15 @@ impl Inner {
                     data,
                     keyframe,
                     pts_us,
+                    rtp_us,
                 }) => {
                     bytes += data.len();
                     if waiting_key && !keyframe {
                         continue;
                     }
                     waiting_key = false;
-                    match dec.decode(&data, pts_us) {
+                    // RTP time is presentation order. Arrival time stays on the picture for A/V sync.
+                    match dec.decode(&data, rtp_us) {
                         Ok(pics) => {
                             if dec.take_need_keyframe() {
                                 waiting_key = true;
@@ -1064,7 +1068,8 @@ impl Inner {
                                 s.stats.decoder_mode = dec.mode.short_name().to_string();
                                 s.stats.decoder_hw_skip = dec.hw_skip_reason.clone();
                             }
-                            if let Some(p) = pics.into_iter().last() {
+                            if let Some(mut p) = pics.into_iter().last() {
+                                p.pts_us = pts_us;
                                 if let Some(pl) = &player {
                                     pl.video_shown(p.pts_us);
                                 }
@@ -1091,7 +1096,15 @@ impl Inner {
                         }
                     }
                 }
-                Ok(IngestEvent::Closed) => return ended(""),
+                Ok(IngestEvent::Closed) => {
+                    if let Some(mut p) = dec.flush().into_iter().last() {
+                        p.pts_us = now_us();
+                        let mut s = self.shared.lock().unwrap();
+                        s.frame = Some(p);
+                        s.frame_seq += 1;
+                    }
+                    return ended("");
+                }
                 Ok(IngestEvent::Connected) | Err(_) => {}
             }
             let dt = tick.elapsed();
@@ -1306,6 +1319,7 @@ fn spawn_media_threads(
                 let mut cur = *codec_now.lock().unwrap();
                 let dec_cfg = DecoderConfig {
                     allow_hardware: allow_hw_decode,
+                    allow_reorder: false,
                 };
                 let mut dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
                 // Report initial decoder mode.
