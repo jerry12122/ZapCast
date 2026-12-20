@@ -12,7 +12,10 @@ use zapcast_core::diagnose::{classify_io_error, ConnectIssue, UdpWatch};
 use zapcast_core::layout::reduced_size;
 use zapcast_core::packet::StreamKind;
 use zapcast_core::pairing::{self, TrustStore};
-use zapcast_core::proto::{compat, supports_encryption, Compat, ErrorCode, Message, PROTO_MAJOR, PROTO_MINOR};
+use zapcast_core::proto::{
+    authenticated_peer_minor, compat, media_encryption_enabled, Compat, ErrorCode, Message, PROTO_MAJOR,
+    PROTO_MINOR,
+};
 use zapcast_core::now_us;
 use zapcast_media::audio::{start_capture_with_config, AudioCaptureConfig, AudioChunk, OpusEncoder};
 use zapcast_media::capture::{self, CaptureEvent, CaptureOptions, SourceKind};
@@ -173,6 +176,37 @@ fn is_timeout(e: &SignalError) -> bool {
     matches!(e, SignalError::Io(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
 }
 
+/// After `EncryptionReady`, wait until the viewer has installed the media key.
+/// The viewer signals this with a ping (or another in-session message) once
+/// `set_crypto` has run, so the first keyframe is not dropped.
+fn wait_for_viewer_media_ready(conn: &mut Conn, stop: &AtomicBool) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            let _ = conn.send(Message::Stop);
+            anyhow::bail!("{}", t("已停止"));
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("對方沒有完成媒體加密握手");
+        }
+        match conn.recv() {
+            Ok(Message::Ping { t1 }) => {
+                conn.send(Message::Pong { t1, t2: now_us(), t3: now_us() })?;
+                return Ok(());
+            }
+            Ok(Message::Pong { .. } | Message::Stats { .. } | Message::KeyframeRequest) => return Ok(()),
+            Ok(Message::Stop) => anyhow::bail!("{}", t("對方結束了投影")),
+            Ok(Message::Rejected { reason }) | Ok(Message::Error { message: reason, .. }) => {
+                anyhow::bail!("{}", tf("對方拒絕：{reason}", &[("reason", &reason)]));
+            }
+            Ok(Message::Preempted { by }) => anyhow::bail!("{}", tf("已被 {by} 搶佔", &[("by", &by)])),
+            Ok(_) => {}
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 fn connect_fail_message(name: &str, err: &std::io::Error) -> String {
     log::info!("connect to {name} failed: {err}");
     match classify_io_error(err) {
@@ -232,12 +266,12 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let mut conn = Conn::connect(req.addr, Duration::from_secs(5)).map_err(|e| anyhow::anyhow!("{}", connect_fail_message(&req.viewer_name, &e)))?;
     conn.set_read_timeout(Some(Duration::from_secs(10)))?;
     conn.send(Message::Hello { proto_major: PROTO_MAJOR, proto_minor: PROTO_MINOR, device_id: req.device_id.clone(), name: req.device_name.clone(), caps: crate::local_caps() })?;
-    let (caps, pair_nonce, auth_nonce) = match conn.recv().map_err(|e| anyhow::anyhow!("{}", handshake_fail_message(&req.viewer_name, &e)))? {
+    let (caps, pair_nonce, auth_nonce, welcome_minor) = match conn.recv().map_err(|e| anyhow::anyhow!("{}", handshake_fail_message(&req.viewer_name, &e)))? {
         Message::Welcome { proto_major, proto_minor, caps, pair_nonce, auth_nonce, .. } => {
             if compat((PROTO_MAJOR, PROTO_MINOR), (proto_major, proto_minor)) == Compat::Incompatible {
                 anyhow::bail!("{}", tf("版本不相容：對方是 v{major}.{minor}，請兩邊都更新到同一版", &[("major", &proto_major), ("minor", &proto_minor)]));
             }
-            (caps, pair_nonce, auth_nonce)
+            (caps, pair_nonce, auth_nonce, proto_minor)
         }
         Message::Error { code: ErrorCode::VersionIncompatible, message } => {
             log::info!("viewer version incompatible: {message}");
@@ -273,7 +307,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         return Ok(t("已停止").into());
     }
     let viewer_hevc = caps.iter().any(|c| c == "hevc");
-    let use_encryption = supports_encryption(&crate::local_caps(), &caps);
+    let paired = pairing_key.is_some();
 
     // Capture first so we know the size.
     // 60 fps is plenty for mirroring and halves the load on Wi-Fi links.
@@ -308,11 +342,11 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         g.stats.gpu_path = format!("{}", enc.gpu_status);
         g.state = PubState::WaitingAccept;
     }
-    conn.send(Message::Start { codec: enc.codec(), width: sw, height: sh_px, fps, bitrate_kbps: kbps, audio: req.audio, source_label: req.source_label.clone() })?;
+    conn.send(Message::Start { codec: enc.codec(), width: sw, height: sh_px, fps, bitrate_kbps: kbps, audio: req.audio, source_label: req.source_label.clone(), proto_minor: Some(PROTO_MINOR) })?;
     conn.set_read_timeout(Some(Duration::from_millis(200)))?;
     let deadline = Instant::now() + Duration::from_secs(70);
     let mut last_ping = Instant::now();
-    let (udp_port, session_id, viewer_enc_pubkey) = loop {
+    let (udp_port, session_id, viewer_enc_pubkey, startok_minor) = loop {
         if stop.load(Ordering::Relaxed) {
             let _ = conn.send(Message::Stop);
             return Ok(t("已停止").into());
@@ -329,7 +363,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             last_ping = Instant::now();
         }
         match conn.recv() {
-            Ok(Message::StartOk { udp_port, session_id, enc_pubkey }) => break (udp_port, session_id, enc_pubkey),
+            Ok(Message::StartOk { udp_port, session_id, enc_pubkey, proto_minor }) => break (udp_port, session_id, enc_pubkey, proto_minor),
             Ok(Message::Rejected { reason }) => anyhow::bail!("{}", tf("對方拒絕：{reason}", &[("reason", &reason)])),
             Ok(Message::Preempted { by }) => {
                 sh.lock().unwrap().preempted_by = Some(by.clone());
@@ -344,7 +378,12 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     };
     let local_ip = conn.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
 
-    // Key exchange for media encryption. If both sides advertised enc-v1, a missing
+    // hello/welcome caps are unauthenticated. After pairing, StartOk is signed, so a
+    // 1.1 peer must encrypt even if `enc-v1` was stripped from welcome.
+    let peer_minor = authenticated_peer_minor(welcome_minor, startok_minor);
+    let use_encryption = media_encryption_enabled(paired, PROTO_MINOR, peer_minor, &crate::local_caps(), &caps);
+
+    // Key exchange for media encryption. If encryption is required, a missing
     // or invalid viewer key is fatal: do not fall back to a plaintext stream.
     let session_crypto: Option<SessionCrypto> = if use_encryption {
         let Some(viewer_pubkey_hex) = viewer_enc_pubkey else {
@@ -359,6 +398,9 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             .diffie_hellman(&viewer_pubkey)
             .map_err(|e| anyhow::anyhow!("媒體金鑰交換失敗：{e}"))?;
         conn.send(Message::EncryptionReady { pubkey: our_pubkey_hex })?;
+        // The viewer installs the session key, then pings. Wait for that so the
+        // first encrypted keyframe is not sent before decryption is ready.
+        wait_for_viewer_media_ready(&mut conn, &stop)?;
         Some(SessionCrypto::derive(&shared_secret, session_id, pairing_key.as_ref()))
     } else {
         None

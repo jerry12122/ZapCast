@@ -67,6 +67,10 @@ pub enum Message {
         audio: bool,
         /// UDP port the publisher sends from (informational).
         source_label: String,
+        /// Protocol minor, repeated after HMAC authentication so a stripped `hello`
+        /// cannot hide a 1.1 peer. Absent on protocol 1.0.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        proto_minor: Option<u16>,
     },
     /// Viewer -> Publisher: accepted, send media to this UDP port.
     /// If `enc_pubkey` is present, the viewer requests encryption and provides its X25519 public key.
@@ -77,6 +81,10 @@ pub enum Message {
         /// Present when both sides advertise "enc-v1" capability.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         enc_pubkey: Option<String>,
+        /// Protocol minor, repeated after HMAC authentication so a stripped `welcome`
+        /// cannot hide a 1.1 peer. Absent on protocol 1.0.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        proto_minor: Option<u16>,
     },
     /// Publisher -> Viewer: encryption key exchange reply.
     /// Sent after StartOk when encryption is negotiated.
@@ -193,6 +201,36 @@ pub fn supports_encryption(publisher_caps: &[String], viewer_caps: &[String]) ->
         && viewer_caps.iter().any(|c| c == CAP_ENCRYPTION)
 }
 
+/// Protocol 1.1 introduced `enc-v1`. Peers that speak this minor always support it.
+pub const ENCRYPTION_PROTO_MINOR: u16 = 1;
+
+/// Decide whether this session must encrypt UDP media.
+///
+/// `hello` / `welcome` capability lists are sent before HMAC authentication, so an
+/// active attacker can strip `enc-v1`. Once the peers are paired, later messages
+/// are signed: if both sides speak protocol minor >= 1, encryption is mandatory
+/// even when the unauthenticated caps omitted `enc-v1`. Unauthenticated sessions
+/// and protocol 1.0 peers still negotiate from the advertised capabilities.
+pub fn media_encryption_enabled(
+    paired: bool,
+    local_minor: u16,
+    peer_minor: u16,
+    publisher_caps: &[String],
+    viewer_caps: &[String],
+) -> bool {
+    if paired && local_minor >= ENCRYPTION_PROTO_MINOR && peer_minor >= ENCRYPTION_PROTO_MINOR {
+        true
+    } else {
+        supports_encryption(publisher_caps, viewer_caps)
+    }
+}
+
+/// Prefer the authenticated `Start` / `StartOk` minor when present; otherwise use
+/// the value from the unauthenticated `hello` / `welcome`.
+pub fn authenticated_peer_minor(handshake_minor: u16, confirmed_minor: Option<u16>) -> u16 {
+    confirmed_minor.unwrap_or(handshake_minor)
+}
+
 /// Both sides advertise the cursor overlay channel (§12.3).
 pub fn supports_cursor_overlay(publisher_caps: &[String], viewer_caps: &[String]) -> bool {
     publisher_caps.iter().any(|c| c == CAP_CURSOR_OVERLAY)
@@ -261,16 +299,46 @@ mod tests {
     }
 
     #[test]
+    fn paired_proto_11_requires_encryption_even_if_caps_stripped() {
+        let stripped = vec!["hevc".to_string(), "h264".to_string()];
+        assert!(media_encryption_enabled(true, 1, 1, &stripped, &stripped));
+        assert!(media_encryption_enabled(
+            true,
+            1,
+            1,
+            &stripped,
+            &[CAP_ENCRYPTION.to_string()]
+        ));
+        // Unauthenticated sessions still follow the advertised caps.
+        assert!(!media_encryption_enabled(false, 1, 1, &stripped, &stripped));
+        // Protocol 1.0 peers keep the plaintext fallback.
+        assert!(!media_encryption_enabled(true, 1, 0, &stripped, &stripped));
+        assert!(!media_encryption_enabled(true, 0, 1, &stripped, &stripped));
+        // Caps can still enable encryption when pairing is off.
+        let with_enc = vec![CAP_ENCRYPTION.to_string()];
+        assert!(media_encryption_enabled(false, 1, 1, &with_enc, &with_enc));
+    }
+
+    #[test]
+    fn authenticated_minor_overrides_handshake_minor() {
+        assert_eq!(authenticated_peer_minor(0, Some(1)), 1);
+        assert_eq!(authenticated_peer_minor(1, None), 1);
+        assert_eq!(authenticated_peer_minor(0, None), 0);
+    }
+
+    #[test]
     fn start_ok_with_encryption_serializes() {
         let msg = Message::StartOk {
             udp_port: 12345,
             session_id: 999,
             enc_pubkey: Some("abcd".into()),
+            proto_minor: Some(1),
         };
         let env = Envelope::plain(msg.clone());
         let line = env.to_line();
         assert!(line.contains("enc_pubkey"));
         assert!(line.contains("abcd"));
+        assert!(line.contains("proto_minor"));
         let back = Envelope::from_line(&line).unwrap();
         assert_eq!(back.msg, msg);
 
@@ -279,9 +347,47 @@ mod tests {
             udp_port: 1,
             session_id: 2,
             enc_pubkey: None,
+            proto_minor: None,
         };
         let line2 = Envelope::plain(msg_no_enc).to_line();
         assert!(!line2.contains("enc_pubkey"));
+        assert!(!line2.contains("proto_minor"));
+
+        // Protocol 1.0 Start / StartOk omit the new fields.
+        let legacy = r#"{"msg":{"type":"start-ok","udp_port":9,"session_id":8}}"#;
+        match Envelope::from_line(legacy).unwrap().msg {
+            Message::StartOk {
+                proto_minor,
+                enc_pubkey,
+                ..
+            } => {
+                assert!(proto_minor.is_none());
+                assert!(enc_pubkey.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn start_proto_minor_roundtrip_and_legacy_default() {
+        let msg = Message::Start {
+            codec: VideoCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_kbps: 4000,
+            audio: false,
+            source_label: "pattern".into(),
+            proto_minor: Some(1),
+        };
+        let back = Envelope::from_line(&Envelope::plain(msg.clone()).to_line()).unwrap();
+        assert_eq!(back.msg, msg);
+
+        let legacy = r#"{"msg":{"type":"start","codec":"h264","width":2,"height":2,"fps":30,"bitrate_kbps":1000,"audio":false,"source_label":"x"}}"#;
+        match Envelope::from_line(legacy).unwrap().msg {
+            Message::Start { proto_minor, .. } => assert!(proto_minor.is_none()),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
