@@ -137,7 +137,7 @@ vsync 是大頭。Viewer 呈現用 tearing 允許模式（DXGI ALLOW_TEARING）�
 - 其他優化：要求 iPhone 送 H.265（請求高於 1080 線的畫面觸發）、請求 60fps（UxPlay 預設 30）、硬體解碼。
 - Bonjour 廣播設備名稱，與自家 mDNS 服務並存。
 
-### 5.3 Miracast（第二期評估）
+### 5.3 Miracast（預計支援，規劃見 docs/plan/miracast-receiver.md）
 - Windows 當 Miracast receiver 需 Wi-Fi Direct 發現，第三方實作困難（AirShow 在 Linux 用 wpa_supplicant 做到，Windows 無成熟開源方案）。
 - 第一期不做。需要時用系統內建「投影到此電腦」頂替，與本應用並存（搶佔邏輯不涵蓋系統功能，屬已知限制）。
 
