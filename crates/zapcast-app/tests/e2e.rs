@@ -20,6 +20,7 @@ fn viewer(pin_mode: PinMode, confirm: bool) -> Viewer {
         nic: NicChoice::Auto,
         trusted: TrustStore::default(),
         uxplay: None,
+        miracast: false,
         advertise: false,
         play_audio: false,
         web_receive: false,

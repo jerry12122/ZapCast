@@ -22,6 +22,10 @@ pub struct Env {
     pub uxplay_install: std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
     /// Last finished update check, Unix seconds.
     pub last_update_check: Option<u64>,
+    /// Miracast probe summary for the receive tab.
+    pub miracast_probe: String,
+    /// True when this computer can start Miracast receive.
+    pub miracast_ready: bool,
     /// A check is running on the worker.
     pub update_checking: bool,
 }
@@ -190,7 +194,7 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
     let p = pal(ui.ctx());
     theme::group(ui, "", |g| {
         g.row(t("有人投影過來時先問我"), t("每次有新裝置連過來，先跳出確認"), |ui| out.changed |= theme::toggle(ui, &mut s.confirm_required).changed());
-        g.row(t("PIN 配對"), t("電腦投影和 iPhone AirPlay 都會用到"), |ui| {
+        g.row(t("PIN 配對"), t("電腦投影、iPhone AirPlay 和 Miracast 都會用到"), |ui| {
             let before = s.pin_mode;
             let name = |m: PinMode| match m {
                 PinMode::Off => t("關閉"),
@@ -253,6 +257,22 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
             ui.add_space(4.0);
         }
         ui.label(egui::RichText::new(t("電視本身就有 AirPlay 的話，可以關掉這項，iPhone 清單就只會看到電視那一台。")).size(12.5).color(p.muted));
+    }
+    theme::group(ui, "Miracast", |g| {
+        g.row(t("接收 Miracast"), t("讓 Windows 筆電、Android 手機用系統投影連過來。預設關閉"), |ui| {
+            if theme::toggle(ui, &mut s.miracast_enabled).changed() {
+                out.restart = true;
+                out.changed = true;
+            }
+        });
+    });
+    if s.miracast_enabled {
+        let color = if env.miracast_ready { p.muted } else { p.warn };
+        ui.label(egui::RichText::new(&env.miracast_probe).size(12.5).color(color));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(t("Miracast 延遲由發送端決定，通常比 ZapCast 自家協議高。PIN 由 Windows 產生，不是上面那組 4 位數。")).size(12.5).color(p.muted));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(t("需要支援 Wi-Fi Direct 的網卡。可用 netsh wlan show drivers 查看是否支援無線顯示。")).size(12.5).color(p.muted));
     }
     theme::group(ui, t("手機和瀏覽器"), |g| {
         g.row(t("允許手機或瀏覽器投影過來"), t("待機畫面會顯示 QR 碼，可以投螢幕或手機鏡頭。固定 PIN 會當作網頁代碼"), |ui| {

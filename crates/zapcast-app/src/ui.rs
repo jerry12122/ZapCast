@@ -415,6 +415,7 @@ impl ZapApp {
             nic: s.nic.clone(),
             trusted: s.trusted_publishers.clone(),
             uxplay,
+            miracast: s.miracast_enabled,
             advertise: true,
             play_audio: true,
             web_receive: s.web_receive_enabled,
@@ -894,6 +895,8 @@ impl ZapApp {
                         airplay_on: false,
                         airplay: (p.faint, String::new(), None),
                         airplay_fix: false,
+                        miracast_on: false,
+                        miracast: (p.faint, String::new(), None),
                         fullscreen: self.fullscreen,
                         error: if starting { None } else { self.viewer_err.as_deref() },
                     },
@@ -968,8 +971,10 @@ impl ZapApp {
         let just_started = g.overlay.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(3));
         let stats = g.stats.clone();
         let pending = g.pending_confirm.clone();
-        let pin = g.pairing_pin.clone().or_else(|| g.airplay_pin.clone());
+        let pin = g.pairing_pin.clone().or_else(|| g.airplay_pin.clone()).or_else(|| g.miracast_pin.clone());
         let airplay_status = g.airplay_status.clone();
+        let miracast_status = g.miracast_status.clone();
+        let miracast_hosted = g.miracast_hosted;
         let meta = g.airplay_meta.clone();
         let active_name = g.active.as_ref().map(|a| a.name.clone()).unwrap_or_default();
         let ips: Vec<String> = g.listen.iter().map(|a| a.ip().to_string()).collect();
@@ -988,6 +993,17 @@ impl ZapApp {
             (p.ok, t("AirPlay 可接收").to_string(), None)
         } else {
             (p.ok, airplay_status.clone(), None)
+        };
+
+        let miracast_failed = tf("Miracast 無法啟動：{e}", &[("e", &"")]);
+        let miracast = if !self.settings.miracast_enabled || miracast_status == t("Miracast 未啟用") {
+            (p.faint, t("Miracast 未開啟").to_string(), None)
+        } else if miracast_status.starts_with(&miracast_failed) {
+            (p.danger, t("Miracast 無法啟動").to_string(), Some(miracast_status.clone()))
+        } else if miracast_status == t("Miracast 等待連線") || miracast_status.is_empty() {
+            (p.ok, t("Miracast 可接收").to_string(), None)
+        } else {
+            (p.ok, miracast_status.clone(), None)
         };
 
         let mut standby_out = views::StandbyOut::default();
@@ -1039,6 +1055,7 @@ impl ZapApp {
                 let phase = match display {
                     DisplayState::Idle => StandbyPhase::Idle,
                     DisplayState::AudioPlaying => StandbyPhase::Audio { from: active_name.clone(), title: meta.0.clone(), artist: meta.1.clone() },
+                    DisplayState::Casting if miracast_hosted => StandbyPhase::MiracastHosted(active_name.clone()),
                     DisplayState::Casting => StandbyPhase::Starting(active_name.clone()),
                 };
                 standby_out = views::standby(
@@ -1052,6 +1069,8 @@ impl ZapApp {
                         airplay_on: self.settings.airplay_enabled,
                         airplay: airplay.clone(),
                         airplay_fix: airplay_missing,
+                        miracast_on: self.settings.miracast_enabled,
+                        miracast: miracast.clone(),
                         fullscreen: self.fullscreen,
                         error: None,
                     },
@@ -1137,6 +1156,8 @@ impl ZapApp {
             uxplay_install: self.uxplay_install.clone(),
             last_update_check: self.settings.last_update_check,
             update_checking: self.update_snap.checking,
+            miracast_probe: miracast_probe_text(),
+            miracast_ready: zapcast_miracast::probe().can_receive(),
         };
         let mut out = crate::settings_page::Out::default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 8 });
@@ -1596,5 +1617,18 @@ impl eframe::App for ZapApp {
             }
             Mode::Viewer => self.viewer_ui(ctx),
         }
+    }
+}
+
+fn miracast_probe_text() -> String {
+    let probe = zapcast_miracast::probe();
+    if probe.can_receive() {
+        t("這台電腦可以接收 Miracast").into()
+    } else if !cfg!(windows) {
+        t("這台電腦目前無法接收 Miracast").into()
+    } else if let Some(reason) = probe.reason {
+        reason
+    } else {
+        t("這台電腦目前無法接收 Miracast").into()
     }
 }

@@ -1,5 +1,5 @@
-//! Viewer engine (§2.3, §5): advertises itself, accepts native casts and AirPlay, and
-//! lets the session manager decide who is on screen.
+//! Viewer engine (§2.3, §5): advertises itself, accepts native casts, AirPlay and
+//! Miracast, and lets the session manager decide who is on screen.
 use crate::i18n::{t, tf};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zapcast_airplay::{AirPlayEvent, Supervisor, UxPlayConfig};
+use zapcast_miracast::{
+    DisconnectReason, MiracastConfig, MiracastEvent, PairingMode, Supervisor as MiracastSupervisor,
+};
 use zapcast_core::clock::{sample, ClockSync};
 use zapcast_core::crypto::{pubkey_from_hex, pubkey_to_hex, KeyPair, SessionCrypto};
 use zapcast_core::cursor::{bgra_to_rgba, CursorShape, CursorUpdate};
@@ -40,6 +43,8 @@ pub struct ViewerConfig {
     pub trusted: TrustStore,
     /// UxPlay binary; None turns AirPlay off.
     pub uxplay: Option<std::path::PathBuf>,
+    /// Start the Miracast receiver (Windows). Off on other platforms even if set.
+    pub miracast: bool,
     pub advertise: bool,
     pub play_audio: bool,
     /// Take casts and phone cameras from browsers (docs/plan/web-receiver.md §11–§12).
@@ -107,6 +112,11 @@ pub struct ViewerShared {
     pub airplay_pin: Option<String>,
     pub airplay_status: String,
     pub airplay_meta: (Option<String>, Option<String>),
+    /// System-generated Miracast PIN, shown while a sender is pairing.
+    pub miracast_pin: Option<String>,
+    pub miracast_status: String,
+    /// True when Miracast pictures stay in the Windows pipeline instead of ZapCast.
+    pub miracast_hosted: bool,
     /// Set when a new publisher paired: the UI saves `trusted`.
     pub trusted: TrustStore,
     pub trust_changed: bool,
@@ -153,6 +163,8 @@ struct Inner {
     next_id: AtomicU64,
     airplay: Mutex<Option<Supervisor>>,
     airplay_source: Mutex<Option<u64>>,
+    miracast: Mutex<Option<MiracastSupervisor>>,
+    miracast_source: Mutex<Option<u64>>,
     /// AirPlay restarts (`taskkill`, wait, spawn) are queued here so the UI
     /// thread and the session threads never wait on uxplay-windows.
     airplay_kick: Sender<()>,
@@ -184,6 +196,8 @@ impl Viewer {
             next_id: AtomicU64::new(1),
             airplay: Mutex::new(None),
             airplay_source: Mutex::new(None),
+            miracast: Mutex::new(None),
+            miracast_source: Mutex::new(None),
             airplay_kick,
             advert: Mutex::new(None),
             audio: Mutex::new(None),
@@ -202,12 +216,26 @@ impl Viewer {
             .name("airplay-kick".into())
             .spawn(move || kick_inner.airplay_kick_loop(kick_rx))?;
         inner.start_airplay();
+        inner.start_miracast();
         Ok(Viewer { inner, shared })
     }
 
     pub fn answer_confirm(&self, id: u64, accept: bool) {
         self.inner.shared.lock().unwrap().pending_confirm = None;
+        let pending_miracast = self
+            .inner
+            .manager
+            .lock()
+            .unwrap()
+            .state()
+            .clone();
         let acts = self.inner.manager.lock().unwrap().answer(id, accept);
+        if matches!(pending_miracast, zapcast_core::session::State::Pending { request, .. } if request.protocol == Protocol::Miracast && request.id == id)
+        {
+            if let Some(m) = self.inner.miracast.lock().unwrap().as_ref() {
+                m.answer(accept);
+            }
+        }
         self.inner.apply(acts);
     }
 
@@ -229,6 +257,7 @@ impl Viewer {
                     .inner
                     .send_conn(src.id, ConnCmd::Reject(t("對方結束了接收").into())),
                 Protocol::AirPlay => self.inner.kick_airplay(),
+                Protocol::Miracast => self.inner.kick_miracast(),
             }
         }
     }
@@ -243,6 +272,9 @@ impl Drop for Viewer {
         self.inner.stop.store(true, Ordering::Relaxed);
         if let Some(a) = self.inner.airplay.lock().unwrap().take() {
             a.stop();
+        }
+        if let Some(m) = self.inner.miracast.lock().unwrap().take() {
+            m.stop();
         }
         for (_, tx) in self.inner.conns.lock().unwrap().drain() {
             let _ = tx.send(ConnCmd::Reject("viewer closed".into()));
@@ -384,6 +416,7 @@ impl Inner {
                             self.send_conn(old.id, ConnCmd::Preempt(by))
                         }
                         Protocol::AirPlay => self.kick_airplay(),
+                        Protocol::Miracast => self.kick_miracast(),
                     }
                 }
                 Action::Present(src) => {
@@ -404,6 +437,11 @@ impl Inner {
                     if matches!(src.protocol, Protocol::Native | Protocol::Web) {
                         self.send_conn(src.id, ConnCmd::Present);
                     }
+                    if src.protocol == Protocol::Miracast {
+                        if let Some(m) = self.miracast.lock().unwrap().as_ref() {
+                            m.answer(true);
+                        }
+                    }
                 }
                 Action::AskConfirm(src) => self.shared.lock().unwrap().pending_confirm = Some(src),
                 Action::Reject(src) => match src.protocol {
@@ -411,6 +449,12 @@ impl Inner {
                         self.send_conn(src.id, ConnCmd::Reject(t("對方拒絕投影").into()))
                     }
                     Protocol::AirPlay => self.kick_airplay(),
+                    Protocol::Miracast => {
+                        if let Some(m) = self.miracast.lock().unwrap().as_ref() {
+                            m.answer(false);
+                        }
+                        self.kick_miracast();
+                    }
                 },
                 Action::ShowStandby => {
                     changed = true;
@@ -419,6 +463,8 @@ impl Inner {
                     s.cursor = None;
                     s.cursor_seq += 1;
                     s.airplay_meta = (None, None);
+                    s.miracast_pin = None;
+                    s.miracast_hosted = false;
                     s.udp_blocked = false;
                 }
             }
@@ -1288,6 +1334,136 @@ impl Inner {
                     }
                 }
                 AirPlayEvent::Log(_) => {}
+            }
+        }
+    }
+
+    fn start_miracast(self: &Arc<Self>) {
+        let cfg = self.cfg.lock().unwrap().clone();
+        if !cfg.miracast {
+            self.shared.lock().unwrap().miracast_status = t("Miracast 未啟用").into();
+            return;
+        }
+        let probe = zapcast_miracast::probe();
+        if !probe.can_receive() {
+            let reason = if cfg!(windows) {
+                probe.reason.unwrap_or_else(|| t("這台電腦無法接收 Miracast").into())
+            } else {
+                t("這台電腦無法接收 Miracast").into()
+            };
+            self.shared.lock().unwrap().miracast_status = tf("Miracast 無法啟動：{e}", &[("e", &reason)]);
+            return;
+        }
+        let pairing = PairingMode::from_pin_enabled(cfg.pin_mode != zapcast_core::pairing::PinMode::Off);
+        let sup = MiracastSupervisor::new(MiracastConfig { name: cfg.name.clone(), pairing });
+        let events = sup.events();
+        match sup.start() {
+            Ok(()) => self.shared.lock().unwrap().miracast_status = t("Miracast 等待連線").into(),
+            Err(e) => {
+                self.shared.lock().unwrap().miracast_status = tf("Miracast 無法啟動：{e}", &[("e", &e)]);
+                return;
+            }
+        }
+        *self.miracast.lock().unwrap() = Some(sup);
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("miracast-events".into())
+            .spawn(move || me.miracast_loop(events))
+            .ok();
+    }
+
+    fn kick_miracast(&self) {
+        if let Some(m) = self.miracast.lock().unwrap().as_ref() {
+            m.kick();
+        }
+    }
+
+    fn miracast_loop(self: Arc<Self>, events: crossbeam_channel::Receiver<MiracastEvent>) {
+        let mut client_name: Option<String> = None;
+        while !self.stop.load(Ordering::Relaxed) {
+            let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) else {
+                continue;
+            };
+            match ev {
+                MiracastEvent::Listening => {
+                    self.shared.lock().unwrap().miracast_status = t("Miracast 等待連線").into();
+                }
+                MiracastEvent::ClientConnecting { name, pin } => {
+                    client_name = name.clone().or(client_name);
+                    {
+                        let mut s = self.shared.lock().unwrap();
+                        s.miracast_pin = pin;
+                        s.miracast_status = t("Miracast 正在連線").into();
+                    }
+                    let id = self
+                        .miracast_source
+                        .lock()
+                        .unwrap()
+                        .unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
+                    *self.miracast_source.lock().unwrap() = Some(id);
+                    let src = Source {
+                        id,
+                        protocol: Protocol::Miracast,
+                        kind: MediaKind::Mirror,
+                        name: client_name.clone().unwrap_or_else(|| t("Miracast 裝置").into()),
+                    };
+                    let acts = self.manager.lock().unwrap().request(src);
+                    self.apply(acts);
+                }
+                MiracastEvent::ClientConnected { name } => {
+                    client_name = name.or(client_name);
+                    self.shared.lock().unwrap().miracast_status = t("Miracast 投影中").into();
+                }
+                MiracastEvent::MirrorStarted { hosted } => {
+                    let mut s = self.shared.lock().unwrap();
+                    s.miracast_hosted = hosted;
+                    s.miracast_status = if hosted {
+                        t("Miracast 由系統顯示畫面").into()
+                    } else {
+                        t("Miracast 投影中").into()
+                    };
+                    s.stats.codec = "H264 (Miracast)".into();
+                }
+                MiracastEvent::Frame(frame) => {
+                    if frame.rgba.len() == (frame.width as usize) * (frame.height as usize) * 4 {
+                        let picture = zapcast_media::VideoFrame {
+                            width: frame.width,
+                            height: frame.height,
+                            stride: frame.width as usize * 4,
+                            data: frame.rgba,
+                            pts_us: zapcast_core::now_us(),
+                        };
+                        publish_picture(&self.shared, picture, None);
+                        self.shared.lock().unwrap().miracast_hosted = false;
+                    }
+                }
+                MiracastEvent::ClientDisconnected { reason } => {
+                    if let Some(id) = self.miracast_source.lock().unwrap().take() {
+                        let acts = self.manager.lock().unwrap().ended(id);
+                        self.apply(acts);
+                    }
+                    client_name = None;
+                    let mut s = self.shared.lock().unwrap();
+                    s.miracast_pin = None;
+                    s.miracast_hosted = false;
+                    s.miracast_status = match reason {
+                        DisconnectReason::Rejected => t("Miracast 連線已拒絕").into(),
+                        _ => t("Miracast 等待連線").into(),
+                    };
+                }
+                MiracastEvent::Stopped { error } => {
+                    if let Some(id) = self.miracast_source.lock().unwrap().take() {
+                        let acts = self.manager.lock().unwrap().ended(id);
+                        self.apply(acts);
+                    }
+                    if let Some(e) = error {
+                        self.shared.lock().unwrap().miracast_status = tf("Miracast 無法啟動：{e}", &[("e", &e)]);
+                    }
+                }
+                MiracastEvent::Error { message } => {
+                    self.shared.lock().unwrap().miracast_status = tf("Miracast 無法啟動：{e}", &[("e", &message)]);
+                }
+                MiracastEvent::Log(line) => log::debug!("miracast: {line}"),
             }
         }
     }

@@ -9,6 +9,8 @@ pub enum Protocol {
     AirPlay,
     /// A browser casting its screen or a phone camera over WebRTC.
     Web,
+    /// Windows Miracast / Wi-Fi Display.
+    Miracast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -201,6 +203,23 @@ mod tests {
         let acts = m.request(src(2, Protocol::Native, MediaKind::Mirror));
         assert!(matches!(acts[0], Action::Preempt { .. }));
         assert_eq!(m.display_state(), DisplayState::Casting);
+    }
+
+    #[test]
+    fn miracast_preempts_and_is_preempted_like_the_other_protocols() {
+        let mut m = SessionManager::new(false);
+        let airplay = src(1, Protocol::AirPlay, MediaKind::Mirror);
+        let miracast = src(2, Protocol::Miracast, MediaKind::Mirror);
+        m.request(airplay.clone());
+        assert_eq!(
+            m.request(miracast.clone()),
+            vec![Action::Preempt { old: airplay, by: "dev2".into() }, Action::Present(miracast.clone())]
+        );
+        let native = src(3, Protocol::Native, MediaKind::Mirror);
+        assert_eq!(
+            m.request(native.clone()),
+            vec![Action::Preempt { old: miracast, by: "dev3".into() }, Action::Present(native)]
+        );
     }
 
     #[test]
