@@ -14,7 +14,13 @@ const MANAGED_VALUES: &[&str] = &["-n", "-pin", "-reg", "-fps", "-s", "-vsync"];
 pub struct StandalonePaths {
     pub user_arguments: PathBuf,
     pub machine_arguments: PathBuf,
+    /// Primary session-log folder. `sessionlog.cpp` writes here before Qt has an
+    /// organization name: `GenericDataLocation/uxplay-windows/logs`, which on
+    /// Windows is `%LOCALAPPDATA%\uxplay-windows\logs`.
     pub log_dir: PathBuf,
+    /// Primary folder first, then the `leapbtw` layouts a later Qt path lookup
+    /// could use. Connection status reads whichever folder actually has the log.
+    pub log_dirs: Vec<PathBuf>,
 }
 
 impl StandalonePaths {
@@ -38,13 +44,13 @@ impl StandalonePaths {
         let machine_root = program_data
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        let log_root = local_app_data
-            .map(Path::to_path_buf)
-            .or_else(|| appdata.map(Path::to_path_buf))?;
+        let log_dirs = session_log_dirs(appdata, local_app_data);
+        let log_dir = log_dirs.first()?.clone();
         Some(StandalonePaths {
             user_arguments,
             machine_arguments: machine_root.join("uxplay-windows").join("arguments.txt"),
-            log_dir: log_root.join("uxplay-windows").join("logs"),
+            log_dir,
+            log_dirs,
         })
     }
 
@@ -57,6 +63,46 @@ impl StandalonePaths {
 fn env_path(keys: &[&str]) -> Option<PathBuf> {
     keys.iter()
         .find_map(|k| std::env::var_os(k).map(PathBuf::from))
+}
+
+/// Session-log folders to search, most likely first.
+///
+/// `leapbtw/uxplay-windows` `sessionlog.cpp` starts the log before
+/// `QApplication` and before `setOrganizationName("leapbtw")`, and it asks for
+/// `QStandardPaths::GenericDataLocation`. On Windows that is
+/// `%LOCALAPPDATA%`, so the live files are
+/// `%LOCALAPPDATA%\uxplay-windows\logs\uxplay-<utc>-<pid>-<id>.log`.
+/// `AppDataLocation` (`%APPDATA%\leapbtw\uxplay-windows`) is the arguments
+/// file, not the session log. The other folders are fallbacks.
+pub fn session_log_dirs(appdata: Option<&Path>, local_app_data: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !dirs.iter().any(|seen| seen == &path) {
+            dirs.push(path);
+        }
+    };
+    if let Some(local) = local_app_data {
+        push(local.join("uxplay-windows").join("logs"));
+        push(local.join("leapbtw").join("uxplay-windows").join("logs"));
+    }
+    if let Some(roaming) = appdata {
+        push(roaming.join("leapbtw").join("uxplay-windows").join("logs"));
+        push(roaming.join("uxplay-windows").join("logs"));
+    }
+    dirs
+}
+
+/// True when `tasklist` output names `image`. The bytes are searched directly
+/// because a Chinese Windows console writes the rest of the line in the OEM
+/// code page, and `String::from_utf8` would then miss a process that is running.
+pub fn tasklist_reports_image(stdout: &[u8], image: &str) -> bool {
+    let needle = image.as_bytes();
+    if needle.is_empty() || stdout.len() < needle.len() {
+        return false;
+    }
+    stdout
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// True when `%ProgramData%\uxplay-windows\arguments.txt` is present.
@@ -211,26 +257,75 @@ fn strip_managed(args: &[String]) -> Vec<String> {
     kept
 }
 
-/// Newest session log whose name contains `-{pid}-`.
-pub fn find_log_for_pid(log_dir: &Path, pid: u32) -> Option<PathBuf> {
+/// Search every candidate log folder for this process id.
+pub fn find_log_for_pid_in(log_dirs: &[PathBuf], pid: u32) -> Option<PathBuf> {
     let needle = format!("-{pid}-");
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    let entries = std::fs::read_dir(log_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !(name.starts_with("uxplay-") && name.ends_with(".log") && name.contains(&needle)) {
+    for log_dir in log_dirs {
+        let Ok(entries) = std::fs::read_dir(log_dir) else {
             continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
-            best = Some((modified, path));
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !(name.starts_with("uxplay-") && name.ends_with(".log") && name.contains(&needle)) {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
+                best = Some((modified, path));
+            }
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, path)| path)
+}
+
+/// Newest `uxplay-*.log` in the candidate folders, used when a launch fails
+/// before ZapCast knows which process id wrote the file.
+pub fn newest_session_log(log_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for log_dir in log_dirs {
+        let Ok(entries) = std::fs::read_dir(log_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !(name.starts_with("uxplay-") && name.ends_with(".log")) {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Last part of a session log, collapsed to one line for the AirPlay status.
+pub fn log_tail(path: &Path, max_bytes: usize) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    let start = data.len().saturating_sub(max_bytes);
+    let text = String::from_utf8_lossy(&data[start..]);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    (!line.is_empty()).then_some(line)
 }
 
 #[cfg(test)]
@@ -318,6 +413,15 @@ mod tests {
                 .join("uxplay-windows")
                 .join("arguments.txt")
         );
+        assert_eq!(
+            paths.log_dir,
+            local.join("uxplay-windows").join("logs"),
+            "sessionlog.cpp uses GenericDataLocation, which is LocalAppData, before the leapbtw organization name exists"
+        );
+        assert!(paths
+            .log_dirs
+            .iter()
+            .any(|dir| dir == &local.join("leapbtw").join("uxplay-windows").join("logs")));
         assert!(!paths.machine_overrides_user());
 
         let result =
@@ -370,9 +474,57 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("other.log"), b"no").unwrap();
-        let found = find_log_for_pid(&root, 4242).unwrap();
+        let found = find_log_for_pid_in(&[root.clone()], 4242).unwrap();
         assert!(found.ends_with("uxplay-20261220-150100-000-4242-ffff.log"));
-        assert!(find_log_for_pid(&root, 9999).is_none());
+        assert!(find_log_for_pid_in(&[root.clone()], 9999).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_log_dirs_prefer_local_app_data_without_leapbtw() {
+        let local = Path::new(r"C:\Users\Ada\AppData\Local");
+        let roaming = Path::new(r"C:\Users\Ada\AppData\Roaming");
+        let dirs = session_log_dirs(Some(roaming), Some(local));
+        assert_eq!(dirs[0], local.join("uxplay-windows").join("logs"));
+        assert!(dirs.contains(&local.join("leapbtw").join("uxplay-windows").join("logs")));
+        assert!(dirs.contains(&roaming.join("leapbtw").join("uxplay-windows").join("logs")));
+    }
+
+    #[test]
+    fn tasklist_match_survives_a_non_utf8_console_line() {
+        let mut raw = vec![0xD7, 0xCA, 0xD1, 0xB6, b'\r', b'\n'];
+        raw.extend_from_slice(b"uxplay-windows.exe           4321 Console                    1     12,345 K\r\n");
+        assert!(std::str::from_utf8(&raw).is_err());
+        assert!(tasklist_reports_image(&raw, "uxplay-windows.exe"));
+        assert!(!tasklist_reports_image(
+            b"INFO: No tasks are running which match the specified criteria.\r\n",
+            "uxplay-windows.exe"
+        ));
+    }
+
+    #[test]
+    fn finds_a_session_log_in_a_fallback_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "zapcast-uxplay-log-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let primary = root.join("primary");
+        let fallback = root.join("leapbtw").join("uxplay-windows").join("logs");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::write(
+            fallback.join("uxplay-20261221-010203-000-7777-abcd.log"),
+            b"Session started.\nAirPlay server started.\n",
+        )
+        .unwrap();
+        let found = find_log_for_pid_in(&[primary, fallback.clone()], 7777).unwrap();
+        assert!(found.starts_with(&fallback));
+        let tail = log_tail(&found, 200).unwrap();
+        assert!(tail.contains("AirPlay server started."), "{tail}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
