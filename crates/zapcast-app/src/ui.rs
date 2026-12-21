@@ -90,6 +90,14 @@ pub struct ZapApp {
     allow_exit: bool,
     start_minimized: bool,
     last_geom_save: Instant,
+    updates: crate::update::UpdateWorker,
+    update_snap: crate::update::UpdateSnapshot,
+    idle_since: Option<Instant>,
+    boot_health: zapcast_core::update_flow::BootHealth,
+    offer_rollback: bool,
+    rollback_msi: Option<std::path::PathBuf>,
+    boot_marked_healthy: bool,
+    peer_update_prompt: bool,
 }
 
 /// True only for the first press, not OS key-repeat.
@@ -131,7 +139,12 @@ fn lang_of(s: &Settings) -> crate::i18n::Lang {
 }
 
 impl ZapApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: Settings,
+        boot_health: zapcast_core::update_flow::BootHealth,
+        boot_decision: zapcast_core::update_flow::BootDecision,
+    ) -> Self {
         let ctx = &cc.egui_ctx;
         crate::i18n::set(lang_of(&settings));
         crate::theme::install_fonts(ctx, crate::i18n::current() == crate::i18n::Lang::ZhCn);
@@ -144,6 +157,9 @@ impl ZapApp {
             Chrome::Native
         };
         let start_minimized = settings.start_receiver_minimized();
+        let update_channel = settings.update_channel;
+        let last_update_check = settings.last_update_check;
+        let auto_check_updates = settings.auto_check_updates;
         let mut app = ZapApp {
             logo: load_png(ctx, "logo", include_bytes!("../../../assets/zapcast-logo-64.png"), false),
             logo_big: load_png(ctx, "logo-big", include_bytes!("../../../assets/zapcast-256.png"), true),
@@ -196,7 +212,26 @@ impl ZapApp {
             allow_exit: false,
             start_minimized,
             last_geom_save: Instant::now() - Duration::from_secs(10),
+            updates: crate::update::UpdateWorker::start(
+                update_channel,
+                last_update_check,
+                auto_check_updates,
+            ),
+            update_snap: crate::update::UpdateSnapshot::default(),
+            idle_since: Some(Instant::now()),
+            boot_health: zapcast_core::update_flow::BootHealth::default(),
+            offer_rollback: false,
+            rollback_msi: None,
+            boot_marked_healthy: false,
+            peer_update_prompt: false,
         };
+        app.boot_health = boot_health;
+        if let zapcast_core::update_flow::BootDecision::OfferRollback { previous_msi } = boot_decision {
+            app.offer_rollback = true;
+            app.rollback_msi = previous_msi
+                .map(|name| crate::update::updates_dir().join(name))
+                .or_else(crate::update::previous_installer);
+        }
         app.recheck();
         app.enter_mode();
         app
@@ -457,7 +492,9 @@ impl ZapApp {
             .map(|v| DeviceRow {
                 name: v.advert.name.clone(),
                 ip: v.addrs.iter().find(|a| a.is_ipv4()).map(|a| a.to_string()).unwrap_or_default(),
-                status: if v.proto_major != zapcast_core::proto::PROTO_MAJOR {
+                status: if zapcast_core::update_flow::peer_newer_than_us(v.proto_major) {
+                    DeviceStatus::PeerNewer
+                } else if v.proto_major != zapcast_core::proto::PROTO_MAJOR {
                     DeviceStatus::Incompatible
                 } else if v.advert.busy_by.is_some() {
                     DeviceStatus::Busy(v.advert.busy_by.clone().filter(|b| !b.is_empty()))
@@ -482,9 +519,15 @@ impl ZapApp {
             })
             .collect();
         let target = self.target();
+        let peer_newer_name = self.selected_viewer.and_then(|i| self.viewers.get(i)).filter(|v| {
+            zapcast_core::update_flow::peer_newer_than_us(v.proto_major)
+        }).map(|v| v.advert.name.clone());
         let cta = match &target {
             Some((_, name, _)) if !self.sources.is_empty() => (tf("投影到 {name}", &[("name", name)]), true),
             Some(_) => (t("沒有可以投影的畫面").to_string(), false),
+            None if peer_newer_name.is_some() && !self.sources.is_empty() => {
+                (tf("投影到 {name}", &[("name", peer_newer_name.as_ref().unwrap())]), true)
+            }
             None => (t("先選一台接收裝置").to_string(), false),
         };
         let ended = self.ended.as_ref().map(|e| (if e.warn { p.warn } else { p.faint }, e.text.clone()));
@@ -520,11 +563,29 @@ impl ZapApp {
             self.refresh_sources();
         }
         if out.cast {
-            let whole_screen = matches!(self.sources.get(self.selected_source).map(|s| &s.kind), Some(SourceKind::Monitor { .. }));
-            if whole_screen && !self.settings.screen_notice_seen {
-                self.pending_screen_cast = true;
+            if self.selected_peer_is_newer() {
+                self.peer_update_prompt = true;
             } else {
-                self.start_cast();
+                let whole_screen = matches!(self.sources.get(self.selected_source).map(|s| &s.kind), Some(SourceKind::Monitor { .. }));
+                if whole_screen && !self.settings.screen_notice_seen {
+                    self.pending_screen_cast = true;
+                } else {
+                    self.start_cast();
+                }
+            }
+        }
+        if self.peer_update_prompt {
+            let (go, cancel) = views::dialog(ctx, "peer-newer", t("對方的 ZapCast 比較新，請先更新"), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(t("對方使用的協議比較新，這台還不能投影過去。請先更新 ZapCast。")).size(14.5).color(p.muted)).wrap());
+                views::dialog_buttons(ui, t("檢查更新"), t("取消"), false)
+            });
+            if go {
+                self.peer_update_prompt = false;
+                self.updates.check_now(self.settings.update_channel);
+                self.show_settings = true;
+                self.settings_tab = 0;
+            } else if cancel {
+                self.peer_update_prompt = false;
             }
         }
         if self.pending_screen_cast {
@@ -594,7 +655,20 @@ impl ZapApp {
         Some((v.advert.device_id.clone(), v.advert.name.clone(), SocketAddr::new(*ip, v.advert.port)))
     }
 
+    fn selected_peer_is_newer(&self) -> bool {
+        if self.manual_open && !self.manual_addr.trim().is_empty() {
+            return false;
+        }
+        self.selected_viewer
+            .and_then(|i| self.viewers.get(i))
+            .is_some_and(|v| zapcast_core::update_flow::peer_newer_than_us(v.proto_major))
+    }
+
     fn start_cast(&mut self) {
+        if self.selected_peer_is_newer() {
+            self.peer_update_prompt = true;
+            return;
+        }
         let Some((viewer_id, viewer_name, addr)) = self.target() else { return };
         let Some(src) = self.sources.get(self.selected_source).cloned() else { return };
         self.pin_input.clear();
@@ -926,6 +1000,8 @@ impl ZapApp {
             uxplay_standalone: self.uxplay_standalone(),
             uxplay_machine_override: self.uxplay_machine_override(),
             uxplay_install: self.uxplay_install.clone(),
+            last_update_check: self.settings.last_update_check,
+            update_checking: self.update_snap.checking,
         };
         let mut out = crate::settings_page::Out::default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 8 });
@@ -982,6 +1058,138 @@ impl ZapApp {
         }
         if out.recheck_uxplay {
             self.recheck();
+        }
+        if out.update_channel {
+            self.updates.set_channel(self.settings.update_channel);
+        }
+        if out.changed {
+            self.updates.set_auto_check(self.settings.auto_check_updates);
+        }
+        if out.check_updates_now {
+            self.updates.check_now(self.settings.update_channel);
+        }
+    }
+
+    fn session_activity(&self) -> zapcast_core::update_flow::SessionActivity {
+        let casting = self.cast.is_some() || self.web_share.is_some();
+        let receiving = self.viewer.as_ref().is_some_and(|v| {
+            let g = v.shared.lock().unwrap();
+            g.pending_confirm.is_some()
+                || g.pairing_pin.is_some()
+                || matches!(g.display, Some(DisplayState::Casting | DisplayState::AudioPlaying))
+        });
+        crate::update::activity_from_flags(casting, receiving)
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        self.update_snap = self.updates.snapshot();
+        if let Some(ts) = self.update_snap.last_check_unix {
+            if self.settings.last_update_check != Some(ts) {
+                self.settings.last_update_check = Some(ts);
+                self.settings.save();
+            }
+        }
+        let activity = self.session_activity();
+        if activity.busy() {
+            self.idle_since = None;
+        } else if self.idle_since.is_none() {
+            self.idle_since = Some(Instant::now());
+        }
+        if !self.boot_marked_healthy && !self.offer_rollback {
+            crate::update::mark_boot_healthy(&mut self.boot_health);
+            self.boot_marked_healthy = true;
+        }
+        let ready = self.update_snap.downloaded_msi.is_some();
+        if let Some(since) = self.idle_since {
+            if crate::update::should_idle_install(
+                self.settings.idle_auto_install,
+                ready,
+                activity,
+                since.elapsed(),
+            ) {
+                self.begin_install(ctx);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        if self.offer_rollback {
+            return;
+        }
+        if let Some(manifest) = &self.update_snap.available {
+            let version = manifest.version.clone();
+            let notes = manifest.notes_url.clone();
+            if cfg!(windows) {
+                if self.update_snap.downloaded_msi.is_some() {
+                    let text = tf("新版 {version} 已下載", &[("version", &version)]);
+                    if views::update_bar(ctx, &text, t("重新啟動並更新")) {
+                        self.begin_install(ctx);
+                    }
+                }
+            } else {
+                let text = tf("有新版 {version}", &[("version", &version)]);
+                if views::update_bar(ctx, &text, t("打開下載頁")) {
+                    ctx.open_url(egui::OpenUrl::new_tab(&notes));
+                }
+            }
+        }
+    }
+
+    fn rollback_dialog(&mut self, ctx: &egui::Context) {
+        if !self.offer_rollback {
+            return;
+        }
+        let p = pal(ctx);
+        let can_rollback = self.rollback_msi.as_ref().is_some_and(|p| p.is_file());
+        let (go, cancel) = views::dialog(ctx, "rollback", t("這一版有問題"), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(t("連續兩次啟動失敗。可以用保留的上一版安裝檔退回。")).size(14.5).color(p.muted)).wrap());
+            if can_rollback {
+                views::dialog_buttons(ui, t("退回上一版"), t("繼續使用這一版"), false)
+            } else {
+                views::dialog_buttons(ui, t("知道了"), t("取消"), false)
+            }
+        });
+        if go {
+            self.offer_rollback = false;
+            if can_rollback {
+                if let Some(msi) = self.rollback_msi.clone() {
+                    self.install_msi(ctx, &msi, env!("CARGO_PKG_VERSION"));
+                }
+            }
+        } else if cancel {
+            self.offer_rollback = false;
+            crate::update::mark_boot_healthy(&mut self.boot_health);
+        }
+    }
+
+    fn begin_install(&mut self, ctx: &egui::Context) {
+        if !crate::update::can_install(self.session_activity()) {
+            self.notice = Some(t("投影或接收進行中，結束後再更新").into());
+            return;
+        }
+        let Some(msi) = self.update_snap.downloaded_msi.clone() else { return };
+        let version = self
+            .update_snap
+            .available
+            .as_ref()
+            .map(|m| m.version.clone())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        self.install_msi(ctx, &msi, &version);
+    }
+
+    fn install_msi(&mut self, ctx: &egui::Context, msi: &std::path::Path, version: &str) {
+        if !crate::update::can_install(self.session_activity()) {
+            self.notice = Some(t("投影或接收進行中，結束後再更新").into());
+            return;
+        }
+        crate::update::record_pending_install(version);
+        match crate::update::start_windows_install(msi) {
+            Ok(()) => {
+                self.allow_exit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => self.notice = Some(tf("無法開始安裝：{e}", &[("e", &e)])),
         }
     }
 
@@ -1223,6 +1431,9 @@ impl eframe::App for ZapApp {
         }
         self.poll_runtime();
         self.poll_prerequisites();
+        self.poll_updates(ctx);
+        self.update_banner(ctx);
+        self.rollback_dialog(ctx);
         if self.mode_starting {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

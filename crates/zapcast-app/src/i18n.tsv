@@ -269,3 +269,28 @@ AirPlay 請用 uxplay-windows 接收	Receive AirPlay with uxplay-windows	AirPlay
 點一下看如何配合使用	Click to see how to use it with ZapCast	点一下看如何配合使用
 無法啟動 uxplay-windows：{e}	Could not start uxplay-windows: {e}	无法启动 uxplay-windows：{e}
 無法開啟資料夾：{e}	Could not open the folder: {e}	无法打开文件夹：{e}
+更新	Updates	更新
+自動檢查更新	Check for updates automatically	自动检查更新
+啟動後稍候再查，之後每天查一次。不會拖慢開啟	Looks shortly after launch, then once a day. Does not slow down startup	启动后稍候再查，之后每天查一次。不会拖慢打开
+閒置時自動安裝	Install automatically when idle	闲置时自动安装
+新版下載完成後，待機超過 10 分鐘且沒有連線才安裝	After a new version downloads, install only after 10 idle minutes with no connection	新版下载完成后，待机超过 10 分钟且没有连接才安装
+更新頻道	Update channel	更新频道
+測試版是 GitHub 上標成預先發布的版本	The test channel is GitHub releases marked as pre-release	测试版是 GitHub 上标成预发布的版本
+正式版	Stable	正式版
+測試版	Pre-release	测试版
+正在檢查…	Checking…	正在检查…
+上次檢查：{time}	Last checked: {time}	上次检查：{time}
+尚未檢查	Not checked yet	尚未检查
+立即檢查	Check now	立即检查
+對方的 ZapCast 比較新，請先更新	The other ZapCast is newer. Please update first	对方的 ZapCast 比较新，请先更新
+對方使用的協議比較新，這台還不能投影過去。請先更新 ZapCast。	The other computer uses a newer protocol, so this one cannot cast to it yet. Please update ZapCast first.	对方使用的协议比较新，这台还不能投屏过去。请先更新 ZapCast。
+檢查更新	Check for updates	检查更新
+新版 {version} 已下載	Version {version} has been downloaded	新版 {version} 已下载
+重新啟動並更新	Restart and update	重新启动并更新
+有新版 {version}	Version {version} is available	有新版 {version}
+這一版有問題	This version has a problem	这一版有问题
+連續兩次啟動失敗。可以用保留的上一版安裝檔退回。	Startup failed twice in a row. You can roll back with the kept previous installer.	连续两次启动失败。可以用保留的上一版安装包退回。
+退回上一版	Roll back to the previous version	退回上一版
+繼續使用這一版	Keep using this version	继续使用这一版
+投影或接收進行中，結束後再更新	A cast or receive session is in progress. Update after it ends	投屏或接收进行中，结束后再更新
+無法開始安裝：{e}	Could not start the installer: {e}	无法开始安装：{e}

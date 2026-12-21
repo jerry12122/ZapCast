@@ -25,6 +25,7 @@ env_logger = "0.11"
 rand = "0.8"
 sys-locale = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [

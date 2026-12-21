@@ -20,6 +20,10 @@ pub struct Env {
     pub uxplay_machine_override: bool,
     /// Progress of the one-click UxPlay install, shared with its background thread.
     pub uxplay_install: std::sync::Arc<std::sync::Mutex<crate::uxplay_setup::InstallState>>,
+    /// Last finished update check, Unix seconds.
+    pub last_update_check: Option<u64>,
+    /// A check is running on the worker.
+    pub update_checking: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -43,6 +47,10 @@ pub struct Out {
     pub open_log_folder: bool,
     /// Look again for UxPlay / uxplay-windows.
     pub recheck_uxplay: bool,
+    /// Run an update check now.
+    pub check_updates_now: bool,
+    /// The update channel changed; the worker should use the new one.
+    pub update_channel: bool,
 }
 
 pub const TABS: usize = 5;
@@ -59,7 +67,7 @@ pub fn page(ui: &mut Ui, s: &mut Settings, tab: &mut usize, env: &Env) -> Out {
     egui::ScrollArea::vertical().id_salt(("settings", *tab)).auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width() - 4.0);
         match *tab {
-            0 => general(ui, s, &mut out),
+            0 => general(ui, s, env, &mut out),
             1 => receive(ui, s, env, &mut out),
             2 => cast(ui, s, &mut out),
             3 => network(ui, s, env, &mut out),
@@ -70,7 +78,9 @@ pub fn page(ui: &mut Ui, s: &mut Settings, tab: &mut usize, env: &Env) -> Out {
     out
 }
 
-fn general(ui: &mut Ui, s: &mut Settings, out: &mut Out) {
+fn general(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
+    use crate::i18n::tf;
+    use zapcast_core::update::Channel;
     theme::group(ui, "", |g| {
         g.row(t("語言"), "", |ui| {
             let cur = s.language.clone();
@@ -118,6 +128,43 @@ fn general(ui: &mut Ui, s: &mut Settings, out: &mut Out) {
     theme::group(ui, t("顯示"), |g| {
         g.row(t("顯示延遲、碼率、fps"), t("接收時在畫面右上角顯示"), |ui| out.changed |= theme::toggle(ui, &mut s.show_stats).changed());
         g.row(t("不等垂直同步"), t("延遲更低，但畫面可能撕裂；重開 ZapCast 後生效"), |ui| out.changed |= theme::toggle(ui, &mut s.allow_tearing).changed());
+    });
+    theme::group(ui, t("更新"), |g| {
+        g.row(t("自動檢查更新"), t("啟動後稍候再查，之後每天查一次。不會拖慢開啟"), |ui| {
+            out.changed |= theme::toggle(ui, &mut s.auto_check_updates).changed();
+        });
+        #[cfg(windows)]
+        g.row(t("閒置時自動安裝"), t("新版下載完成後，待機超過 10 分鐘且沒有連線才安裝"), |ui| {
+            out.changed |= theme::toggle(ui, &mut s.idle_auto_install).changed();
+        });
+        g.row(t("更新頻道"), t("測試版是 GitHub 上標成預先發布的版本"), |ui| {
+            let before = s.update_channel;
+            let name = |c: Channel| match c {
+                Channel::Stable => t("正式版"),
+                Channel::Prerelease => t("測試版"),
+            };
+            egui::ComboBox::from_id_salt("update-channel").width(150.0).selected_text(name(s.update_channel)).show_ui(ui, |ui| {
+                for c in [Channel::Stable, Channel::Prerelease] {
+                    ui.selectable_value(&mut s.update_channel, c, name(c));
+                }
+            });
+            if before != s.update_channel {
+                out.update_channel = true;
+                out.changed = true;
+            }
+        });
+        let last = if env.update_checking {
+            t("正在檢查…").to_string()
+        } else if let Some(ts) = env.last_update_check.or(s.last_update_check) {
+            tf("上次檢查：{time}", &[("time", &crate::update::format_last_check(Some(ts)))])
+        } else {
+            t("尚未檢查").to_string()
+        };
+        g.row(t("立即檢查"), &last, |ui| {
+            if theme::ghost_button(ui, None, t("立即檢查")).clicked() {
+                out.check_updates_now = true;
+            }
+        });
     });
     theme::group(ui, t("關於"), |g| {
         g.row(&format!("ZapCast v{}", env!("CARGO_PKG_VERSION")), t("在同一個網路上，把畫面投到另一台電腦"), |_| {});

@@ -167,6 +167,8 @@ pub enum DeviceStatus {
     /// Someone else is casting to it (their name if known).
     Busy(Option<String>),
     Incompatible,
+    /// Peer protocol is newer than ours and the two cannot talk.
+    PeerNewer,
 }
 
 #[derive(Debug, Clone)]
@@ -384,11 +386,12 @@ fn device_row(ui: &mut Ui, d: &DeviceRow, selected: bool) -> egui::Response {
         DeviceStatus::Busy(Some(by)) => tf("{by} 正在投影", &[("by", by)]),
         DeviceStatus::Busy(None) => t("正在接收別人的投影").to_string(),
         DeviceStatus::Incompatible => t("版本不相容，請更新 ZapCast").to_string(),
+        DeviceStatus::PeerNewer => t("對方的 ZapCast 比較新，請先更新").to_string(),
     };
     let sub = if d.ip.is_empty() { status } else { format!("{} · {}", d.ip, status) };
     let sub_font = regular(12.5);
     let sub = theme::elide(painter, &sub, &sub_font, rect.right() - right_pad - x);
-    let sub_color = if d.status == DeviceStatus::Incompatible { p.danger } else { p.muted };
+    let sub_color = if matches!(d.status, DeviceStatus::Incompatible | DeviceStatus::PeerNewer) { p.danger } else { p.muted };
     painter.text(Pos2::new(x, rect.center().y + 11.0), Align2::LEFT_CENTER, sub, sub_font, sub_color);
     let mark = Rect::from_center_size(Pos2::new(rect.right() - 24.0, rect.center().y), Vec2::splat(20.0));
     if selected {
@@ -838,6 +841,16 @@ pub fn dialog_buttons(ui: &mut Ui, primary: &str, secondary: &str, danger: bool)
         res.1 = theme::ghost_button(ui, None, secondary).clicked();
     });
     res
+}
+
+/// Bottom bar for an available update. Returns true when the action was clicked.
+pub fn update_bar(ctx: &egui::Context, text: &str, action: &str) -> bool {
+    let p = pal(ctx);
+    let mut clicked = false;
+    egui::TopBottomPanel::bottom("update").frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(24, 10))).show_separator_line(false).show(ctx, |ui| {
+        clicked = theme::info_bar(ui, p.accent, text, Some(action));
+    });
+    clicked
 }
 
 /// Thin bar at the bottom for a one-off notice.

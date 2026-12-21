@@ -43,6 +43,14 @@ fn main() -> eframe::Result {
     }
     builder.init();
     log::info!("ZapCast {} starting", env!("CARGO_PKG_VERSION"));
+    let (boot_health, boot_decision) = zapcast_app::update::begin_boot();
+    // After an auto-update, --check must pass or this start counts as a failure.
+    if boot_health.pending_verify {
+        if let Err(e) = zapcast_media::self_check() {
+            log::error!("post-update self-check failed: {e}");
+            std::process::exit(2);
+        }
+    }
     if settings.device_id.is_empty() {
         settings = Settings { device_id: Settings::default().device_id, ..settings };
     }
@@ -63,7 +71,7 @@ fn main() -> eframe::Result {
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         ..Default::default()
     };
-    eframe::run_native("ZapCast", options, Box::new(move |cc| Ok(Box::new(zapcast_app::ui::ZapApp::new(cc, settings)))))
+    eframe::run_native("ZapCast", options, Box::new(move |cc| Ok(Box::new(zapcast_app::ui::ZapApp::new(cc, settings, boot_health, boot_decision)))))
 }
 
 /// Window setup: our own title bar on Windows, macOS keeps its traffic lights

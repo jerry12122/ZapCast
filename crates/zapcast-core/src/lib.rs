@@ -20,6 +20,8 @@ pub mod proto;
 pub mod session;
 /// Signed update manifests, minisign verification, URL allowlist, and version checks.
 pub mod update;
+/// Update check schedule, install guards, MSI retention, rollback, and the verify-then-download pipeline.
+pub mod update_flow;
 
 /// mDNS service type for the native protocol (§4.1).
 pub const SERVICE_TYPE: &str = "_zapcast._tcp.local.";
