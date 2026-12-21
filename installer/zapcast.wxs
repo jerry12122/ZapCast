@@ -2,7 +2,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="ZapCast" Manufacturer="ZapCast" Version="$(Version)" Scope="perUser"
            UpgradeCode="6B7C3E2A-1F4D-4C8B-9A2E-5D3F7B1C0A94" Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="A newer ZapCast is already installed." />
+    <MajorUpgrade AllowDowngrades="yes" />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="ZapIcon" SourceFile="assets\zapcast.ico" />
     <Property Id="ARPPRODUCTICON" Value="ZapIcon" />

@@ -15,6 +15,7 @@ pub mod settings_page;
 pub mod setup_page;
 pub mod theme;
 pub mod ui;
+pub mod update;
 pub mod uxplay_setup;
 pub mod viewer;
 pub mod views;

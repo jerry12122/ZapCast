@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use zapcast_core::nic::NicChoice;
 use zapcast_core::pairing::{PinMode, TrustStore};
+use zapcast_core::update::Channel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Mode {
@@ -58,6 +59,14 @@ pub struct Settings {
     pub window: Option<WindowGeom>,
     /// The one-time hint after the first close-to-minimize has been shown.
     pub resident_close_hint_seen: bool,
+    /// Check GitHub for a newer signed manifest (default on).
+    pub auto_check_updates: bool,
+    /// Windows: install a downloaded MSI after 10 minutes idle (default on).
+    pub idle_auto_install: bool,
+    /// `stable` or `prerelease`. Pre-1.0 builds default to the test channel.
+    pub update_channel: Channel,
+    /// Unix seconds of the last finished update check.
+    pub last_update_check: Option<u64>,
 }
 
 impl Default for Settings {
@@ -92,7 +101,25 @@ impl Default for Settings {
             receiver_autostart: false,
             window: None,
             resident_close_hint_seen: false,
+            auto_check_updates: true,
+            idle_auto_install: true,
+            update_channel: default_update_channel(),
+            last_update_check: None,
         }
+    }
+}
+
+/// Pre-1.0 releases are GitHub pre-releases, so new installs follow that channel.
+pub fn default_update_channel() -> Channel {
+    let major = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if major < 1 {
+        Channel::Prerelease
+    } else {
+        Channel::Stable
     }
 }
 
@@ -157,6 +184,10 @@ mod tests {
         assert!(partial.window.is_none());
         assert!(!partial.resident_close_hint_seen);
         assert!(!partial.screen_notice_seen);
+        assert!(partial.auto_check_updates);
+        assert!(partial.idle_auto_install);
+        assert_eq!(partial.update_channel, default_update_channel());
+        assert!(partial.last_update_check.is_none());
     }
 
     #[test]
@@ -184,7 +215,7 @@ mod tests {
         let s = Settings { device_name: "客廳 ZapCast".into(), mode: Mode::Viewer, confirm_required: true, screen_notice_seen: true, setup_seen: true, web_receive_enabled: true, appearance: Some("dark".into()), ..Settings::default() };
         let mut v = serde_json::to_value(&s).unwrap();
         let obj = v.as_object_mut().unwrap();
-        for k in ["keep_receiver_resident", "receiver_start_minimized", "receiver_autostart", "window", "resident_close_hint_seen"] {
+        for k in ["keep_receiver_resident", "receiver_start_minimized", "receiver_autostart", "window", "resident_close_hint_seen", "auto_check_updates", "idle_auto_install", "update_channel", "last_update_check"] {
             obj.remove(k);
         }
         let loaded: Settings = serde_json::from_value(v).unwrap();
@@ -200,6 +231,10 @@ mod tests {
         assert!(!loaded.receiver_autostart);
         assert!(loaded.window.is_none());
         assert!(!loaded.resident_close_hint_seen);
+        assert!(loaded.auto_check_updates);
+        assert!(loaded.idle_auto_install);
+        assert_eq!(loaded.update_channel, default_update_channel());
+        assert!(loaded.last_update_check.is_none());
     }
 
     #[test]
