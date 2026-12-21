@@ -155,6 +155,8 @@ cargo run -p zapcast-app      # 開發版，直接啟動 ZapCast
 cargo build --release         # 發布版：產生 target/release/zapcast(.exe)
 ```
 
+Android / Android TV 應用在 [`apps/android/`](apps/android/)，是獨立的 Gradle 專案，建置方式見該目錄的 README。
+
 安裝包的做法見 [docs/PACKAGING.md](docs/PACKAGING.md)。
 
 | crate | 內容 |
@@ -176,6 +178,7 @@ cargo build --release         # 發布版：產生 target/release/zapcast(.exe)
 | [docs/PACKAGING.md](docs/PACKAGING.md) | 安裝包與多平台編譯 |
 | [docs/plan/web-receiver.md](docs/plan/web-receiver.md) | 瀏覽器觀看與手機投影的設計 |
 | [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) | 第三方元件與授權 |
+| [apps/android/README.md](apps/android/README.md) | Android / Android TV 應用建置與安裝 |
 
 ## 🧹 記錄檔與解除安裝
 
@@ -198,7 +201,7 @@ cargo build --release         # 發布版：產生 target/release/zapcast(.exe)
 - [ ] Windows、macOS、Linux 實機測試
 - [ ] Linux AppImage、打包 FFmpeg 的 macOS .app
 - [ ] 自動更新、延伸桌面、Miracast 接收（規劃中）
-- [ ] Android 與 Android TV 接收端
+- [x] Android 手機投影端與 Android TV / Google TV 接收端（`apps/android/`）
 
 ## 🙏 致謝
 
