@@ -294,3 +294,13 @@ AirPlay 請用 uxplay-windows 接收	Receive AirPlay with uxplay-windows	AirPlay
 繼續使用這一版	Keep using this version	继续使用这一版
 投影或接收進行中，結束後再更新	A cast or receive session is in progress. Update after it ends	投屏或接收进行中，结束后再更新
 無法開始安裝：{e}	Could not start the installer: {e}	无法开始安装：{e}
+鏡像	Mirror	镜像
+延伸到這台（第二螢幕）	Extend to this computer (second screen)	延伸到这台（第二屏幕）
+延伸到 {name}	Extend to {name}	延伸到 {name}
+正在建立第二螢幕…	Creating a second screen…	正在建立第二屏幕…
+無法建立延伸螢幕：{e}	Could not create the extended display: {e}	无法建立延伸屏幕：{e}
+需要安裝虛擬顯示器驅動	Virtual Display Driver required	需要安装虚拟显示器驱动
+延伸到這台會在 Windows 建立第二螢幕。這需要安裝開源的 Virtual Display Driver（MIT 授權）。安裝時 Windows 會跳出系統管理員（UAC）提示。	Extending to this computer creates a second screen in Windows. That needs the open-source Virtual Display Driver (MIT license). Windows will ask for administrator permission (UAC) during install.	延伸到这台会在 Windows 建立第二屏幕。这需要安装开源的 Virtual Display Driver（MIT 授权）。安装时 Windows 会弹出系统管理员（UAC）提示。
+打開 Virtual Display Driver 下載頁	Open the Virtual Display Driver download page	打开 Virtual Display Driver 下载页
+裝好了，再檢查一次	Installed, check again	装好了，再检查一次
+Mac 若要當成獨立顯示器：螢幕鏡像輸出後選「作為獨立顯示器使用」。	On a Mac, to use this as a separate display: after Screen Mirroring, choose Use As Separate Display.	Mac 若要当成独立显示器：屏幕镜像输出后选“作为独立显示器使用”。

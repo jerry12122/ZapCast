@@ -203,6 +203,9 @@ pub struct Picker<'a> {
     /// 0 全部, 1 螢幕, 2 視窗.
     pub source_tab: &'a mut usize,
     pub send_audio: &'a mut bool,
+    /// 0 鏡像, 1 延伸到這台. Hidden when `extend_available` is false.
+    pub cast_mode: &'a mut usize,
+    pub extend_available: bool,
     /// Button text and whether it can be pressed.
     pub cta: (String, bool),
     /// Message about the cast that just ended, with a "got it" action.
@@ -348,6 +351,13 @@ pub fn picker(ui: &mut Ui, v: Picker) -> PickerOut {
     });
     ui.add_space(20.0);
     ui.vertical_centered(|ui| {
+        if v.extend_available {
+            let labels = [t("鏡像"), t("延伸到這台（第二螢幕）")];
+            if let Some(i) = theme::segmented(ui, &labels, Some(*v.cast_mode), false) {
+                *v.cast_mode = i;
+            }
+            ui.add_space(10.0);
+        }
         if theme::primary_button(ui, &v.cta.0, v.cta.1, None, 360.0).clicked() {
             out.cast = true;
         }
@@ -679,6 +689,10 @@ pub fn standby(ui: &mut Ui, v: Standby) -> StandbyOut {
                     tf("在其他電腦打開 ZapCast，選「{name}」就能投影過來", &[("name", &v.name)])
                 };
                 ui.add(egui::Label::new(egui::RichText::new(line).size(15.0 * k).color(p.muted)).wrap());
+                if v.airplay_on {
+                    ui.add_space(6.0 * k);
+                    ui.add(egui::Label::new(egui::RichText::new(t("Mac 若要當成獨立顯示器：螢幕鏡像輸出後選「作為獨立顯示器使用」。")).size(13.5 * k).color(p.faint)).wrap());
+                }
             }
             StandbyPhase::Starting(from) => {
                 ui.horizontal(|ui| {

@@ -54,6 +54,14 @@ pub struct ZapApp {
     pin_input: String,
     pending_screen_cast: bool,
     screen_notice_hide: bool,
+    /// 0 mirror, 1 extend to this receiver as a second screen (Windows).
+    cast_mode: usize,
+    vdd: crate::extend::ExtendRuntime,
+    vdd_status: zapcast_media::vdd::DriverStatus,
+    vdd_status_at: Instant,
+    vdd_creating: bool,
+    vdd_install: bool,
+    pending_extend: bool,
     // Viewer
     viewer: Option<Viewer>,
     viewer_err: Option<String>,
@@ -186,6 +194,13 @@ impl ZapApp {
             pin_input: String::new(),
             pending_screen_cast: false,
             screen_notice_hide: false,
+            cast_mode: 0,
+            vdd: crate::extend::ExtendRuntime::start(),
+            vdd_status: zapcast_media::vdd::DriverStatus::Unsupported,
+            vdd_status_at: Instant::now() - Duration::from_secs(10),
+            vdd_creating: false,
+            vdd_install: false,
+            pending_extend: false,
             viewer: None,
             viewer_err: None,
             mode_starting: false,
@@ -233,6 +248,7 @@ impl ZapApp {
                 .or_else(crate::update::previous_installer);
         }
         app.recheck();
+        app.vdd.recover();
         app.enter_mode();
         app
     }
@@ -440,6 +456,7 @@ impl ZapApp {
                 self.viewers.sort_by(|a, b| a.advert.name.cmp(&b.advert.name));
             }
         }
+        self.poll_vdd();
         self.poll_cast();
         if let Some(c) = &self.cast {
             if c.shared.lock().unwrap().udp_blocked {
@@ -522,7 +539,10 @@ impl ZapApp {
         let peer_newer_name = self.selected_viewer.and_then(|i| self.viewers.get(i)).filter(|v| {
             zapcast_core::update_flow::peer_newer_than_us(v.proto_major)
         }).map(|v| v.advert.name.clone());
+        let extend = cfg!(windows) && self.cast_mode == 1;
         let cta = match &target {
+            Some((_, name, _)) if extend && !self.vdd_creating => (tf("延伸到 {name}", &[("name", name)]), true),
+            Some(_) if extend && self.vdd_creating => (t("正在建立第二螢幕…").to_string(), false),
             Some((_, name, _)) if !self.sources.is_empty() => (tf("投影到 {name}", &[("name", name)]), true),
             Some(_) => (t("沒有可以投影的畫面").to_string(), false),
             None if peer_newer_name.is_some() && !self.sources.is_empty() => {
@@ -544,6 +564,8 @@ impl ZapApp {
                     selected_source: &mut self.selected_source,
                     source_tab: &mut self.source_tab,
                     send_audio: &mut self.send_audio,
+                    cast_mode: &mut self.cast_mode,
+                    extend_available: cfg!(windows),
                     cta,
                     ended,
                 },
@@ -565,6 +587,8 @@ impl ZapApp {
         if out.cast {
             if self.selected_peer_is_newer() {
                 self.peer_update_prompt = true;
+            } else if cfg!(windows) && self.cast_mode == 1 {
+                self.begin_extend();
             } else {
                 let whole_screen = matches!(self.sources.get(self.selected_source).map(|s| &s.kind), Some(SourceKind::Monitor { .. }));
                 if whole_screen && !self.settings.screen_notice_seen {
@@ -609,6 +633,12 @@ impl ZapApp {
                 self.pending_screen_cast = false;
                 self.screen_notice_hide = false;
             }
+        }
+        if self.vdd_install {
+            self.vdd_install_dialog(ctx);
+        }
+        if self.vdd_creating {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -671,25 +701,130 @@ impl ZapApp {
         }
         let Some((viewer_id, viewer_name, addr)) = self.target() else { return };
         let Some(src) = self.sources.get(self.selected_source).cloned() else { return };
+        self.begin_cast_session(viewer_id, viewer_name, addr, src.kind, src.label, src.refresh_hz, false, None);
+    }
+
+    fn begin_cast_session(
+        &mut self,
+        viewer_id: String,
+        viewer_name: String,
+        addr: SocketAddr,
+        source: SourceKind,
+        source_label: String,
+        refresh_hz: u32,
+        extend: bool,
+        vdd: Option<zapcast_media::vdd::VirtualDisplayGuard>,
+    ) {
         self.pin_input.clear();
         self.ended = None;
         self.cast_started = None;
         self.cast_ip = addr.ip().to_string();
-        self.cast_source = (src.label.clone(), source_art(&src.kind));
-        self.cast = Some(CastSession::start(CastRequest {
-            device_id: self.settings.device_id.clone(),
-            device_name: self.settings.device_name.clone(),
-            viewer_id,
-            viewer_name,
-            addr,
-            source: src.kind,
-            source_label: src.label,
-            refresh_hz: src.refresh_hz,
-            audio: self.send_audio,
-            cursor: self.settings.show_cursor,
-            allow_hardware: self.settings.allow_hardware_encoding,
-            trusted: self.settings.paired_viewers.clone(),
-        }));
+        self.cast_source = (source_label.clone(), source_art(&source));
+        let cursor = zapcast_core::vdd::cursor_for_cast(self.settings.show_cursor, extend);
+        self.cast = Some(CastSession::start_with_display(
+            CastRequest {
+                device_id: self.settings.device_id.clone(),
+                device_name: self.settings.device_name.clone(),
+                viewer_id,
+                viewer_name,
+                addr,
+                source,
+                source_label,
+                refresh_hz,
+                audio: self.send_audio,
+                cursor,
+                allow_hardware: self.settings.allow_hardware_encoding,
+                trusted: self.settings.paired_viewers.clone(),
+            },
+            vdd,
+        ));
+    }
+
+    fn poll_vdd(&mut self) {
+        if cfg!(windows) && self.vdd_status_at.elapsed() > Duration::from_secs(3) && !self.vdd_creating {
+            self.vdd_status_at = Instant::now();
+            self.vdd.detect();
+        }
+        for result in self.vdd.poll() {
+            match result {
+                crate::extend::JobResult::Detect(status) => {
+                    self.vdd_status = status;
+                    if self.pending_extend && matches!(self.vdd_status, zapcast_media::vdd::DriverStatus::Ready { .. }) {
+                        self.pending_extend = false;
+                        self.begin_extend();
+                    }
+                }
+                crate::extend::JobResult::Created(Ok(created)) => {
+                    self.vdd_creating = false;
+                    let Some((viewer_id, viewer_name, addr)) = self.target() else {
+                        // Receiver disappeared while the virtual screen was being created.
+                        // Dropping the guard talks to the driver; keep that off the UI thread.
+                        std::thread::Builder::new()
+                            .name("vdd-cleanup".into())
+                            .spawn(move || drop(created.guard))
+                            .ok();
+                        continue;
+                    };
+                    self.begin_cast_session(viewer_id, viewer_name, addr, created.source, created.label, created.refresh_hz, true, Some(created.guard));
+                }
+                crate::extend::JobResult::Created(Err(e)) => {
+                    self.vdd_creating = false;
+                    self.notice = Some(tf("無法建立延伸螢幕：{e}", &[("e", &e)]));
+                }
+            }
+        }
+    }
+
+    fn begin_extend(&mut self) {
+        if self.vdd_creating {
+            return;
+        }
+        match &self.vdd_status {
+            zapcast_media::vdd::DriverStatus::Ready { .. } => {
+                let mode = crate::extend::receiver_mode(self.target_display().as_deref());
+                self.vdd_creating = true;
+                self.vdd.create(mode);
+            }
+            zapcast_media::vdd::DriverStatus::Missing => {
+                self.vdd_install = true;
+            }
+            zapcast_media::vdd::DriverStatus::Unsupported => {
+                // Detection has not finished yet; wait for the background result.
+                self.pending_extend = true;
+                self.vdd.detect();
+            }
+        }
+    }
+
+    fn target_display(&self) -> Option<String> {
+        if self.manual_open && !self.manual_addr.trim().is_empty() {
+            return None;
+        }
+        self.viewers.get(self.selected_viewer?).and_then(|v| v.advert.display.clone())
+    }
+
+    fn vdd_install_dialog(&mut self, ctx: &egui::Context) {
+        let p = pal(ctx);
+        let (go, cancel) = views::dialog(ctx, "vdd-install", t("需要安裝虛擬顯示器驅動"), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(t("延伸到這台會在 Windows 建立第二螢幕。這需要安裝開源的 Virtual Display Driver（MIT 授權）。安裝時 Windows 會跳出系統管理員（UAC）提示。")).size(14.5).color(p.muted)).wrap());
+            ui.add_space(8.0);
+            if theme::link(ui, t("打開 Virtual Display Driver 下載頁")).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(zapcast_core::vdd::DOWNLOAD_URL));
+            }
+            views::dialog_buttons(ui, t("裝好了，再檢查一次"), t("取消"), false)
+        });
+        if go {
+            self.vdd_install = false;
+            self.vdd.detect();
+            self.pending_extend = true;
+        } else if cancel {
+            self.vdd_install = false;
+            self.pending_extend = false;
+        }
+        if self.pending_extend && matches!(self.vdd_status, zapcast_media::vdd::DriverStatus::Ready { .. }) {
+            self.pending_extend = false;
+            self.begin_extend();
+        }
     }
 
     fn start_web_share(&mut self) {
@@ -1372,6 +1507,12 @@ impl Drop for ZapApp {
     fn drop(&mut self) {
         // Window close must not wait on the UI thread for uxplay-windows or mDNS shutdown.
         self.retire_engines();
+        // CastSession Drop restores the virtual display on a worker. If the process
+        // is exiting, also kick crash recovery so a leftover marker is not kept.
+        let marker = crate::extend::marker_path();
+        let _ = std::thread::Builder::new().name("vdd-recover".into()).spawn(move || {
+            zapcast_media::vdd::recover_leftover(&marker);
+        });
     }
 }
 

@@ -17,6 +17,8 @@ pub struct Advert {
     pub busy_by: Option<String>,
     pub pin_required: bool,
     pub airplay: bool,
+    /// Receiver desktop size as `1920x1080@60`, when the viewer advertised it.
+    pub display: Option<String>,
 }
 
 impl Advert {
@@ -30,6 +32,9 @@ impl Advert {
             ("pin".into(), if self.pin_required { "1" } else { "0" }.into()),
             ("airplay".into(), if self.airplay { "1" } else { "0" }.into()),
         ];
+        if let Some(d) = &self.display {
+            v.push(("disp".into(), d.clone()));
+        }
         if let Some(b) = &self.busy_by {
             v.push(("busy_by".into(), b.clone()));
         }
@@ -158,6 +163,7 @@ fn parse_txt(get: impl Fn(&str) -> Option<String>, port: u16) -> (Advert, u16) {
         busy_by: if get("state").as_deref() == Some("busy") { Some(get("busy_by").unwrap_or_default()) } else { None },
         pin_required: get("pin").as_deref() == Some("1"),
         airplay: get("airplay").as_deref() == Some("1"),
+        display: get("disp").filter(|s| !s.is_empty()),
     };
     let proto = get("proto").and_then(|p| p.parse().ok()).unwrap_or(0);
     (ad, proto)
@@ -220,7 +226,7 @@ mod tests {
 
     #[test]
     fn txt_roundtrip() {
-        let ad = Advert { device_id: "abc".into(), name: "客廳".into(), port: 47800, caps: vec!["hevc".into(), "h264".into(), "opus".into()], busy_by: Some("Laptop".into()), pin_required: true, airplay: true };
+        let ad = Advert { device_id: "abc".into(), name: "客廳".into(), port: 47800, caps: vec!["hevc".into(), "h264".into(), "opus".into()], busy_by: Some("Laptop".into()), pin_required: true, airplay: true, display: Some("1920x1080@60".into()) };
         let txt = ad.txt();
         let get = |k: &str| txt.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
         let (back, proto) = parse_txt(get, 47800);

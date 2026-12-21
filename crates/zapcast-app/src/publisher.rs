@@ -89,10 +89,16 @@ pub struct CastSession {
     stop: Arc<AtomicBool>,
     pub shared: Arc<Mutex<PubShared>>,
     pub viewer_name: String,
+    /// Held for extend-mode casts; Drop restores the previous virtual-display count.
+    vdd: Option<zapcast_media::vdd::VirtualDisplayGuard>,
 }
 
 impl CastSession {
     pub fn start(req: CastRequest) -> Self {
+        Self::start_with_display(req, None)
+    }
+
+    pub fn start_with_display(req: CastRequest, vdd: Option<zapcast_media::vdd::VirtualDisplayGuard>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(PubShared { state: PubState::Connecting, stats: PubStats::default(), pin_reply: None, pin_wrong: false, new_trust: None, preempted_by: None, reconnect_attempt: 0, was_casting: false, udp_blocked: false }));
         let (s2, sh2) = (stop.clone(), shared.clone());
@@ -139,7 +145,7 @@ impl CastSession {
                 g.pin_reply = None;
             })
             .expect("spawn publisher");
-        CastSession { stop, shared, viewer_name }
+        CastSession { stop, shared, viewer_name, vdd }
     }
 
     pub fn stop(&self) {
@@ -158,6 +164,14 @@ impl CastSession {
 impl Drop for CastSession {
     fn drop(&mut self) {
         self.stop();
+        // Restoring the virtual display talks to the driver pipe and may reload
+        // the adapter. Do that off the UI thread; process-exit recovery still
+        // runs from the leftover marker if this thread is killed.
+        if let Some(mut guard) = self.vdd.take() {
+            let _ = std::thread::Builder::new().name("vdd-cleanup".into()).spawn(move || {
+                guard.release();
+            });
+        }
     }
 }
 

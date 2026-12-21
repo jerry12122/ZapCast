@@ -22,6 +22,8 @@ pub mod session;
 pub mod update;
 /// Update check schedule, install guards, MSI retention, rollback, and the verify-then-download pipeline.
 pub mod update_flow;
+/// Virtual Display Driver settings, pipe commands, and extend-mode session logic.
+pub mod vdd;
 
 /// mDNS service type for the native protocol (§4.1).
 pub const SERVICE_TYPE: &str = "_zapcast._tcp.local.";
