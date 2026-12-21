@@ -6,8 +6,8 @@ Windows、macOS、Linux 共用一個擷取介面（`crates/zapcast-media/src/cap
 |---|---|---|---|
 | Windows 10 1903+ | 整個螢幕用 DXGI Desktop Duplication，失敗則退回 Windows.Graphics.Capture；視窗用 WGC | ZapCast 列出螢幕和視窗 | WASAPI loopback（預設輸出） |
 | macOS 12.3+ | ScreenCaptureKit | ZapCast 列出螢幕和視窗 | ScreenCaptureKit 系統聲音（macOS 13+），不含 ZapCast 自己的聲音 |
-| Linux Wayland | xdg-desktop-portal ScreenCast + PipeWire | 桌面自己的系統對話框 | 預設輸出的 monitor（`@DEFAULT_MONITOR@`，PulseAudio 和 PipeWire 都適用） |
-| Linux X11 | MIT-SHM `GetImage`（RandR 列螢幕） | ZapCast 列出螢幕和視窗 | 同上 |
+| Linux Wayland | xdg-desktop-portal ScreenCast + PipeWire（記憶體緩衝優先，只有 DMA-BUF 時 mmap） | 桌面自己的系統對話框 | 預設輸出的 monitor（`@DEFAULT_MONITOR@`，PulseAudio 和 PipeWire 都適用） |
+| Linux X11 | MIT-SHM `GetImage`（RandR 列螢幕）；視窗優先 Composite pixmap | ZapCast 列出螢幕和視窗 | 同上 |
 
 系統聲音一律錄「電腦正在播的聲音」，不會再錄麥克風（之前 Mac 和 Linux 錄的是預設輸入裝置）。
 
@@ -31,6 +31,7 @@ Linux 預設看 `WAYLAND_DISPLAY` 選 Wayland，否則用 X11；可以用環境�
 
 ## 已知限制
 
-- X11 視窗擷取會把蓋在視窗上面的其他視窗一起拍進去（還沒用 Composite）。
-- PipeWire 只收得到可以對應到記憶體的畫面；只給 DMA-BUF 的合成器還不支援。PipeWire 的裁切資訊先忽略。
+- X11 視窗優先用 Composite `NameWindowPixmap`，被上層視窗蓋住時仍拍目標視窗自己的內容；沒有 Composite 時退回讀 window drawable。
+- PipeWire 預設走可對應的記憶體緩衝；合成器只給 DMA-BUF 時會 mmap 再轉成 BGRA。平鋪／非線性 modifier 的 DMA-BUF 仍可能失敗。PipeWire 的裁切資訊先忽略。
+- 編碼：macOS 走 VideoToolbox，Linux 走 NVENC 再 VA-API，失敗退回軟體 `libx264`。
 - Windows 在硬體編碼可用、且 DXGI 沒有把游標畫進畫面時，擷取 texture 可留在 GPU 上轉成 NV12 再編碼。軟體編碼、測試圖樣、`allow_hardware = false`，以及 DXGI 把游標畫進畫面時，仍走 CPU 路徑。

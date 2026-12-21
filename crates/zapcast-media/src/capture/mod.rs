@@ -5,7 +5,7 @@
 //! | Windows 10 1903+ | DXGI Desktop Duplication for monitors, WGC fallback and windows (`windows.rs`) | ZapCast lists screens and windows |
 //! | macOS 12.3+ | ScreenCaptureKit (`macos.rs`) | ZapCast lists screens and windows |
 //! | Linux, Wayland | xdg-desktop-portal ScreenCast + PipeWire (`linux/portal.rs`) | the desktop's own dialog |
-//! | Linux, X11 | MIT-SHM `GetImage` (`linux/x11.rs`) | ZapCast lists screens and windows |
+//! | Linux, X11 | MIT-SHM `GetImage`; windows prefer Composite pixmaps (`linux/x11.rs`) | ZapCast lists screens and windows |
 //!
 //! Backends hand [`CapturedFrame`]s to the encoder. Non-Windows platforms always
 //! deliver CPU BGRA frames. On Windows, `gpu_frames` asks DXGI and WGC to keep

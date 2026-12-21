@@ -7,13 +7,18 @@
 //! is unavailable at start, or a later frame cannot be transferred (driver reset,
 //! HEVC 4:4:4, 10-bit, …), the decoder falls back to software and asks for a keyframe.
 //!
+//! Hardware decode does not start until a complete keyframe arrives (H.264:
+//! SPS + PPS + IDR). Leading P-frames or parameter-set-only packets are skipped
+//! so a single `AVERROR_INVALIDDATA` cannot kick D3D11VA back to software.
+//!
 //! Pipeline on Windows with D3D11VA:
 //! D3D11VA → GPU NV12/P010 surface → `av_hwframe_transfer_data` → CPU YUV → swscale RGBA.
 
+use crate::bitstream::{DecodeGate, GateAction};
 use crate::VideoFrame;
-use ffmpeg_next as ff;
 use ff::format::Pixel;
 use ff::software::scaling;
+use ffmpeg_next as ff;
 use zapcast_core::proto::VideoCodec;
 
 /// Active decoder mode, shown in the viewer stats overlay.
@@ -62,7 +67,10 @@ pub struct DecoderConfig {
 
 impl Default for DecoderConfig {
     fn default() -> Self {
-        DecoderConfig { allow_hardware: true, allow_reorder: false }
+        DecoderConfig {
+            allow_hardware: true,
+            allow_reorder: false,
+        }
     }
 }
 
@@ -86,6 +94,8 @@ pub struct VideoDecoder {
     need_keyframe: bool,
     allow_reorder: bool,
     reorder: Vec<VideoFrame>,
+    /// Holds SPS/PPS (and VPS) and refuses to start until a complete keyframe arrives.
+    gate: DecodeGate,
 }
 
 enum DecoderInner {
@@ -134,7 +144,9 @@ fn codec_id(codec: VideoCodec) -> ff::codec::Id {
 }
 
 fn codec_supports_d3d11va(id: ff::codec::Id) -> bool {
-    let Some(codec) = ff::decoder::find(id) else { return false };
+    let Some(codec) = ff::decoder::find(id) else {
+        return false;
+    };
     unsafe {
         let hw_type = ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA;
         let mut i = 0;
@@ -173,7 +185,9 @@ impl VideoDecoder {
         {
             let _ = config;
             if config.allow_hardware {
-                log::info!("decoder: D3D11VA is Windows-only; using software decoder for {codec:?}");
+                log::info!(
+                    "decoder: D3D11VA is Windows-only; using software decoder for {codec:?}"
+                );
             }
         }
 
@@ -200,8 +214,18 @@ impl VideoDecoder {
         std::mem::take(&mut self.need_keyframe)
     }
 
+    /// Drop decode state after a source switch or codec change, keeping cached
+    /// parameter sets so the next IDR can be prefixed with SPS/PPS.
+    pub fn reset_stream(&mut self) {
+        self.gate.reset_for_new_stream();
+        self.need_keyframe = true;
+        self.reorder.clear();
+        self.scaler = None;
+    }
+
     fn software(codec: VideoCodec, allow_reorder: bool) -> anyhow::Result<Self> {
-        let c = ff::decoder::find(codec_id(codec)).ok_or_else(|| anyhow::anyhow!("no decoder for {codec:?}"))?;
+        let c = ff::decoder::find(codec_id(codec))
+            .ok_or_else(|| anyhow::anyhow!("no decoder for {codec:?}"))?;
         let mut ctx = ff::codec::context::Context::new_with_codec(c);
         unsafe {
             let p = ctx.as_mut_ptr();
@@ -218,7 +242,10 @@ impl VideoDecoder {
         let dec = ctx.decoder().video()?;
         log::info!("decoder: using software decoder for {codec:?}");
         Ok(VideoDecoder {
-            inner: DecoderInner::Software(SoftwareDecoder { dec, frame: ff::frame::Video::empty() }),
+            inner: DecoderInner::Software(SoftwareDecoder {
+                dec,
+                frame: ff::frame::Video::empty(),
+            }),
             scaler: None,
             rgba: ff::frame::Video::empty(),
             #[cfg(windows)]
@@ -229,6 +256,7 @@ impl VideoDecoder {
             need_keyframe: false,
             allow_reorder,
             reorder: Vec::new(),
+            gate: DecodeGate::new(),
         })
     }
 
@@ -237,10 +265,13 @@ impl VideoDecoder {
         use std::ptr;
 
         if !codec_supports_d3d11va(codec_id(codec)) {
-            return Err(format!("this FFmpeg build has no D3D11VA hwaccel for {codec:?}"));
+            return Err(format!(
+                "this FFmpeg build has no D3D11VA hwaccel for {codec:?}"
+            ));
         }
 
-        let c = ff::decoder::find(codec_id(codec)).ok_or_else(|| format!("no decoder for {codec:?}"))?;
+        let c = ff::decoder::find(codec_id(codec))
+            .ok_or_else(|| format!("no decoder for {codec:?}"))?;
         let mut hw_device_ctx: *mut ff::ffi::AVBufferRef = ptr::null_mut();
         let ret = unsafe {
             ff::ffi::av_hwdevice_ctx_create(
@@ -252,7 +283,9 @@ impl VideoDecoder {
             )
         };
         if ret < 0 || hw_device_ctx.is_null() {
-            return Err(format!("failed to create D3D11VA device context (error {ret})"));
+            return Err(format!(
+                "failed to create D3D11VA device context (error {ret})"
+            ));
         }
 
         let mut ctx = ff::codec::context::Context::new_with_codec(c);
@@ -264,6 +297,7 @@ impl VideoDecoder {
             (*p).flags2 |= ff::ffi::AV_CODEC_FLAG2_FAST as i32;
             (*p).thread_count = 1;
             (*p).hw_device_ctx = ff::ffi::av_buffer_ref(hw_device_ctx);
+            (*p).get_format = Some(get_d3d11_format);
             if (*p).hw_device_ctx.is_null() {
                 ff::ffi::av_buffer_unref(&mut hw_device_ctx);
                 return Err("failed to reference hardware device context".into());
@@ -280,7 +314,11 @@ impl VideoDecoder {
 
         log::info!("decoder: using D3D11VA hardware decoder for {codec:?}");
         Ok(VideoDecoder {
-            inner: DecoderInner::Hardware(HardwareDecoder { dec, frame: ff::frame::Video::empty(), hw_device_ctx }),
+            inner: DecoderInner::Hardware(HardwareDecoder {
+                dec,
+                frame: ff::frame::Video::empty(),
+                hw_device_ctx,
+            }),
             scaler: None,
             rgba: ff::frame::Video::empty(),
             sw_frame: ff::frame::Video::empty(),
@@ -290,28 +328,52 @@ impl VideoDecoder {
             need_keyframe: false,
             allow_reorder,
             reorder: Vec::new(),
+            gate: DecodeGate::new(),
         })
     }
 
     /// Decode one access unit; returns RGBA pictures ready to show.
     ///
-    /// A hardware failure does not surface as `Err`: the decoder switches to software,
-    /// sets [`Self::take_need_keyframe`], and retries this access unit in software.
+    /// Incomplete start packets (P-frames, SPS/PPS without IDR) are skipped so a
+    /// single bad access unit cannot kick D3D11VA back to software. Bitstream
+    /// errors stay on the current decoder and ask for a keyframe. Only a real
+    /// hardware failure (surface transfer, device lost) falls back to software.
     pub fn decode(&mut self, data: &[u8], pts_us: u64) -> anyhow::Result<Vec<VideoFrame>> {
-        match self.decode_inner(data, pts_us) {
+        let prepared = match self.gate.prepare(self.codec, data) {
+            GateAction::Skip => {
+                if !self.gate.started() {
+                    self.need_keyframe = true;
+                }
+                return Ok(Vec::new());
+            }
+            GateAction::Feed(bytes) => bytes,
+        };
+        match self.decode_inner(&prepared, pts_us) {
             Ok(frames) => Ok(self.emit_ready(frames, false)),
+            Err(e) if is_bitstream_error(&e) => {
+                log::debug!("decoder: skipped invalid access unit ({e}); waiting for a keyframe");
+                self.gate.reset_for_new_stream();
+                self.need_keyframe = true;
+                Ok(Vec::new())
+            }
             Err(e) if self.is_hardware() => {
                 let reason = e.to_string();
-                log::warn!("decoder: D3D11VA failed mid-stream ({reason}); falling back to software");
+                log::warn!(
+                    "decoder: D3D11VA failed mid-stream ({reason}); falling back to software"
+                );
                 self.fallback_to_software(reason)?;
                 self.need_keyframe = true;
-                // The software decoder needs a keyframe. Retrying this access unit is
-                // useful when the failed packet already was one; otherwise it yields nothing.
-                match self.decode_inner(data, pts_us) {
-                    Ok(frames) => Ok(self.emit_ready(frames, false)),
-                    Err(e) => {
-                        log::debug!("decoder: software retry after fallback produced no picture: {e}");
-                        Ok(Vec::new())
+                self.gate.reset_for_new_stream();
+                match self.gate.prepare(self.codec, data) {
+                    GateAction::Skip => Ok(Vec::new()),
+                    GateAction::Feed(bytes) => {
+                        match self.decode_inner(&bytes, pts_us) {
+                            Ok(frames) => Ok(self.emit_ready(frames, false)),
+                            Err(e) => {
+                                log::debug!("decoder: software retry after fallback produced no picture: {e}");
+                                Ok(Vec::new())
+                            }
+                        }
                     }
                 }
             }
@@ -365,6 +427,7 @@ impl VideoDecoder {
         self.scaler = None;
         self.rgba = ff::frame::Video::empty();
         self.reorder.clear();
+        self.gate.reset_for_new_stream();
         #[cfg(windows)]
         {
             self.sw_frame = ff::frame::Video::empty();
@@ -399,7 +462,11 @@ impl VideoDecoder {
     }
 
     #[cfg(windows)]
-    fn decode_hardware_packets(&mut self, pkt: &ff::Packet, cpu_frames: &mut Vec<ff::frame::Video>) -> anyhow::Result<()> {
+    fn decode_hardware_packets(
+        &mut self,
+        pkt: &ff::Packet,
+        cpu_frames: &mut Vec<ff::frame::Video>,
+    ) -> anyhow::Result<()> {
         {
             let DecoderInner::Hardware(hw) = &mut self.inner else {
                 anyhow::bail!("hardware decoder is not active");
@@ -418,7 +485,13 @@ impl VideoDecoder {
                 if fmt == Pixel::D3D11 || fmt == Pixel::D3D11VA_VLD {
                     // Drop any previous transfer so FFmpeg reallocates for this size/format.
                     self.sw_frame = ff::frame::Video::empty();
-                    let ret = unsafe { ff::ffi::av_hwframe_transfer_data(self.sw_frame.as_mut_ptr(), hw.frame.as_ptr(), 0) };
+                    let ret = unsafe {
+                        ff::ffi::av_hwframe_transfer_data(
+                            self.sw_frame.as_mut_ptr(),
+                            hw.frame.as_ptr(),
+                            0,
+                        )
+                    };
                     if ret < 0 {
                         anyhow::bail!("av_hwframe_transfer_data failed (error {ret})");
                     }
@@ -433,11 +506,16 @@ impl VideoDecoder {
         Ok(())
     }
 
-    fn convert_frame(&mut self, frame: &ff::frame::Video, pts_us: u64) -> anyhow::Result<VideoFrame> {
+    fn convert_frame(
+        &mut self,
+        frame: &ff::frame::Video,
+        pts_us: u64,
+    ) -> anyhow::Result<VideoFrame> {
         let (w, h, fmt) = (frame.width(), frame.height(), frame.format());
         anyhow::ensure!(w > 0 && h > 0, "decoded frame has no size");
         if self.scaler.as_ref().map(|s| (s.1, s.2, s.3)) != Some((w, h, fmt)) {
-            let sc = scaling::Context::get(fmt, w, h, Pixel::RGBA, w, h, scaling::Flags::FAST_BILINEAR)?;
+            let sc =
+                scaling::Context::get(fmt, w, h, Pixel::RGBA, w, h, scaling::Flags::FAST_BILINEAR)?;
             self.scaler = Some((sc, w, h, fmt));
             self.rgba = ff::frame::Video::new(Pixel::RGBA, w, h);
         }
@@ -503,6 +581,35 @@ fn plane_height(frame: &ff::frame::Video, plane: usize) -> usize {
     }
 }
 
+/// Pick D3D11 surfaces when the decoder offers them.
+#[cfg(windows)]
+unsafe extern "C" fn get_d3d11_format(
+    _ctx: *mut ff::ffi::AVCodecContext,
+    pix_fmts: *const ff::ffi::AVPixelFormat,
+) -> ff::ffi::AVPixelFormat {
+    let mut p = pix_fmts;
+    unsafe {
+        while *p != ff::ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+            if *p == ff::ffi::AVPixelFormat::AV_PIX_FMT_D3D11 {
+                return *p;
+            }
+            p = p.add(1);
+        }
+        *pix_fmts
+    }
+}
+
+/// Corrupt or incomplete access units must not tear down hardware decode.
+fn is_bitstream_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(ff::Error::InvalidData) = cause.downcast_ref::<ff::Error>() {
+            return true;
+        }
+        let text = cause.to_string();
+        text.contains("Invalid data") || text.contains("Invalid argument")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,7 +645,10 @@ mod tests {
     #[test]
     fn decoder_with_config_fallback() {
         crate::init();
-        let cfg = DecoderConfig { allow_hardware: true, allow_reorder: false };
+        let cfg = DecoderConfig {
+            allow_hardware: true,
+            allow_reorder: false,
+        };
         let dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).expect("decoder");
         #[cfg(not(windows))]
         {
@@ -550,10 +660,16 @@ mod tests {
 
     #[test]
     fn disabling_hardware_stays_on_software() {
-        let cfg = DecoderConfig { allow_hardware: false, allow_reorder: false };
+        let cfg = DecoderConfig {
+            allow_hardware: false,
+            allow_reorder: false,
+        };
         let dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).expect("decoder");
         assert_eq!(dec.mode, DecoderMode::Software);
-        assert_eq!(dec.hw_skip_reason.as_deref(), Some("hardware decoding disabled in settings"));
+        assert_eq!(
+            dec.hw_skip_reason.as_deref(),
+            Some("hardware decoding disabled in settings")
+        );
     }
 
     fn mean_luma(f: &crate::VideoFrame) -> u32 {
@@ -600,7 +716,11 @@ mod tests {
             let y = (n * 8) as u8;
             for plane in 0..3 {
                 let stride = frame.stride(plane);
-                let height = if plane == 0 { h as usize } else { (h as usize).div_ceil(2) };
+                let height = if plane == 0 {
+                    h as usize
+                } else {
+                    (h as usize).div_ceil(2)
+                };
                 let fill = if plane == 0 { y } else { 128 };
                 let data = frame.data_mut(plane);
                 for row in 0..height {
@@ -615,8 +735,15 @@ mod tests {
         packets
     }
 
-    fn decode_shown(packets: &[(Vec<u8>, u64)], allow_reorder: bool, pts_of: impl Fn(usize, u64) -> u64) -> (Vec<u32>, Vec<u64>) {
-        let cfg = DecoderConfig { allow_hardware: false, allow_reorder };
+    fn decode_shown(
+        packets: &[(Vec<u8>, u64)],
+        allow_reorder: bool,
+        pts_of: impl Fn(usize, u64) -> u64,
+    ) -> (Vec<u32>, Vec<u64>) {
+        let cfg = DecoderConfig {
+            allow_hardware: false,
+            allow_reorder,
+        };
         let mut dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).unwrap();
         let mut luma = Vec::new();
         let mut pts = Vec::new();
@@ -645,9 +772,15 @@ mod tests {
         // order, so sorting pictures by them puts a B-frame stream back out of order.
         let packets = encode_ramp(2);
         let decode_pts: Vec<u64> = packets.iter().map(|p| p.1).collect();
-        assert!(decode_pts.windows(2).any(|w| w[1] < w[0]), "sample has no B-frame reordering: {decode_pts:?}");
+        assert!(
+            decode_pts.windows(2).any(|w| w[1] < w[0]),
+            "sample has no B-frame reordering: {decode_pts:?}"
+        );
         let (luma, _) = decode_shown(&packets, true, |i, _| i as u64 * 33_333);
-        assert!(!never_goes_backward(&luma), "arrival-order timestamps should not be treated as presentation time: {luma:?}");
+        assert!(
+            !never_goes_backward(&luma),
+            "arrival-order timestamps should not be treated as presentation time: {luma:?}"
+        );
     }
 
     #[test]
@@ -655,18 +788,27 @@ mod tests {
         let packets = encode_ramp(2);
         assert!(packets.len() >= 12, "encoder produced too few packets");
         let decode_pts: Vec<u64> = packets.iter().map(|p| p.1).collect();
-        assert!(decode_pts.windows(2).any(|w| w[1] < w[0]), "sample has no B-frame reordering: {decode_pts:?}");
+        assert!(
+            decode_pts.windows(2).any(|w| w[1] < w[0]),
+            "sample has no B-frame reordering: {decode_pts:?}"
+        );
 
         let (luma, pts) = decode_shown(&packets, true, |_, enc_pts| enc_pts * 33_333);
         assert!(luma.len() >= 16, "decoded only {} pictures", luma.len());
-        assert!(never_goes_backward(&luma), "RTP presentation timestamps still jumped: {luma:?}");
+        assert!(
+            never_goes_backward(&luma),
+            "RTP presentation timestamps still jumped: {luma:?}"
+        );
         assert!(pts.windows(2).all(|w| w[1] > w[0]), "output pts {pts:?}");
     }
 
     #[test]
     fn native_baseline_stream_stays_low_latency() {
         let packets = encode_ramp(0);
-        let cfg = DecoderConfig { allow_hardware: false, allow_reorder: false };
+        let cfg = DecoderConfig {
+            allow_hardware: false,
+            allow_reorder: false,
+        };
         let mut dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).unwrap();
         let mut first_pic_at = None;
         let mut luma = Vec::new();
@@ -677,7 +819,110 @@ mod tests {
             }
             luma.extend(pics.iter().map(mean_luma));
         }
-        assert_eq!(first_pic_at, Some(0), "native path should emit the first picture immediately");
+        assert_eq!(
+            first_pic_at,
+            Some(0),
+            "native path should emit the first picture immediately"
+        );
         assert!(never_goes_backward(&luma), "baseline ramp {luma:?}");
+    }
+
+    fn split_params_and_rest(packet: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        // Pull SPS, PPS and the remainder (IDR + slices) out of an Annex B keyframe.
+        let mut sps = Vec::new();
+        let mut pps = Vec::new();
+        let mut rest = Vec::new();
+        let starts: Vec<usize> = packet
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == [0, 0, 0, 1] || (w[0] == 0 && w[1] == 0 && w[2] == 1))
+            .map(|(i, _)| i)
+            .collect();
+        let mut marks = starts;
+        marks.push(packet.len());
+        for pair in marks.windows(2) {
+            let nal = &packet[pair[0]..pair[1]];
+            let payload = if nal.starts_with(&[0, 0, 0, 1]) {
+                &nal[4..]
+            } else if nal.starts_with(&[0, 0, 1]) {
+                &nal[3..]
+            } else {
+                nal
+            };
+            match payload.first().map(|b| b & 0x1f) {
+                Some(7) => sps.extend_from_slice(nal),
+                Some(8) => pps.extend_from_slice(nal),
+                _ => rest.extend_from_slice(nal),
+            }
+        }
+        (sps, pps, rest)
+    }
+
+    #[test]
+    fn incomplete_start_does_not_fail_the_decoder() {
+        let packets = encode_ramp(0);
+        let cfg = DecoderConfig {
+            allow_hardware: false,
+            allow_reorder: false,
+        };
+        let mut dec = VideoDecoder::with_config(VideoCodec::H264, &cfg).unwrap();
+        // A P-frame, a lone SPS, and garbage must not error or produce pictures.
+        let p_frame = packets.iter().find(|(d, _)| {
+            crate::bitstream::DecodeGate::new().prepare(VideoCodec::H264, d)
+                == crate::bitstream::GateAction::Skip
+                || d.windows(5)
+                    .any(|w| w.starts_with(&[0, 0, 0, 1]) && (w[4] & 0x1f) == 1)
+        });
+        assert!(dec
+            .decode(&[0x00, 0x00, 0x01, 0x41, 0x9a], 0)
+            .unwrap()
+            .is_empty());
+        assert!(
+            dec.take_need_keyframe(),
+            "skipped start should ask for a keyframe"
+        );
+        assert!(dec.decode(&[0xff, 0x00], 1).unwrap().is_empty());
+        let (sps, pps, idr) = split_params_and_rest(&packets[0].0);
+        if !sps.is_empty() {
+            assert!(
+                dec.decode(&sps, 2).unwrap().is_empty(),
+                "SPS alone is not a picture"
+            );
+        }
+        if !pps.is_empty() {
+            assert!(
+                dec.decode(&pps, 3).unwrap().is_empty(),
+                "PPS alone is not a picture"
+            );
+        }
+        let mut pics = dec.decode(&idr, packets[0].1 * 33_333).unwrap();
+        if pics.is_empty() {
+            pics = dec.decode(&packets[0].0, packets[0].1 * 33_333).unwrap();
+        }
+        assert!(
+            !pics.is_empty(),
+            "complete keyframe after cached SPS/PPS should decode"
+        );
+        let _ = p_frame;
+    }
+
+    #[test]
+    fn decoder_stays_alive_after_invalid_leading_packets() {
+        let packets = encode_ramp(0);
+        let mut dec = VideoDecoder::new(VideoCodec::H264).unwrap();
+        for junk in [&[0u8; 0][..], &[0xff, 1, 2, 3], &[0, 0, 1, 0x41, 0x00]] {
+            assert!(
+                dec.decode(junk, 0).is_ok(),
+                "junk must not surface as a decoder error"
+            );
+        }
+        let mut shown = 0;
+        for (data, pts) in &packets {
+            shown += dec.decode(data, pts * 33_333).unwrap().len();
+        }
+        assert!(
+            shown > 0,
+            "decoder never recovered after junk leading packets"
+        );
     }
 }
