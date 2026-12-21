@@ -119,7 +119,8 @@ pub struct ViewerShared {
 /// Store the newest picture after cropping odd edges and capping a huge screen frame.
 /// The UI uploads whatever size lands here, so a stable screen cast keeps one texture.
 fn publish_picture(shared: &Mutex<ViewerShared>, mut picture: VideoFrame, latency_ms: Option<f32>) {
-    let Some(prepared) = crate::present::prepare_rgba(picture.width, picture.height, &picture.data) else {
+    let Some(prepared) = crate::present::prepare_rgba(picture.width, picture.height, &picture.data)
+    else {
         return;
     };
     if let Some(data) = prepared.data {
@@ -1062,7 +1063,7 @@ impl Inner {
         self.shared.lock().unwrap().stats.codec = "H264 (WebRTC)".into();
         let (mut frames, mut bytes) = (0u32, 0usize);
         let mut tick = Instant::now();
-        let mut waiting_key = false;
+        let mut waiting_key = true;
         let mut last_pts = None;
         loop {
             if let Ok(cmd) = rx.try_recv() {
@@ -1100,7 +1101,11 @@ impl Inner {
                                 s.stats.decoder_mode = dec.mode.short_name().to_string();
                                 s.stats.decoder_hw_skip = dec.hw_skip_reason.clone();
                             }
-                            if let Some(mut p) = crate::present::newest_in_order(pics, |pic| pic.pts_us, &mut last_pts) {
+                            if let Some(mut p) = crate::present::newest_in_order(
+                                pics,
+                                |pic| pic.pts_us,
+                                &mut last_pts,
+                            ) {
                                 // Keep the decoder presentation time for ordering; arrival time is only for A/V sync.
                                 let arrival = pts_us;
                                 p.pts_us = arrival;
@@ -1127,7 +1132,11 @@ impl Inner {
                     }
                 }
                 Ok(IngestEvent::Closed) => {
-                    if let Some(mut p) = crate::present::newest_in_order(dec.flush(), |pic| pic.pts_us, &mut last_pts) {
+                    if let Some(mut p) = crate::present::newest_in_order(
+                        dec.flush(),
+                        |pic| pic.pts_us,
+                        &mut last_pts,
+                    ) {
                         p.pts_us = now_us();
                         let mut s = self.shared.lock().unwrap();
                         s.frame = Some(p);
@@ -1375,6 +1384,7 @@ fn spawn_media_threads(
                 };
                 let mut dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
                 let mut last_pts = None;
+                let mut waiting_key = true;
                 // Report initial decoder mode.
                 if let Some(d) = &dec {
                     let mut s = shared.lock().unwrap();
@@ -1389,7 +1399,11 @@ fn spawn_media_threads(
                     if want != cur || dec.is_none() {
                         cur = want;
                         last_pts = None;
+                        waiting_key = true;
                         dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
+                        if let Some(d) = dec.as_mut() {
+                            d.reset_stream();
+                        }
                         // Report decoder mode change.
                         if let Some(d) = &dec {
                             let mut s = shared.lock().unwrap();
@@ -1397,11 +1411,17 @@ fn spawn_media_threads(
                             s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
                         }
                     }
+                    if waiting_key && !f.keyframe {
+                        gate.lock().unwrap().request_now(now_us() / 1000);
+                        continue;
+                    }
+                    waiting_key = false;
                     let Some(d) = dec.as_mut() else { continue };
                     match d.decode(&f.data, f.pts_us) {
                         Ok(pics) => {
                             if d.take_need_keyframe() {
-                                // Hardware decode failed mid-stream and we switched to software.
+                                // Incomplete start packets, or a hardware fallback, need a fresh keyframe.
+                                waiting_key = true;
                                 gate.lock().unwrap().request_now(now_us() / 1000);
                                 let mut s = shared.lock().unwrap();
                                 s.stats.decoder_mode = d.mode.short_name().to_string();
@@ -1410,7 +1430,11 @@ fn spawn_media_threads(
                             if f.keyframe && !pics.is_empty() {
                                 gate.lock().unwrap().on_keyframe();
                             }
-                            if let Some(p) = crate::present::newest_in_order(pics, |pic| pic.pts_us, &mut last_pts) {
+                            if let Some(p) = crate::present::newest_in_order(
+                                pics,
+                                |pic| pic.pts_us,
+                                &mut last_pts,
+                            ) {
                                 let lat = clock
                                     .lock()
                                     .unwrap()

@@ -161,15 +161,26 @@ fn probe_encoder() -> (Option<String>, Vec<(String, String)>) {
         fps: 30,
         bitrate_kbps: 1000,
     };
-    match zapcast_media::encoder::VideoEncoder::open(cfg, true, true) {
-        Ok(enc) => (Some(enc.candidate.ffmpeg_name.to_string()), enc.skipped),
+    match zapcast_media::encoder::VideoEncoder::open_probe(cfg, true, true) {
+        Ok(enc) => {
+            log::info!(
+                "diagnostics: encoder probe selected {} ({})",
+                enc.candidate.ffmpeg_name,
+                enc.gpu_status
+            );
+            (Some(enc.candidate.ffmpeg_name.to_string()), enc.skipped)
+        }
         Err(_) => (None, Vec::new()),
     }
 }
 
 /// `allow_probe` must be false while a cast or browser share already holds an
 /// encoder: consumer GPUs often allow only one NVENC session.
-pub(crate) fn build_report(settings: &Settings, current_encoder: Option<&str>, allow_probe: bool) -> Report {
+pub(crate) fn build_report(
+    settings: &Settings,
+    current_encoder: Option<&str>,
+    allow_probe: bool,
+) -> Report {
     let nics = zapcast_net::interfaces()
         .into_iter()
         .map(|i| {
@@ -183,8 +194,14 @@ pub(crate) fn build_report(settings: &Settings, current_encoder: Option<&str>, a
             }
         })
         .collect();
-    let selected_nics = zapcast_net::selected_interfaces(&settings.nic).into_iter().map(|i| format!("{} ({})", i.name, i.ip)).collect();
-    let available_encoders = zapcast_media::encoder::available_encoders().into_iter().map(str::to_string).collect();
+    let selected_nics = zapcast_net::selected_interfaces(&settings.nic)
+        .into_iter()
+        .map(|i| format!("{} ({})", i.name, i.ip))
+        .collect();
+    let available_encoders = zapcast_media::encoder::available_encoders()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let (selected_encoder, skipped_encoders) = if allow_probe {
         probe_encoder()
     } else {
@@ -213,13 +230,25 @@ fn read_redacted(path: &Path) -> Option<String> {
 
 /// Write `ZapCast-diagnostics-<unix>.zip` into the config directory and return its path.
 /// Pass the encoder already open for a cast, and `allow_probe = false`, while casting.
-pub fn export_bundle(settings: &Settings, current_encoder: Option<&str>, allow_probe: bool) -> anyhow::Result<PathBuf> {
+pub fn export_bundle(
+    settings: &Settings,
+    current_encoder: Option<&str>,
+    allow_probe: bool,
+) -> anyhow::Result<PathBuf> {
     export_bundle_to(settings, &config_dir(), current_encoder, allow_probe)
 }
 
-pub fn export_bundle_to(settings: &Settings, dir: &Path, current_encoder: Option<&str>, allow_probe: bool) -> anyhow::Result<PathBuf> {
+pub fn export_bundle_to(
+    settings: &Settings,
+    dir: &Path,
+    current_encoder: Option<&str>,
+    allow_probe: bool,
+) -> anyhow::Result<PathBuf> {
     fs::create_dir_all(dir)?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let zip_path = dir.join(format!("ZapCast-diagnostics-{stamp}.zip"));
     let file = File::create(&zip_path)?;
     let mut zip = ZipWriter::new(file);
@@ -326,7 +355,11 @@ mod tests {
 
     #[test]
     fn export_zip_contains_report_and_redacts_secrets() {
-        let dir = std::env::temp_dir().join(format!("zapcast-diag-{}-{}", std::process::id(), zapcast_core::now_us()));
+        let dir = std::env::temp_dir().join(format!(
+            "zapcast-diag-{}-{}",
+            std::process::id(),
+            zapcast_core::now_us()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(LOG_NAME), "hello\nfixed_pin: 2468\n").unwrap();
@@ -337,17 +370,29 @@ mod tests {
         let f = File::open(&zip_path).unwrap();
         let mut archive = zip::ZipArchive::new(f).unwrap();
         let mut report = String::new();
-        archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
+        archive
+            .by_name("report.json")
+            .unwrap()
+            .read_to_string(&mut report)
+            .unwrap();
         assert!(report.contains("app_version"));
         assert!(report.contains(std::env::consts::OS));
         assert!(!report.contains("2468"), "{report}");
         assert!(!report.contains(&hex_of(&[0x11; 32])), "{report}");
         let mut cur = String::new();
-        archive.by_name(LOG_NAME).unwrap().read_to_string(&mut cur).unwrap();
+        archive
+            .by_name(LOG_NAME)
+            .unwrap()
+            .read_to_string(&mut cur)
+            .unwrap();
         assert!(cur.contains("hello"));
         assert!(!cur.contains("2468"), "{cur}");
         let mut prev = String::new();
-        archive.by_name(PREV_LOG_NAME).unwrap().read_to_string(&mut prev).unwrap();
+        archive
+            .by_name(PREV_LOG_NAME)
+            .unwrap()
+            .read_to_string(&mut prev)
+            .unwrap();
         assert!(prev.contains("old crash"));
         assert!(!prev.contains("deadbeef"), "{prev}");
         let _ = fs::remove_dir_all(&dir);

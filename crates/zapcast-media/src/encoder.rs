@@ -10,9 +10,9 @@
 //! If the capture adapter and the encoder live on different GPUs, D3D11 hardware
 //! frames are skipped and the log records the NV12 readback path.
 use crate::{CapturedFrame, GpuPathStatus, VideoFrame};
-use ffmpeg_next as ff;
 use ff::format::Pixel;
 use ff::software::scaling;
+use ffmpeg_next as ff;
 use zapcast_core::codec::{chain, BitrateCapability, EncoderCandidate, Vendor};
 use zapcast_core::proto::VideoCodec;
 
@@ -63,6 +63,8 @@ pub struct VideoEncoder {
     pub gpu_status: GpuPathStatus,
     #[cfg(windows)]
     gpu: Option<GpuEncodeState>,
+    #[cfg(target_os = "linux")]
+    vaapi: Option<crate::vaapi::VaapiHwContext>,
 }
 
 #[cfg(windows)]
@@ -103,6 +105,15 @@ fn options(c: &EncoderCandidate, cfg: &EncoderConfig, browser: bool) -> ff::Dict
             set("rate_control", "cbr");
             set("scenario", "display_remoting");
         }
+        Vendor::Apple => {
+            set("realtime", "1");
+            set("allow_sw", "0");
+            set("prio_speed", "1");
+        }
+        Vendor::Vaapi => {
+            set("rc_mode", "CBR");
+            set("low_power", "0");
+        }
         Vendor::Software => {
             if c.ffmpeg_name == "libx264" {
                 set("preset", "veryfast");
@@ -116,7 +127,9 @@ fn options(c: &EncoderCandidate, cfg: &EncoderConfig, browser: bool) -> ff::Dict
     if browser {
         // Every browser decodes constrained baseline, including Firefox's OpenH264.
         let profile = match (c.vendor, c.ffmpeg_name) {
-            (Vendor::Nvidia, _) | (Vendor::Intel, _) => Some("baseline"),
+            (Vendor::Nvidia, _) | (Vendor::Intel, _) | (Vendor::Apple, _) | (Vendor::Vaapi, _) => {
+                Some("baseline")
+            }
             (Vendor::Amd, _) => Some("constrained_baseline"),
             (Vendor::Software, "libx264") => Some("baseline"),
             (Vendor::Software, _) => Some("constrained_baseline"),
@@ -130,7 +143,12 @@ fn options(c: &EncoderCandidate, cfg: &EncoderConfig, browser: bool) -> ff::Dict
     d
 }
 
-fn open_one(c: &EncoderCandidate, cfg: &EncoderConfig, browser: bool) -> Result<(ff::encoder::Video, Pixel), String> {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn open_one(
+    c: &EncoderCandidate,
+    cfg: &EncoderConfig,
+    browser: bool,
+) -> Result<(ff::encoder::Video, Pixel), String> {
     open_one_with_hw(c, cfg, browser, None)
 }
 
@@ -141,8 +159,14 @@ fn open_one_with_hw(
     hw: Option<(*mut ff::ffi::AVBufferRef, *mut ff::ffi::AVBufferRef)>,
 ) -> Result<(ff::encoder::Video, Pixel), String> {
     let codec = ff::encoder::find_by_name(c.ffmpeg_name).ok_or("not built into this FFmpeg")?;
-    let formats: Vec<Pixel> = codec.video().ok().and_then(|v| v.formats().map(|f| f.collect())).unwrap_or_default();
-    let pix = if hw.is_some() {
+    let formats: Vec<Pixel> = codec
+        .video()
+        .ok()
+        .and_then(|v| v.formats().map(|f| f.collect()))
+        .unwrap_or_default();
+    let pix = if hw.is_some() && c.vendor == Vendor::Vaapi {
+        Pixel::VAAPI
+    } else if hw.is_some() {
         Pixel::D3D11
     } else if formats.is_empty() || formats.contains(&Pixel::NV12) {
         Pixel::NV12
@@ -174,7 +198,9 @@ fn open_one_with_hw(
             (*p).hw_frames_ctx = ff::ffi::av_buffer_ref(frames_ref);
         }
     }
-    let opened = e.open_with(options(c, cfg, browser)).map_err(|e| e.to_string())?;
+    let opened = e
+        .open_with(options(c, cfg, browser))
+        .map_err(|e| e.to_string())?;
     Ok((opened, pix))
 }
 
@@ -182,10 +208,32 @@ fn new_frame(fmt: Pixel, w: u32, h: u32) -> ff::frame::Video {
     ff::frame::Video::new(fmt, w, h)
 }
 
+fn cpu_pixel(pix: Pixel) -> Pixel {
+    if pix == Pixel::D3D11 || pix == Pixel::VAAPI {
+        Pixel::NV12
+    } else {
+        pix
+    }
+}
+
 impl VideoEncoder {
     /// Open the first encoder that works. `allow_hardware=false` forces software.
-    pub fn open(cfg: EncoderConfig, viewer_hevc: bool, allow_hardware: bool) -> anyhow::Result<Self> {
+    pub fn open(
+        cfg: EncoderConfig,
+        viewer_hevc: bool,
+        allow_hardware: bool,
+    ) -> anyhow::Result<Self> {
         Self::open_with_gpu(cfg, viewer_hevc, allow_hardware, false, None)
+    }
+
+    /// Diagnostics probe: same chain as [`Self::open`], but the log must not
+    /// claim that capture delivered CPU frames when no capture is running.
+    pub fn open_probe(
+        cfg: EncoderConfig,
+        viewer_hevc: bool,
+        allow_hardware: bool,
+    ) -> anyhow::Result<Self> {
+        Self::open_with_gpu_flags(cfg, viewer_hevc, allow_hardware, false, None, true)
     }
 
     /// H.264 constrained baseline for WebRTC in browsers (docs/plan/web-receiver.md §4).
@@ -202,11 +250,36 @@ impl VideoEncoder {
         #[cfg(windows)] pipeline: Option<crate::d3d11::GpuPipeline>,
         #[cfg(not(windows))] _pipeline: Option<()>,
     ) -> anyhow::Result<Self> {
+        Self::open_with_gpu_flags(
+            cfg,
+            viewer_hevc,
+            allow_hardware,
+            browser,
+            #[cfg(windows)]
+            pipeline,
+            #[cfg(not(windows))]
+            _pipeline,
+            false,
+        )
+    }
+
+    fn open_with_gpu_flags(
+        cfg: EncoderConfig,
+        viewer_hevc: bool,
+        allow_hardware: bool,
+        browser: bool,
+        #[cfg(windows)] pipeline: Option<crate::d3d11::GpuPipeline>,
+        #[cfg(not(windows))] _pipeline: Option<()>,
+        probe: bool,
+    ) -> anyhow::Result<Self> {
         crate::init();
         let mut skipped = Vec::new();
 
         #[cfg(windows)]
-        let gpu_ready = pipeline.as_ref().map(|p| crate::d3d11::check_video_processor_support(&p.device).is_ok()).unwrap_or(false);
+        let gpu_ready = pipeline
+            .as_ref()
+            .map(|p| crate::d3d11::check_video_processor_support(&p.device).is_ok())
+            .unwrap_or(false);
         #[cfg(not(windows))]
         let gpu_ready = false;
 
@@ -219,6 +292,7 @@ impl VideoEncoder {
                 hardware_encoder: hardware,
                 capture_delivered_gpu: gpu_ready,
                 video_processor_ok: gpu_ready,
+                probe,
             });
             match Self::open_candidate_internal(
                 c,
@@ -226,7 +300,11 @@ impl VideoEncoder {
                 browser,
                 status,
                 #[cfg(windows)]
-                if hardware && gpu_ready { pipeline.clone() } else { None },
+                if hardware && gpu_ready {
+                    pipeline.clone()
+                } else {
+                    None
+                },
             ) {
                 Ok(mut me) => {
                     me.skipped = skipped;
@@ -264,7 +342,10 @@ impl VideoEncoder {
     ) -> Result<Self, String> {
         let hardware = c.vendor != Vendor::Software;
         #[cfg(windows)]
-        let gpu_ready = pipeline.as_ref().map(|p| crate::d3d11::check_video_processor_support(&p.device).is_ok()).unwrap_or(false);
+        let gpu_ready = pipeline
+            .as_ref()
+            .map(|p| crate::d3d11::check_video_processor_support(&p.device).is_ok())
+            .unwrap_or(false);
         #[cfg(not(windows))]
         let gpu_ready = false;
         let status = crate::gpu_path::decide_gpu_path(crate::gpu_path::GpuPathRequest {
@@ -274,6 +355,7 @@ impl VideoEncoder {
             hardware_encoder: hardware,
             capture_delivered_gpu: gpu_ready,
             video_processor_ok: gpu_ready,
+            probe: false,
         });
         Self::open_candidate_internal(
             c,
@@ -281,7 +363,11 @@ impl VideoEncoder {
             browser,
             status,
             #[cfg(windows)]
-            if hardware && gpu_ready { pipeline } else { None },
+            if hardware && gpu_ready {
+                pipeline
+            } else {
+                None
+            },
         )
     }
 
@@ -298,13 +384,24 @@ impl VideoEncoder {
         let mut gpu = None;
         #[cfg(windows)]
         let mut hw_refs = None;
+        #[cfg(target_os = "linux")]
+        let mut hw_refs_linux: Option<(
+            *mut ff::ffi::AVBufferRef,
+            *mut ff::ffi::AVBufferRef,
+        )> = None;
         #[cfg(windows)]
         if let Some(pipeline) = pipeline {
             let adapter = crate::d3d11::adapter_info(&pipeline.device).ok();
             if let Some(info) = &adapter {
-                log::info!("encoder: capture adapter {} (vendor 0x{:04X})", info.name, info.vendor_id);
+                log::info!(
+                    "encoder: capture adapter {} (vendor 0x{:04X})",
+                    info.name,
+                    info.vendor_id
+                );
             }
-            let same_gpu = adapter.as_ref().and_then(|info| crate::gpu_path::d3d11_frames_compatible(c.vendor, info.vendor_id));
+            let same_gpu = adapter.as_ref().and_then(|info| {
+                crate::gpu_path::d3d11_frames_compatible(c.vendor, info.vendor_id)
+            });
             let try_hw = !matches!(same_gpu, Some(false));
             if matches!(same_gpu, Some(false)) {
                 log::info!(
@@ -316,19 +413,51 @@ impl VideoEncoder {
                 match crate::d3d11::D3d11HwContext::new(&pipeline, cfg.width, cfg.height) {
                     Ok(hw) => {
                         hw_refs = Some((hw.device_ref(), hw.frames_ref()));
-                        gpu_status = GpuPathStatus::Active { detail: "D3D11 hardware frames".into() };
-                        gpu = Some(GpuEncodeState { pipeline, hw: Some(hw), nv12: new_frame(Pixel::NV12, cfg.width, cfg.height) });
+                        gpu_status = GpuPathStatus::Active {
+                            detail: "D3D11 hardware frames".into(),
+                        };
+                        gpu = Some(GpuEncodeState {
+                            pipeline,
+                            hw: Some(hw),
+                            nv12: new_frame(Pixel::NV12, cfg.width, cfg.height),
+                        });
                     }
                     Err(e) => {
                         log::info!("encoder: D3D11 hardware frames unavailable ({e}); using GPU NV12 readback");
-                        gpu_status = GpuPathStatus::Active { detail: "GPU NV12 readback".into() };
-                        gpu = Some(GpuEncodeState { pipeline, hw: None, nv12: new_frame(Pixel::NV12, cfg.width, cfg.height) });
+                        gpu_status = GpuPathStatus::Active {
+                            detail: "GPU NV12 readback".into(),
+                        };
+                        gpu = Some(GpuEncodeState {
+                            pipeline,
+                            hw: None,
+                            nv12: new_frame(Pixel::NV12, cfg.width, cfg.height),
+                        });
                     }
                 }
             } else {
-                gpu_status = GpuPathStatus::Active { detail: "GPU NV12 readback (hybrid GPU)".into() };
-                gpu = Some(GpuEncodeState { pipeline, hw: None, nv12: new_frame(Pixel::NV12, cfg.width, cfg.height) });
+                gpu_status = GpuPathStatus::Active {
+                    detail: "GPU NV12 readback (hybrid GPU)".into(),
+                };
+                gpu = Some(GpuEncodeState {
+                    pipeline,
+                    hw: None,
+                    nv12: new_frame(Pixel::NV12, cfg.width, cfg.height),
+                });
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        let mut vaapi = None;
+        #[cfg(target_os = "linux")]
+        if c.vendor == Vendor::Vaapi {
+            match crate::vaapi::VaapiHwContext::open(cfg.width, cfg.height) {
+                Ok(hw) => {
+                    hw_refs_linux = Some((hw.device_ref(), hw.frames_ref()));
+                    vaapi = Some(hw);
+                }
+                Err(e) => return Err(e),
+            }
+            gpu_status = GpuPathStatus::Fallback("VA-API encode from CPU capture".into());
         }
 
         let opened = {
@@ -337,8 +466,13 @@ impl VideoEncoder {
                 match open_one_with_hw(&c, &cfg, browser, hw_refs) {
                     Ok(v) => v,
                     Err(e) if hw_refs.is_some() => {
-                        log::info!("encoder: {} rejected D3D11 frames ({e}); using GPU NV12 readback", c.ffmpeg_name);
-                        gpu_status = GpuPathStatus::Active { detail: "GPU NV12 readback".into() };
+                        log::info!(
+                            "encoder: {} rejected D3D11 frames ({e}); using GPU NV12 readback",
+                            c.ffmpeg_name
+                        );
+                        gpu_status = GpuPathStatus::Active {
+                            detail: "GPU NV12 readback".into(),
+                        };
                         if let Some(g) = gpu.as_mut() {
                             g.hw = None;
                         }
@@ -347,14 +481,27 @@ impl VideoEncoder {
                     Err(e) => return Err(e),
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            {
+                open_one_with_hw(&c, &cfg, browser, hw_refs_linux)?
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 open_one(&c, &cfg, browser)?
             }
         };
         let (enc, pix) = opened;
-        let scaler_src = if pix == Pixel::D3D11 { Pixel::NV12 } else { pix };
-        let scaler = scaling::Context::get(Pixel::BGRA, cfg.src_width, cfg.src_height, scaler_src, cfg.width, cfg.height, scaling::Flags::FAST_BILINEAR).map_err(|e| e.to_string())?;
+        let cpu_fmt = cpu_pixel(pix);
+        let scaler = scaling::Context::get(
+            Pixel::BGRA,
+            cfg.src_width,
+            cfg.src_height,
+            cpu_fmt,
+            cfg.width,
+            cfg.height,
+            scaling::Flags::FAST_BILINEAR,
+        )
+        .map_err(|e| e.to_string())?;
         // Test one frame: some hardware encoders open fine and fail on the first frame
         // when the driver or GPU is missing.
         let mut me = VideoEncoder {
@@ -367,24 +514,24 @@ impl VideoEncoder {
             force_key: true,
             browser,
             src: new_frame(Pixel::BGRA, cfg.src_width, cfg.src_height),
-            dst: new_frame(if pix == Pixel::D3D11 { Pixel::NV12 } else { pix }, cfg.width, cfg.height),
+            dst: new_frame(cpu_fmt, cfg.width, cfg.height),
             gpu_status,
             #[cfg(windows)]
             gpu,
+            #[cfg(target_os = "linux")]
+            vaapi,
         };
-        let blank = VideoFrame { width: cfg.src_width, height: cfg.src_height, stride: cfg.src_width as usize * 4, data: vec![0; cfg.src_width as usize * cfg.src_height as usize * 4], pts_us: 0 };
-        me.encode(&blank).map_err(|e| format!("first frame failed: {e}"))?;
+        let blank = VideoFrame {
+            width: cfg.src_width,
+            height: cfg.src_height,
+            stride: cfg.src_width as usize * 4,
+            data: vec![0; cfg.src_width as usize * cfg.src_height as usize * 4],
+            pts_us: 0,
+        };
+        me.encode(&blank)
+            .map_err(|e| format!("first frame failed: {e}"))?;
         // Restart cleanly so the probe frame never reaches the viewer.
-        let hw_refs = {
-            #[cfg(windows)]
-            {
-                me.gpu.as_ref().and_then(|g| g.hw.as_ref()).map(|hw| (hw.device_ref(), hw.frames_ref()))
-            }
-            #[cfg(not(windows))]
-            {
-                None
-            }
-        };
+        let hw_refs = me.hw_refs();
         let (enc, _) = open_one_with_hw(&c, &cfg, browser, hw_refs)?;
         me.enc = enc;
         me.force_key = true;
@@ -404,6 +551,27 @@ impl VideoEncoder {
     #[cfg(windows)]
     pub fn gpu_pipeline(&self) -> Option<crate::d3d11::GpuPipeline> {
         self.gpu.as_ref().map(|g| g.pipeline.clone())
+    }
+
+    fn hw_refs(&self) -> Option<(*mut ff::ffi::AVBufferRef, *mut ff::ffi::AVBufferRef)> {
+        #[cfg(windows)]
+        {
+            if let Some(refs) = self
+                .gpu
+                .as_ref()
+                .and_then(|g| g.hw.as_ref())
+                .map(|hw| (hw.device_ref(), hw.frames_ref()))
+            {
+                return Some(refs);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(hw) = &self.vaapi {
+                return Some((hw.device_ref(), hw.frames_ref()));
+            }
+        }
+        None
     }
 
     pub fn codec(&self) -> VideoCodec {
@@ -453,7 +621,11 @@ impl VideoEncoder {
         }
     }
 
-    fn reopen_for_bitrate(&mut self, old_kbps: u32, new_kbps: u32) -> anyhow::Result<BitrateChangeResult> {
+    fn reopen_for_bitrate(
+        &mut self,
+        old_kbps: u32,
+        new_kbps: u32,
+    ) -> anyhow::Result<BitrateChangeResult> {
         log::info!(
             "encoder: {} reopening for bitrate change {} → {} kbps ({})",
             self.candidate.ffmpeg_name,
@@ -461,17 +633,9 @@ impl VideoEncoder {
             new_kbps,
             self.candidate.bitrate_capability().log_label()
         );
-        let hw_refs = {
-            #[cfg(windows)]
-            {
-                self.gpu.as_ref().and_then(|g| g.hw.as_ref()).map(|hw| (hw.device_ref(), hw.frames_ref()))
-            }
-            #[cfg(not(windows))]
-            {
-                None
-            }
-        };
-        let (enc, _) = open_one_with_hw(&self.candidate, &self.cfg, self.browser, hw_refs).map_err(anyhow::Error::msg)?;
+        let hw_refs = self.hw_refs();
+        let (enc, _) = open_one_with_hw(&self.candidate, &self.cfg, self.browser, hw_refs)
+            .map_err(anyhow::Error::msg)?;
         self.enc = enc;
         self.force_key = true;
         Ok(BitrateChangeResult::Reopened)
@@ -488,13 +652,17 @@ impl VideoEncoder {
     }
 
     pub fn encode(&mut self, f: &VideoFrame) -> anyhow::Result<Vec<EncodedPacket>> {
-        anyhow::ensure!(f.width == self.cfg.src_width && f.height == self.cfg.src_height, "frame size changed");
+        anyhow::ensure!(
+            f.width == self.cfg.src_width && f.height == self.cfg.src_height,
+            "frame size changed"
+        );
         let stride = self.src.stride(0);
         let row = f.width as usize * 4;
         {
             let dst = self.src.data_mut(0);
             for y in 0..f.height as usize {
-                dst[y * stride..y * stride + row].copy_from_slice(&f.data[y * f.stride..y * f.stride + row]);
+                dst[y * stride..y * stride + row]
+                    .copy_from_slice(&f.data[y * f.stride..y * f.stride + row]);
             }
         }
         self.scaler.run(&self.src, &mut self.dst)?;
@@ -504,12 +672,24 @@ impl VideoEncoder {
         } else {
             self.dst.set_kind(ff::picture::Type::None);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(va) = &self.vaapi {
+            let hw = va.upload(&self.dst).map_err(anyhow::Error::msg)?;
+            self.enc.send_frame(&hw)?;
+        } else {
+            self.enc.send_frame(&self.dst)?;
+        }
+        #[cfg(not(target_os = "linux"))]
         self.enc.send_frame(&self.dst)?;
         let mut out = Vec::new();
         let mut pkt = ff::Packet::empty();
         while self.enc.receive_packet(&mut pkt).is_ok() {
             if let Some(d) = pkt.data() {
-                out.push(EncodedPacket { data: d.to_vec(), keyframe: pkt.is_key(), pts_us: pkt.pts().unwrap_or(f.pts_us as i64) as u64 });
+                out.push(EncodedPacket {
+                    data: d.to_vec(),
+                    keyframe: pkt.is_key(),
+                    pts_us: pkt.pts().unwrap_or(f.pts_us as i64) as u64,
+                });
             }
         }
         let _ = self.pix;
@@ -540,9 +720,18 @@ impl VideoEncoder {
         self.gpu_status = GpuPathStatus::Fallback("CPU frame after GPU capture".into());
         if self.pix == Pixel::D3D11 {
             self.pix = Pixel::NV12;
-            let (enc, _) = open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
+            let (enc, _) =
+                open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
             self.enc = enc;
-            self.scaler = scaling::Context::get(Pixel::BGRA, self.cfg.src_width, self.cfg.src_height, Pixel::NV12, self.cfg.width, self.cfg.height, scaling::Flags::FAST_BILINEAR)?;
+            self.scaler = scaling::Context::get(
+                Pixel::BGRA,
+                self.cfg.src_width,
+                self.cfg.src_height,
+                Pixel::NV12,
+                self.cfg.width,
+                self.cfg.height,
+                scaling::Flags::FAST_BILINEAR,
+            )?;
             self.dst = new_frame(Pixel::NV12, self.cfg.width, self.cfg.height);
             self.force_key = true;
         }
@@ -551,11 +740,20 @@ impl VideoEncoder {
 
     #[cfg(windows)]
     fn encode_gpu_frame(&mut self, frame: crate::GpuFrame) -> anyhow::Result<Vec<EncodedPacket>> {
-        anyhow::ensure!(frame.width == self.cfg.src_width && frame.height == self.cfg.src_height, "frame size changed");
+        anyhow::ensure!(
+            frame.width == self.cfg.src_width && frame.height == self.cfg.src_height,
+            "frame size changed"
+        );
         let Some(pipeline) = self.gpu.as_ref().map(|g| g.pipeline.clone()) else {
             return self.encode_gpu_as_cpu(&frame);
         };
-        let nv12 = match pipeline.convert_to_nv12(&frame.texture, frame.width, frame.height, self.cfg.width, self.cfg.height) {
+        let nv12 = match pipeline.convert_to_nv12(
+            &frame.texture,
+            frame.width,
+            frame.height,
+            self.cfg.width,
+            self.cfg.height,
+        ) {
             Ok(t) => t,
             Err(e) => {
                 log::warn!("encoder: Video Processor failed ({e}); falling back to CPU readback");
@@ -569,24 +767,40 @@ impl VideoEncoder {
         if use_hw {
             let wrap = {
                 let gpu = self.gpu.as_ref().unwrap();
-                gpu.hw.as_ref().unwrap().wrap_nv12_texture(&pipeline, &nv12, frame.pts_us, force_key)
+                gpu.hw.as_ref().unwrap().wrap_nv12_texture(
+                    &pipeline,
+                    &nv12,
+                    frame.pts_us,
+                    force_key,
+                )
             };
             match wrap {
                 Ok(hw_frame) => return self.send_encoded_frame(&hw_frame, frame.pts_us),
                 Err(e) => {
-                    log::warn!("encoder: D3D11 submit failed ({e}); switching to GPU NV12 readback");
+                    log::warn!(
+                        "encoder: D3D11 submit failed ({e}); switching to GPU NV12 readback"
+                    );
                     if let Some(gpu) = self.gpu.as_mut() {
                         gpu.hw = None;
                     }
-                    self.gpu_status = GpuPathStatus::Active { detail: "GPU NV12 readback".into() };
+                    self.gpu_status = GpuPathStatus::Active {
+                        detail: "GPU NV12 readback".into(),
+                    };
                     self.pix = Pixel::NV12;
-                    let (enc, _) = open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
+                    let (enc, _) = open_one(&self.candidate, &self.cfg, self.browser)
+                        .map_err(anyhow::Error::msg)?;
                     self.enc = enc;
                     self.force_key = force_key;
                 }
             }
         }
-        let packed = crate::d3d11::read_nv12_texture(&pipeline.device, &pipeline.context, &nv12, self.cfg.width, self.cfg.height)?;
+        let packed = crate::d3d11::read_nv12_texture(
+            &pipeline.device,
+            &pipeline.context,
+            &nv12,
+            self.cfg.width,
+            self.cfg.height,
+        )?;
         let nv12_frame = {
             let gpu = self.gpu.as_mut().unwrap();
             copy_nv12_into_frame(&mut gpu.nv12, &packed, self.cfg.width, self.cfg.height);
@@ -607,9 +821,18 @@ impl VideoEncoder {
     fn encode_gpu_as_cpu(&mut self, frame: &crate::GpuFrame) -> anyhow::Result<Vec<EncodedPacket>> {
         if self.pix == Pixel::D3D11 {
             self.pix = Pixel::NV12;
-            let (enc, _) = open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
+            let (enc, _) =
+                open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
             self.enc = enc;
-            self.scaler = scaling::Context::get(Pixel::BGRA, self.cfg.src_width, self.cfg.src_height, Pixel::NV12, self.cfg.width, self.cfg.height, scaling::Flags::FAST_BILINEAR)?;
+            self.scaler = scaling::Context::get(
+                Pixel::BGRA,
+                self.cfg.src_width,
+                self.cfg.src_height,
+                Pixel::NV12,
+                self.cfg.width,
+                self.cfg.height,
+                scaling::Flags::FAST_BILINEAR,
+            )?;
             self.dst = new_frame(Pixel::NV12, self.cfg.width, self.cfg.height);
             self.force_key = true;
         }
@@ -618,13 +841,21 @@ impl VideoEncoder {
     }
 
     #[cfg(windows)]
-    fn send_encoded_frame(&mut self, frame: &ff::frame::Video, pts_us: u64) -> anyhow::Result<Vec<EncodedPacket>> {
+    fn send_encoded_frame(
+        &mut self,
+        frame: &ff::frame::Video,
+        pts_us: u64,
+    ) -> anyhow::Result<Vec<EncodedPacket>> {
         self.enc.send_frame(frame)?;
         let mut out = Vec::new();
         let mut pkt = ff::Packet::empty();
         while self.enc.receive_packet(&mut pkt).is_ok() {
             if let Some(d) = pkt.data() {
-                out.push(EncodedPacket { data: d.to_vec(), keyframe: pkt.is_key(), pts_us: pkt.pts().unwrap_or(pts_us as i64) as u64 });
+                out.push(EncodedPacket {
+                    data: d.to_vec(),
+                    keyframe: pkt.is_key(),
+                    pts_us: pkt.pts().unwrap_or(pts_us as i64) as u64,
+                });
             }
         }
         Ok(out)
@@ -646,12 +877,17 @@ fn copy_nv12_into_frame(dst: &mut ff::frame::Video, packed: &[u8], width: u32, h
     let uv_off = w * h;
     let uv = dst.data_mut(1);
     for row in 0..(h / 2) {
-        uv[row * uv_stride..row * uv_stride + w].copy_from_slice(&packed[uv_off + row * w..uv_off + row * w + w]);
+        uv[row * uv_stride..row * uv_stride + w]
+            .copy_from_slice(&packed[uv_off + row * w..uv_off + row * w + w]);
     }
 }
 
 /// Encoders this FFmpeg build knows about (for the diagnostics page).
 pub fn available_encoders() -> Vec<&'static str> {
     crate::init();
-    zapcast_core::codec::ALL.iter().filter(|c| ff::encoder::find_by_name(c.ffmpeg_name).is_some()).map(|c| c.ffmpeg_name).collect()
+    zapcast_core::codec::ALL
+        .iter()
+        .filter(|c| ff::encoder::find_by_name(c.ffmpeg_name).is_some())
+        .map(|c| c.ffmpeg_name)
+        .collect()
 }

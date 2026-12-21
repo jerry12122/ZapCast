@@ -1,6 +1,7 @@
 //! ZapCast media: screen/window capture, FFmpeg video encode with a hardware chain
-//! (NVENC / AMF / Quick Sync / Media Foundation) and software fallback, decoding,
-//! Opus audio, and audio capture/playback with audio-follows-video sync.
+//! (Windows: NVENC / AMF / Quick Sync / Media Foundation; macOS: VideoToolbox;
+//! Linux: NVENC / VA-API) and software fallback, decoding, Opus audio, and
+//! audio capture/playback with audio-follows-video sync.
 //!
 //! # Windows D3D11 GPU path
 //!
@@ -20,11 +21,12 @@
 //! Processor support, and non-Windows platforms stay on the existing CPU path.
 
 pub mod audio;
+pub mod bitstream;
 pub mod capture;
 pub mod cursor_shape;
-pub mod decoder;
 #[cfg(windows)]
 pub mod d3d11;
+pub mod decoder;
 #[cfg(windows)]
 pub mod dxgi;
 pub mod encoder;
@@ -32,6 +34,8 @@ pub mod gpu_path;
 mod loopback;
 #[cfg(windows)]
 mod process_loopback;
+#[cfg(target_os = "linux")]
+mod vaapi;
 
 /// One BGRA (capture) or RGBA (decoded) picture in CPU memory.
 #[derive(Clone)]
@@ -47,7 +51,11 @@ pub struct VideoFrame {
 
 impl std::fmt::Debug for VideoFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "VideoFrame({}x{} pts={})", self.width, self.height, self.pts_us)
+        write!(
+            f,
+            "VideoFrame({}x{} pts={})",
+            self.width, self.height, self.pts_us
+        )
     }
 }
 
@@ -66,7 +74,11 @@ pub struct GpuFrame {
 #[cfg(windows)]
 impl std::fmt::Debug for GpuFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "GpuFrame({}x{} pts={})", self.width, self.height, self.pts_us)
+        write!(
+            f,
+            "GpuFrame({}x{} pts={})",
+            self.width, self.height, self.pts_us
+        )
     }
 }
 

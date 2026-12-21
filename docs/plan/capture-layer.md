@@ -4,7 +4,8 @@
 >
 > **進度（0.2.0）**
 > - 已做：`CaptureBackend` trait；Windows（其後改為螢幕 DXGI、失敗退回 WGC，視窗仍 WGC）、macOS ScreenCaptureKit、Linux portal＋PipeWire 與 X11；測試彩條；三個平台都錄系統正在播的聲音。Windows 在硬體編碼且游標不畫進畫面時，可走 D3D11 零拷貝到 NV12。視窗投影可走 WASAPI Process Loopback（Windows 10 2004 以上）。
-> - 未做／待實機：Wayland `persist_mode` 記住選擇、PipeWire DMA-BUF、X11 Composite 視窗擷取、macOS／Linux GPU 零拷貝、VideoToolbox／VA-API 編碼鏈、真實 Mac 與 Wayland 桌面的投影實測。下面 §1 保留規劃當時的舊況，方便對照。
+> - 已做：Wayland `persist_mode` 記住選擇；PipeWire 在只有 DMA-BUF 時會 mmap 後再轉 BGRA（記憶體緩衝仍是預設路徑）；X11 視窗優先走 Composite pixmap；macOS VideoToolbox、Linux NVENC／VA-API 編碼鏈，失敗退回軟體。
+> - 未做／待實機：macOS／Linux GPU 零拷貝、真實 Mac 與 Wayland 桌面的投影實測。下面 §1 保留規劃當時的舊況，方便對照。
 
 ## 1. 規劃當時的樣子（#22 之前）
 
@@ -144,4 +145,4 @@ CaptureBackend ──VideoFrame(BGRA)──> publisher ──> VideoEncoder（sw
 
 - 第一步（trait 搬家＋修聲音）已在 #22 做完。Linux 已同時接 Wayland portal 與 X11 退路。
 - macOS 擷取已接上；沒有正式簽章時，每次重編仍可能要重新給「螢幕與系統錄音」權限，實機測試會比較煩。
-- 下一步比較值得做的是：Wayland 記住選擇、DMA-BUF、X11 視窗不要拍到上層視窗，以及 macOS／Linux 的硬體編碼與 GPU 路徑。
+- Wayland 記住選擇、DMA-BUF 映射、X11 Composite 視窗擷取，以及 macOS／Linux 硬體編碼鏈已補上。下一步是 GPU 零拷貝與實機投影。

@@ -7,10 +7,10 @@
 - 「投影 / 接收」雙模式，mDNS 自動發現，也可直接輸入 IP。介面為 v6（原排法 Linear 風）：自訂標題列、淺色／深色／跟隨系統、設定改為獨立頁。
 - 投整個螢幕或單一視窗，可一起傳系統聲音。Windows 10 2004 以上、投單一視窗時，優先用 WASAPI Process Loopback 只錄該程式的聲音；失敗或系統過舊則退回整機 loopback。視窗縮放會即時重設串流，視窗關掉會通知接收端。
 - macOS（ScreenCaptureKit）與 Linux（Wayland portal + PipeWire，或 X11）也能列出來源並投影；系統聲音錄的是電腦正在播的聲音。細節見 `CAPTURE.md`。
-- 編碼器依序嘗試：NVIDIA NVENC → AMD AMF → Intel QSV → Windows Media Foundation → 軟體。Windows 發行包用的精簡 FFmpeg 不含 QSV，Intel 機器會走到 Media Foundation。接收端能解 H.265 時優先用 H.265。投影中可以在畫面上看到實際用了哪個、跳過的原因。
+- 編碼器依序嘗試：Windows 為 NVIDIA NVENC → AMD AMF → Intel QSV → Media Foundation → 軟體；macOS 為 VideoToolbox → 軟體；Linux 為 NVENC → VA-API → 軟體。Windows 發行包用的精簡 FFmpeg 不含 QSV，Intel 機器會走到 Media Foundation。接收端能解 H.265 時優先用 H.265。投影中可以在畫面上看到實際用了哪個、跳過的原因。
 - Windows 整個螢幕優先 DXGI Desktop Duplication，失敗則退回 Windows Graphics Capture；視窗仍用 WGC。硬體編碼可用、且游標走 overlay（或關閉游標）時，DXGI / WGC 的 D3D11 texture 可留在 GPU 上轉成 NV12 再編碼。
 - 兩邊都支援 `cursor-overlay` 且投整個螢幕時，游標走獨立 UDP 通道，由接收端疊在 letterbox 畫面上。
-- **D3D11VA 硬體解碼**（Windows）：接收端可用顯示卡解 H.264/HEVC。不支援、或播放中途失敗時自動降回軟體解碼並要關鍵幀。設定「接收」頁可關。統計 overlay 顯示 D3D11VA 或 SW。
+- **D3D11VA 硬體解碼**（Windows）：接收端可用顯示卡解 H.264/HEVC。啟動時會等到完整關鍵幀（H.264 為 SPS+PPS+IDR）才送進硬解；不完整開頭封包只會略過並要關鍵幀，不會因為第一包 `Invalid data` 就整段退回軟體。真正的硬體失敗（例如 GPU surface 讀不回來）才降回軟體解碼。設定「接收」頁可關。統計 overlay 顯示 D3D11VA 或 SW。
 - UDP 自家協議。雙方都是 0.2.0 時，媒體（影像、音訊、游標）以 `enc-v1` 加密：signaling 上做臨時 X25519，payload 用 ChaCha20-Poly1305；PIN 配對過的連線會把配對金鑰混進媒體金鑰。舊版沒有 `enc-v1` 的對端仍走明文。丟包時要關鍵幀、依丟包調碼率（45/30/20/12/8 Mbps，地板還丟就降解析度）。
 - 新的投影會擠掉舊的，舊的那台會收到「誰投過來了」。接收端可設定先問再接受。
 - PIN：關閉 / 固定 / 每次隨機；配對過的電腦免再輸入，信任清單可撤銷。PIN 也會傳給 AirPlay。
@@ -36,7 +36,7 @@
 - Signaling（TCP JSON）仍是明文。媒體加密擋的是 UDP 被動竊聽；沒開 PIN 時，能改寫區網 TCP 的人仍可能做中間人。瀏覽器觀看頁是 HTTP，網址代碼在同區網可被側錄；瀏覽器媒體本身走 WebRTC DTLS-SRTP。
 - AirPlay 畫面由 UxPlay 自己的視窗顯示，不在 ZapCast 視窗裡；需要使用者自己裝 UxPlay。
 - 投影來源卡片目前是示意圖，還沒有即時縮圖。
-- Wayland 每次投影仍會跳出系統分享對話框，還沒記住上次的選擇。X11 視窗擷取會把蓋在上面的其他視窗一起拍進去。
+- Wayland 會盡量用上次的 portal restore token；權杖失效時仍會跳出系統分享對話框。X11 視窗優先走 Composite pixmap。
 - 尚未簽章，Windows 可能會跳 SmartScreen 警告。
 - Miracast、延伸桌面（Windows 虛擬顯示器）、自動更新、Android / Android TV 都在之後的階段。macOS／Linux 原生投影已能建置，實機延遲與權限流程待測。
 
