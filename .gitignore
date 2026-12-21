@@ -1,3 +1,10 @@
 /target
 /dist
 *.log
+/apps/android/.gradle/
+/apps/android/.kotlin/
+/apps/android/**/build/
+/apps/android/local.properties
+/apps/android/.idea/
+/apps/android/*.iml
+/apps/android/captures/
