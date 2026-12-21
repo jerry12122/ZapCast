@@ -85,6 +85,7 @@ Windows 用 D3D11VA 解 H.264 / HEVC，高解析度時比較省 CPU。畫面有�
 接收端啟動失敗：{e}（可能是防火牆或連接埠被占用）	Receiver failed to start: {e} (a firewall or a busy port may be the cause)	接收端启动失败：{e}（可能是防火墙或端口被占用）
 接收端待機時不讓螢幕關閉或進入睡眠	Stops the screen from turning off or sleeping while waiting for a cast	接收端待机时不让屏幕关闭或进入睡眠
 接收端沒有啟動	The receiver isn't running	接收端没有启动
+正在啟動接收…	Starting the receiver…	正在启动接收…
 接收裝置	Receivers	接收设备
 搜尋和接收只用選到的網卡。電腦開 Wi‑Fi 熱點時，熱點那張（常叫「區域連線* 數字」）也要選。	Search and receive only use the selected adapters. If this computer runs a Wi‑Fi hotspot, select the hotspot adapter too (often called "Local Area Connection* number").	搜索和接收只用选中的网卡。电脑开 Wi‑Fi 热点时，热点那张（常叫“本地连接* 数字”）也要选。
 撤銷	Revoke	撤销

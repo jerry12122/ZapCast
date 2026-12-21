@@ -57,6 +57,10 @@ pub struct ZapApp {
     // Viewer
     viewer: Option<Viewer>,
     viewer_err: Option<String>,
+    /// Receiver or browser discovery is starting on the mode worker.
+    mode_starting: bool,
+    mode_generation: u64,
+    runtime: crate::runtime::ModeRuntime,
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
     cursor_tex: Option<egui::TextureHandle>,
@@ -168,6 +172,9 @@ impl ZapApp {
             screen_notice_hide: false,
             viewer: None,
             viewer_err: None,
+            mode_starting: false,
+            mode_generation: 0,
+            runtime: crate::runtime::ModeRuntime::start(),
             texture: None,
             shown_seq: 0,
             cursor_tex: None,
@@ -196,10 +203,7 @@ impl ZapApp {
     }
 
     fn enter_mode(&mut self) {
-        self.cast = None;
-        self.web_share = None;
-        self.viewer = None;
-        self.browser = None;
+        self.retire_engines();
         self.texture = None;
         self.cursor_tex = None;
         match self.settings.mode {
@@ -211,14 +215,69 @@ impl ZapApp {
         }
     }
 
-    fn start_browser(&mut self) {
-        self.browser = None;
-        let ifaces = zapcast_net::selected_interfaces(&self.settings.nic);
-        match Browser::start(ifaces, self.settings.device_id.clone()) {
-            Ok(b) => self.browser = Some(b),
-            Err(e) => self.notice = Some(tf("無法搜尋裝置：{e}", &[("e", &e)])),
+    /// Hand running engines to the mode worker. Dropping them here would join
+    /// capture threads and, on Windows, wait for uxplay-windows to exit.
+    fn retire_engines(&mut self) {
+        if let Some(cast) = self.cast.take() {
+            self.runtime.retire(crate::runtime::Retired::Cast(cast));
         }
+        if let Some(share) = self.web_share.take() {
+            self.runtime.retire(crate::runtime::Retired::Share(share));
+        }
+        if let Some(viewer) = self.viewer.take() {
+            self.runtime.retire(crate::runtime::Retired::Viewer(viewer));
+        }
+        if let Some(browser) = self.browser.take() {
+            self.runtime.retire(crate::runtime::Retired::Browser(browser));
+        }
+        self.viewers.clear();
+    }
+
+    fn start_browser(&mut self) {
+        if let Some(browser) = self.browser.take() {
+            self.runtime.retire(crate::runtime::Retired::Browser(browser));
+        }
+        self.mode_generation = self.mode_generation.wrapping_add(1);
+        self.mode_starting = true;
+        let ifaces = zapcast_net::selected_interfaces(&self.settings.nic);
+        self.runtime.start_browser(self.mode_generation, ifaces, self.settings.device_id.clone());
         self.viewers_at = Instant::now() - Duration::from_secs(10);
+    }
+
+    fn poll_runtime(&mut self) {
+        for event in self.runtime.poll() {
+            match event {
+                crate::runtime::Started::Viewer { generation, result } => {
+                    if generation != self.mode_generation || self.settings.mode != Mode::Viewer {
+                        if let Ok(viewer) = result {
+                            self.runtime.retire(crate::runtime::Retired::Viewer(viewer));
+                        }
+                        continue;
+                    }
+                    self.mode_starting = false;
+                    match result {
+                        Ok(viewer) => {
+                            self.viewer = Some(viewer);
+                            self.viewer_err = None;
+                        }
+                        Err(e) => self.viewer_err = Some(tf("接收端啟動失敗：{e}（可能是防火牆或連接埠被占用）", &[("e", &e)])),
+                    }
+                }
+                crate::runtime::Started::Browser { generation, result } => {
+                    if generation != self.mode_generation || self.settings.mode != Mode::Publisher {
+                        if let Ok(browser) = result {
+                            self.runtime.retire(crate::runtime::Retired::Browser(browser));
+                        }
+                        continue;
+                    }
+                    self.mode_starting = false;
+                    match result {
+                        Ok(browser) => self.browser = Some(browser),
+                        Err(e) => self.notice = Some(tf("無法搜尋裝置：{e}", &[("e", &e)])),
+                    }
+                }
+            }
+        }
     }
 
     /// AirPlay receiver ZapCast can start: CLI `uxplay` or uxplay-windows 2.0.
@@ -288,7 +347,9 @@ impl ZapApp {
     }
 
     fn start_viewer(&mut self) {
-        self.viewer = None;
+        if let Some(viewer) = self.viewer.take() {
+            self.runtime.retire(crate::runtime::Retired::Viewer(viewer));
+        }
         self.recheck();
         let s = &self.settings;
         let uxplay = if s.airplay_enabled { self.uxplay_bin() } else { None };
@@ -308,13 +369,10 @@ impl ZapApp {
             web_receive: s.web_receive_enabled,
             allow_hardware_decoding: s.allow_hardware_decoding,
         };
-        match Viewer::start(cfg) {
-            Ok(v) => {
-                self.viewer = Some(v);
-                self.viewer_err = None;
-            }
-            Err(e) => self.viewer_err = Some(tf("接收端啟動失敗：{e}（可能是防火牆或連接埠被占用）", &[("e", &e)])),
-        }
+        self.mode_generation = self.mode_generation.wrapping_add(1);
+        self.mode_starting = true;
+        self.viewer_err = None;
+        self.runtime.start_viewer(self.mode_generation, cfg);
         crate::power::keep_awake(self.settings.keep_awake_standby);
     }
 
@@ -614,6 +672,7 @@ impl ZapApp {
         self.video_fill = false;
         let Some(v) = &self.viewer else {
             let mut out = views::StandbyOut::default();
+            let starting = self.mode_starting && self.viewer_err.is_none();
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.bg)).show(ctx, |ui| {
                 out = views::standby(
                     ui,
@@ -627,14 +686,14 @@ impl ZapApp {
                         airplay: (p.faint, String::new(), None),
                         airplay_fix: false,
                         fullscreen: self.fullscreen,
-                        error: Some(self.viewer_err.as_deref().unwrap_or("")),
+                        error: if starting { None } else { self.viewer_err.as_deref() },
                     },
                 );
             });
             if out.retry {
                 self.start_viewer();
             }
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(if starting { 50 } else { 250 }));
             return;
         };
         let shared = v.shared.clone();
@@ -825,14 +884,12 @@ impl ZapApp {
         if fresh_key(ctx, egui::Key::F11) {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
-        // Poll for the next decoded picture without spinning the Windows swap chain.
+        // Poll for the next decoded picture on a fixed pace. A new screen frame
+        // must not chain an immediate redraw: that is what flashed the whole
+        // Windows window while camera casts, which leave gaps, stayed steady.
         let live = casting || matches!(display, DisplayState::Casting);
         let delay = present::viewer_repaint_delay(new_picture, live);
-        if delay.is_zero() {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(delay);
-        }
+        ctx.request_repaint_after(delay);
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -1009,6 +1066,9 @@ impl ZapApp {
                 None => Some((p.faint, tf("這台：{name}", &[("name", &self.settings.device_name)]))),
             },
             Mode::Viewer => {
+                if self.viewer.is_none() && self.mode_starting {
+                    return Some((p.warn, t("正在啟動接收…").to_string()));
+                }
                 let Some(v) = &self.viewer else { return Some((p.danger, t("接收端沒有啟動").to_string())) };
                 let g = v.shared.lock().unwrap();
                 let name = g.active.as_ref().map(|a| a.name.clone()).unwrap_or_default();
@@ -1100,6 +1160,13 @@ impl ZapApp {
     }
 }
 
+impl Drop for ZapApp {
+    fn drop(&mut self) {
+        // Window close must not wait on the UI thread for uxplay-windows or mDNS shutdown.
+        self.retire_engines();
+    }
+}
+
 impl eframe::App for ZapApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         // eframe's default clear is translucent dark grey. On Windows that can
@@ -1154,7 +1221,11 @@ impl eframe::App for ZapApp {
                 self.notice = None;
             }
         }
+        self.poll_runtime();
         self.poll_prerequisites();
+        if self.mode_starting {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         if self.show_settings && !self.fullscreen {
             self.video_fill = false;
             self.settings_ui(ctx);

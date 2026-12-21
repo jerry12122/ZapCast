@@ -14,7 +14,10 @@
 //! binaries still get options on argv.
 mod windows_args;
 
-pub use windows_args::{apply_config, machine_arguments_override, merge_arguments, StandalonePaths};
+pub use windows_args::{
+    apply_config, machine_arguments_override, merge_arguments, session_log_dirs, tasklist_reports_image,
+    StandalonePaths,
+};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -128,12 +131,22 @@ pub struct Supervisor {
     /// Generation of the session-log tail; bumped on every start/stop so an old
     /// tail cannot keep reading after a restart.
     log_gen: Arc<AtomicU64>,
+    /// Start and stop both run `taskkill` and wait. Serialize them so a kick
+    /// cannot overlap a mode-switch shutdown.
+    start_lock: Mutex<()>,
 }
 
 impl Supervisor {
     pub fn new(cfg: UxPlayConfig) -> Self {
         let (tx, rx) = unbounded();
-        Supervisor { cfg, child: Arc::new(Mutex::new(None)), tx, rx, log_gen: Arc::new(AtomicU64::new(0)) }
+        Supervisor {
+            cfg,
+            child: Arc::new(Mutex::new(None)),
+            tx,
+            rx,
+            log_gen: Arc::new(AtomicU64::new(0)),
+            start_lock: Mutex::new(()),
+        }
     }
 
     pub fn events(&self) -> Receiver<AirPlayEvent> {
@@ -145,7 +158,8 @@ impl Supervisor {
     }
 
     pub fn start(&self) -> std::io::Result<()> {
-        self.stop();
+        let _guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked();
         let standalone = classify_binary(&self.cfg.binary) == UxPlayKind::WindowsStandalone;
         let paths = if standalone {
             let applied = windows_args::apply_config(&self.cfg)?;
@@ -157,35 +171,27 @@ impl Supervisor {
                 );
             }
             // A leftover tray instance would swallow this launch and keep the old arguments.
-            stop_standalone_instances();
+            // uxplay-windows is single-instance: the new process then exits 0 at once.
+            stop_standalone_instances()?;
             Some(applied.paths)
         } else {
             None
         };
-        let mut cmd = Command::new(&self.cfg.binary);
-        if !standalone {
-            cmd.args(self.cfg.args());
-        }
+        let mut child = spawn_uxplay(&self.cfg, standalone)?;
         if standalone {
-            // uxplay-windows redirects stdout to a session log; ZapCast tails that file.
-            cmd.stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
-        } else {
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
-        }
-        if let Some(dir) = self.cfg.binary.parent() {
-            cmd.current_dir(dir);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            if !standalone {
-                cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Err(err) = wait_until_alive(&mut child) {
+                // The launch lost a race with a tray that had not finished exiting.
+                // Kill that instance and start once more before reporting failure.
+                if standalone_running() {
+                    log::warn!("uxplay-windows exited while another tray instance was still running; retrying");
+                    let _ = child.wait();
+                    stop_standalone_instances()?;
+                    child = spawn_uxplay(&self.cfg, true)?;
+                    wait_until_alive(&mut child).map_err(|retry| start_failure(retry, paths.as_ref()))?;
+                } else {
+                    return Err(start_failure(err, paths.as_ref()));
+                }
             }
-        }
-        let mut child = cmd.spawn()?;
-        if standalone {
-            wait_until_alive(&mut child)?;
         }
         let pid = child.id();
         if !standalone {
@@ -200,7 +206,7 @@ impl Supervisor {
         }
         if let Some(paths) = paths {
             let gen = self.log_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            spawn_log_tail(paths.log_dir, pid, self.tx.clone(), self.log_gen.clone(), gen);
+            spawn_log_tail(paths.log_dirs, pid, self.tx.clone(), self.log_gen.clone(), gen);
         }
         *self.child.lock().unwrap() = Some(child);
         let child = self.child.clone();
@@ -224,6 +230,11 @@ impl Supervisor {
     }
 
     pub fn stop(&self) {
+        let _guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_locked();
+    }
+
+    fn stop_locked(&self) {
         self.log_gen.fetch_add(1, Ordering::Relaxed);
         if let Some(mut c) = self.child.lock().unwrap().take() {
             kill_child(&mut c, classify_binary(&self.cfg.binary) == UxPlayKind::WindowsStandalone);
@@ -249,6 +260,31 @@ fn emit_line(tx: &Sender<AirPlayEvent>, line: &str) {
     let _ = tx.send(ev);
 }
 
+fn spawn_uxplay(cfg: &UxPlayConfig, standalone: bool) -> std::io::Result<Child> {
+    let mut cmd = Command::new(&cfg.binary);
+    if !standalone {
+        cmd.args(cfg.args());
+    }
+    if standalone {
+        // uxplay-windows redirects stdout to a session log; ZapCast tails that file.
+        cmd.stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    }
+    if let Some(dir) = cfg.binary.parent() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if !standalone {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    cmd.spawn()
+}
+
 fn wait_until_alive(child: &mut Child) -> std::io::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {
@@ -258,6 +294,13 @@ fn wait_until_alive(child: &mut Child) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+fn start_failure(err: std::io::Error, paths: Option<&StandalonePaths>) -> std::io::Error {
+    let Some(paths) = paths else { return err };
+    let Some(log) = windows_args::newest_session_log(&paths.log_dirs) else { return err };
+    let Some(tail) = windows_args::log_tail(&log, 1500) else { return err };
+    std::io::Error::new(err.kind(), format!("{err}; {}", tail))
 }
 
 fn kill_child(child: &mut Child, tree: bool) {
@@ -272,33 +315,54 @@ fn kill_child(child: &mut Child, tree: bool) {
 
 /// End any uxplay-windows tray already running in this session so a restart
 /// picks up the arguments.txt ZapCast just wrote.
-fn stop_standalone_instances() {
+fn stop_standalone_instances() -> std::io::Result<()> {
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill").args(["/F", "/T", "/IM", "uxplay-windows.exe"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            let running = Command::new("tasklist")
-                .args(["/FI", "IMAGENAME eq uxplay-windows.exe", "/NH"])
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .is_some_and(|s| s.to_ascii_lowercase().contains("uxplay-windows.exe"));
-            if !running {
-                break;
+            if !standalone_running() {
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        if standalone_running() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "uxplay-windows is still running after taskkill",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True when this session still has `uxplay-windows.exe`.
+fn standalone_running() -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(output) = Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq uxplay-windows.exe", "/NH"])
+            .output()
+        else {
+            // A failed probe must not look like "already gone": spawning now
+            // would hit the single-instance lock and the new process would exit.
+            return true;
+        };
+        windows_args::tasklist_reports_image(&output.stdout, "uxplay-windows.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
-fn spawn_log_tail(log_dir: PathBuf, pid: u32, tx: Sender<AirPlayEvent>, gen: Arc<AtomicU64>, expect: u64) {
+fn spawn_log_tail(log_dirs: Vec<PathBuf>, pid: u32, tx: Sender<AirPlayEvent>, gen: Arc<AtomicU64>, expect: u64) {
     std::thread::spawn(move || {
         let mut file: Option<std::fs::File> = None;
         let mut pending = String::new();
         while gen.load(Ordering::Relaxed) == expect {
             if file.is_none() {
-                if let Some(path) = windows_args::find_log_for_pid(&log_dir, pid) {
+                if let Some(path) = windows_args::find_log_for_pid_in(&log_dirs, pid) {
                     file = std::fs::File::open(path).ok();
                 }
             }
@@ -669,6 +733,36 @@ mod tests {
         assert!(args.contains(r#"-n "客廳電視 ZapCast""#), "{args}");
         assert!(args.contains("-pin 1357"), "{args}");
         s.stop();
+        assert!(!s.is_running());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_immediate_exit_is_reported_as_start_failure() {
+        let root = temp_root("tray-exit");
+        let exe = root.join("uxplay-windows");
+        std::fs::write(&exe, "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&exe).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&exe, perm).unwrap();
+        let appdata = root.join("Roaming");
+        let local = root.join("Local");
+        let program_data = root.join("ProgramData");
+        let log_dir = local.join("uxplay-windows").join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("uxplay-20261221-010203-000-1-abcd.log"), b"SELF-TEST ERROR: missing dnssd.dll\n").unwrap();
+        let _guard = EnvGuard::set(&[
+            ("APPDATA", appdata.as_os_str()),
+            ("LOCALAPPDATA", local.as_os_str()),
+            ("ProgramData", program_data.as_os_str()),
+        ]);
+        let s = Supervisor::new(UxPlayConfig::new(&exe, "Desk"));
+        let err = s.start().expect_err("an immediate exit must fail the start");
+        let message = err.to_string();
+        assert!(message.contains("exited immediately"), "{message}");
+        assert!(message.contains("missing dnssd.dll"), "{message}");
         assert!(!s.is_running());
         let _ = std::fs::remove_dir_all(&root);
     }

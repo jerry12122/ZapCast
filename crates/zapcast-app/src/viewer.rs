@@ -1,7 +1,7 @@
 //! Viewer engine (§2.3, §5): advertises itself, accepts native casts and AirPlay, and
 //! lets the session manager decide who is on screen.
 use crate::i18n::{t, tf};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -116,6 +116,28 @@ pub struct ViewerShared {
     pub udp_blocked: bool,
 }
 
+/// Store the newest picture after cropping odd edges and capping a huge screen frame.
+/// The UI uploads whatever size lands here, so a stable screen cast keeps one texture.
+fn publish_picture(shared: &Mutex<ViewerShared>, mut picture: VideoFrame, latency_ms: Option<f32>) {
+    let Some(prepared) = crate::present::prepare_rgba(picture.width, picture.height, &picture.data) else {
+        return;
+    };
+    if let Some(data) = prepared.data {
+        picture.width = prepared.width;
+        picture.height = prepared.height;
+        picture.stride = prepared.width as usize * 4;
+        picture.data = data;
+    }
+    let mut s = shared.lock().unwrap();
+    s.stats.width = picture.width;
+    s.stats.height = picture.height;
+    if let Some(lat) = latency_ms {
+        s.stats.latency_ms = Some(lat);
+    }
+    s.frame = Some(picture);
+    s.frame_seq += 1;
+}
+
 enum ConnCmd {
     Present,
     Reject(String),
@@ -130,6 +152,9 @@ struct Inner {
     next_id: AtomicU64,
     airplay: Mutex<Option<Supervisor>>,
     airplay_source: Mutex<Option<u64>>,
+    /// AirPlay restarts (`taskkill`, wait, spawn) are queued here so the UI
+    /// thread and the session threads never wait on uxplay-windows.
+    airplay_kick: Sender<()>,
     advert: Mutex<Option<Advertiser>>,
     audio: Mutex<Option<AudioPlayer>>,
     ips: Mutex<HashSet<IpAddr>>,
@@ -149,6 +174,7 @@ impl Viewer {
             display: Some(DisplayState::Idle),
             ..Default::default()
         }));
+        let (airplay_kick, kick_rx) = unbounded();
         let inner = Arc::new(Inner {
             manager: Mutex::new(SessionManager::new(cfg.confirm_required)),
             cfg: Mutex::new(cfg),
@@ -157,6 +183,7 @@ impl Viewer {
             next_id: AtomicU64::new(1),
             airplay: Mutex::new(None),
             airplay_source: Mutex::new(None),
+            airplay_kick,
             advert: Mutex::new(None),
             audio: Mutex::new(None),
             ips: Mutex::new(HashSet::new()),
@@ -169,6 +196,10 @@ impl Viewer {
         std::thread::Builder::new()
             .name("viewer-nic-watch".into())
             .spawn(move || i2.watch_interfaces())?;
+        let kick_inner = inner.clone();
+        std::thread::Builder::new()
+            .name("airplay-kick".into())
+            .spawn(move || kick_inner.airplay_kick_loop(kick_rx))?;
         inner.start_airplay();
         Ok(Viewer { inner, shared })
     }
@@ -1077,11 +1108,7 @@ impl Inner {
                                     pl.video_shown(p.pts_us);
                                 }
                                 frames += 1;
-                                let mut s = self.shared.lock().unwrap();
-                                s.stats.width = p.width;
-                                s.stats.height = p.height;
-                                s.frame = Some(p);
-                                s.frame_seq += 1;
+                                publish_picture(&self.shared, p, None);
                             }
                         }
                         Err(e) => {
@@ -1164,8 +1191,26 @@ impl Inner {
     }
 
     fn kick_airplay(&self) {
-        if let Some(a) = self.airplay.lock().unwrap().as_ref() {
-            let _ = a.kick();
+        let _ = self.airplay_kick.send(());
+    }
+
+    fn airplay_kick_loop(&self, kick_rx: Receiver<()>) {
+        while !self.stop.load(Ordering::Relaxed) {
+            if kick_rx.recv_timeout(Duration::from_millis(200)).is_err() {
+                continue;
+            }
+            // Collapse a burst of kicks into one restart.
+            while kick_rx.try_recv().is_ok() {}
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(a) = self.airplay.lock().unwrap().as_ref() {
+                if let Err(e) = a.kick() {
+                    log::warn!("AirPlay restart failed: {e}");
+                    self.shared.lock().unwrap().airplay_status =
+                        tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
+                }
+            }
         }
     }
 
@@ -1223,7 +1268,11 @@ impl Inner {
                         std::thread::sleep(Duration::from_secs(2));
                         if let Some(a) = self.airplay.lock().unwrap().as_ref() {
                             if !a.is_running() {
-                                let _ = a.start();
+                                if let Err(e) = a.start() {
+                                    log::warn!("AirPlay restart failed: {e}");
+                                    self.shared.lock().unwrap().airplay_status =
+                                        tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
+                                }
                             }
                         }
                     }
@@ -1371,12 +1420,7 @@ fn spawn_media_threads(
                                     pl.video_shown(p.pts_us);
                                 }
                                 decoded.fetch_add(1, Ordering::Relaxed);
-                                let mut s = shared.lock().unwrap();
-                                s.stats.width = p.width;
-                                s.stats.height = p.height;
-                                s.stats.latency_ms = lat;
-                                s.frame = Some(p);
-                                s.frame_seq += 1;
+                                publish_picture(&shared, p, lat);
                             }
                         }
                         Err(e) => {

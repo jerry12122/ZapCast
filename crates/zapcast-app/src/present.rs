@@ -38,17 +38,121 @@ pub fn fresh_key_press(pressed: bool, repeat: bool) -> bool {
 
 /// How long the viewer UI should wait before the next frame.
 ///
-/// A zero delay means "repaint as soon as the new picture is uploaded".
-/// Idle standby must not busy-loop: on Windows, uncapped glow redraws of the
-/// undecorated OpenGL window make the entire UI flicker.
-pub fn viewer_repaint_delay(new_picture: bool, live_or_starting: bool) -> Duration {
-    if new_picture {
-        Duration::ZERO
-    } else if live_or_starting {
+/// Live video is paced to about 60 Hz. A zero delay used to chain
+/// `request_repaint()` whenever a new picture was already waiting. Camera casts
+/// leave gaps, so the chain breaks. Screen casts keep a new picture ready on
+/// every frame, and that chain redraws the Windows glow window without a cap —
+/// the same whole-UI flicker idle standby had before the redraw was paced.
+/// The picture uploaded in this frame is already on screen; the next one waits
+/// for the paced frame.
+pub fn viewer_repaint_delay(_new_picture: bool, live_or_starting: bool) -> Duration {
+    if live_or_starting {
         Duration::from_millis(16)
     } else {
         Duration::from_millis(100)
     }
+}
+
+/// Longest side kept for the desktop texture. The window is smaller than this;
+/// a phone screen that ignores capture limits must not upload a huge texture
+/// on every frame.
+pub const MAX_PRESENT_SIDE: u32 = 1920;
+
+/// A picture prepared for the egui texture. `data` is `None` when the source
+/// buffer can be uploaded unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedRgba {
+    pub width: u32,
+    pub height: u32,
+    pub data: Option<Vec<u8>>,
+}
+
+/// Crop to even dimensions and, if needed, shrink so the long side is at most
+/// [`MAX_PRESENT_SIDE`]. Screen capture can deliver an odd size or a tall phone
+/// frame; camera presets are already even and capped. Returns `None` when the
+/// buffer does not match `width * height * 4` or the picture is smaller than 2×2.
+pub fn prepare_rgba(width: u32, height: u32, data: &[u8]) -> Option<PreparedRgba> {
+    if width < 2 || height < 2 {
+        return None;
+    }
+    let src_w = width as usize;
+    let src_h = height as usize;
+    if data.len() != src_w.checked_mul(src_h)?.checked_mul(4)? {
+        return None;
+    }
+    let even_w = width & !1;
+    let even_h = height & !1;
+    let long = even_w.max(even_h);
+    let (out_w, out_h) = if long > MAX_PRESENT_SIDE {
+        let scale = MAX_PRESENT_SIDE as f32 / long as f32;
+        let w = ((even_w as f32 * scale).round() as u32).max(2) & !1;
+        let h = ((even_h as f32 * scale).round() as u32).max(2) & !1;
+        (w.max(2), h.max(2))
+    } else {
+        (even_w, even_h)
+    };
+    if out_w == width && out_h == height {
+        return Some(PreparedRgba { width, height, data: None });
+    }
+    let cropped = crop_rgba(data, src_w, even_w as usize, even_h as usize);
+    let pixels = if out_w == even_w && out_h == even_h {
+        cropped
+    } else {
+        scale_rgba(&cropped, even_w as usize, even_h as usize, out_w as usize, out_h as usize)
+    };
+    Some(PreparedRgba { width: out_w, height: out_h, data: Some(pixels) })
+}
+
+fn crop_rgba(data: &[u8], src_w: usize, out_w: usize, out_h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(out_w * out_h * 4);
+    for y in 0..out_h {
+        let start = y * src_w * 4;
+        out.extend_from_slice(&data[start..start + out_w * 4]);
+    }
+    out
+}
+
+fn scale_rgba(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    for y in 0..dst_h {
+        let y0 = y * src_h / dst_h;
+        let y1 = ((y + 1) * src_h / dst_h).max(y0 + 1).min(src_h);
+        for x in 0..dst_w {
+            let x0 = x * src_w / dst_w;
+            let x1 = ((x + 1) * src_w / dst_w).max(x0 + 1).min(src_w);
+            let mut sum = [0u32; 4];
+            let mut n = 0u32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * src_w + sx) * 4;
+                    sum[0] += src[i] as u32;
+                    sum[1] += src[i + 1] as u32;
+                    sum[2] += src[i + 2] as u32;
+                    sum[3] += src[i + 3] as u32;
+                    n += 1;
+                }
+            }
+            let o = (y * dst_w + x) * 4;
+            out[o] = (sum[0] / n) as u8;
+            out[o + 1] = (sum[1] / n) as u8;
+            out[o + 2] = (sum[2] / n) as u8;
+            out[o + 3] = (sum[3] / n) as u8;
+        }
+    }
+    out
+}
+
+/// Texture updates stay in place while a screen cast keeps delivering the same size.
+pub fn screen_cast_texture_rebuilds(sizes: &[[usize; 2]]) -> usize {
+    let mut current = None;
+    let mut rebuilds = 0;
+    for size in sizes {
+        if texture_action(current, *size) == TextureAction::Rebuild {
+            rebuilds += 1;
+            current = Some(*size);
+        }
+    }
+    rebuilds
 }
 
 /// Keep the newest picture that does not move backward in presentation time.
@@ -138,10 +242,45 @@ mod tests {
     fn idle_viewer_does_not_busy_repaint() {
         assert_eq!(viewer_repaint_delay(false, false), Duration::from_millis(100));
         assert_eq!(viewer_repaint_delay(false, true), Duration::from_millis(16));
-        assert_eq!(viewer_repaint_delay(true, true), Duration::ZERO);
+        assert_eq!(viewer_repaint_delay(true, true), Duration::from_millis(16));
         // Thirty idle frames must stay on the slow poll, not collapse to zero.
         let delays: Vec<_> = (0..30).map(|_| viewer_repaint_delay(false, false)).collect();
         assert!(delays.iter().all(|d| *d == Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn screen_cast_burst_does_not_chain_zero_delay_repaints() {
+        // A screen cast can hand the UI a new picture on every frame. Sixty of
+        // those must stay on the 16 ms pace, not collapse to an immediate redraw.
+        let delays: Vec<_> = (0..60).map(|_| viewer_repaint_delay(true, true)).collect();
+        assert!(delays.iter().all(|d| *d == Duration::from_millis(16)));
+        assert!(delays.iter().all(|d| !d.is_zero()));
+    }
+
+    #[test]
+    fn stable_screen_cast_size_does_not_rebuild_the_texture() {
+        let raw = vec![7u8; 1920 * 1082 * 4];
+        let mut sizes = Vec::new();
+        for _ in 0..90 {
+            let prepared = prepare_rgba(1920, 1082, &raw).unwrap();
+            assert_eq!((prepared.width, prepared.height), (1920, 1082));
+            assert!(prepared.data.is_none());
+            sizes.push([prepared.width as usize, prepared.height as usize]);
+        }
+        assert_eq!(screen_cast_texture_rebuilds(&sizes), 1);
+    }
+
+    #[test]
+    fn odd_or_oversized_screen_frames_become_a_stable_even_picture() {
+        let raw = vec![3u8; 1081 * 2401 * 4];
+        let first = prepare_rgba(1081, 2401, &raw).unwrap();
+        assert_eq!(first.width % 2, 0);
+        assert_eq!(first.height % 2, 0);
+        assert!(first.width.max(first.height) <= MAX_PRESENT_SIDE);
+        let again = prepare_rgba(1081, 2401, &raw).unwrap();
+        assert_eq!((first.width, first.height), (again.width, again.height));
+        let sizes = vec![[first.width as usize, first.height as usize]; 30];
+        assert_eq!(screen_cast_texture_rebuilds(&sizes), 1);
     }
 
     #[test]
