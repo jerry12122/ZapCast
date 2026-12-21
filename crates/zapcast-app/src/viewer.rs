@@ -302,6 +302,7 @@ impl Inner {
             busy_by,
             pin_required: cfg.pin_mode != PinMode::Off,
             airplay: cfg.uxplay.is_some(),
+            display: Some(zapcast_core::vdd::format_disp_txt(zapcast_media::vdd::local_display_mode())),
         }
     }
 

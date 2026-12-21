@@ -29,6 +29,8 @@ pub mod d3d11;
 pub mod dxgi;
 pub mod encoder;
 pub mod gpu_path;
+/// Virtual Display Driver detection and extend-mode monitor lifetime (Windows).
+pub mod vdd;
 mod loopback;
 #[cfg(windows)]
 mod process_loopback;
