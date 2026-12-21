@@ -37,6 +37,8 @@ pub struct Settings {
     pub allow_hardware_decoding: bool,
     pub airplay_enabled: bool,
     pub uxplay_path: Option<PathBuf>,
+    /// Viewer: receive Miracast / Wi-Fi Display (Windows). Default off.
+    pub miracast_enabled: bool,
     /// Viewer side: publishers that paired with our PIN.
     pub trusted_publishers: TrustStore,
     /// Publisher side: keys for viewers we paired with.
@@ -90,6 +92,7 @@ impl Default for Settings {
             allow_hardware_decoding: true,
             airplay_enabled: true,
             uxplay_path: None,
+            miracast_enabled: false,
             trusted_publishers: TrustStore::default(),
             paired_viewers: TrustStore::default(),
             screen_notice_seen: false,
@@ -175,6 +178,7 @@ mod tests {
         assert_eq!(partial.device_name, "A");
         assert!(partial.keep_awake_standby);
         assert!(!partial.confirm_required);
+        assert!(!partial.miracast_enabled);
         assert_eq!(partial.pin_mode, PinMode::Off);
         // People upgrading from a version without the checklist see it once.
         assert!(!partial.setup_seen);
@@ -215,7 +219,7 @@ mod tests {
         let s = Settings { device_name: "客廳 ZapCast".into(), mode: Mode::Viewer, confirm_required: true, screen_notice_seen: true, setup_seen: true, web_receive_enabled: true, appearance: Some("dark".into()), ..Settings::default() };
         let mut v = serde_json::to_value(&s).unwrap();
         let obj = v.as_object_mut().unwrap();
-        for k in ["keep_receiver_resident", "receiver_start_minimized", "receiver_autostart", "window", "resident_close_hint_seen", "auto_check_updates", "idle_auto_install", "update_channel", "last_update_check"] {
+        for k in ["keep_receiver_resident", "receiver_start_minimized", "receiver_autostart", "window", "resident_close_hint_seen", "auto_check_updates", "idle_auto_install", "update_channel", "last_update_check", "miracast_enabled"] {
             obj.remove(k);
         }
         let loaded: Settings = serde_json::from_value(v).unwrap();

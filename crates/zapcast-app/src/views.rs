@@ -620,6 +620,8 @@ pub enum StandbyPhase {
     Idle,
     /// A sender was accepted; the first picture is on its way.
     Starting(String),
+    /// Miracast is connected, but Windows is presenting the picture.
+    MiracastHosted(String),
     Audio { from: String, title: Option<String>, artist: Option<String> },
 }
 
@@ -634,6 +636,9 @@ pub struct Standby<'a> {
     pub airplay: (Color32, String, Option<String>),
     /// UxPlay is missing: clicking the AirPlay chip opens the install steps.
     pub airplay_fix: bool,
+    pub miracast_on: bool,
+    /// Dot colour and text of the Miracast chip; hover text for details.
+    pub miracast: (Color32, String, Option<String>),
     pub fullscreen: bool,
     /// Error from starting the receiver, if it failed.
     pub error: Option<&'a str>,
@@ -683,7 +688,11 @@ pub fn standby(ui: &mut Ui, v: Standby) -> StandbyOut {
     } else {
         match &v.phase {
             StandbyPhase::Idle => {
-                let line = if v.airplay_on {
+                let line = if v.airplay_on && v.miracast_on {
+                    tf("在其他電腦打開 ZapCast，或用 AirPlay、Miracast 選「{name}」", &[("name", &v.name)])
+                } else if v.miracast_on {
+                    tf("在其他電腦打開 ZapCast，或用 Windows「投影」選「{name}」", &[("name", &v.name)])
+                } else if v.airplay_on {
                     tf("在其他電腦打開 ZapCast，或在 iPhone、Mac 用螢幕鏡像選「{name}」", &[("name", &v.name)])
                 } else {
                     tf("在其他電腦打開 ZapCast，選「{name}」就能投影過來", &[("name", &v.name)])
@@ -703,6 +712,11 @@ pub fn standby(ui: &mut Ui, v: Standby) -> StandbyOut {
                     ui.label(egui::RichText::new(text).size(16.0 * k).color(p.text));
                 });
             }
+            StandbyPhase::MiracastHosted(from) => {
+                ui.label(egui::RichText::new(tf("{name} 正在以 Miracast 投影", &[("name", from)])).size(16.0 * k).color(p.ok));
+                ui.add_space(6.0 * k);
+                ui.add(egui::Label::new(egui::RichText::new(t("畫面由 Windows 顯示，ZapCast 負責連線與搶佔。")).size(13.5 * k).color(p.muted)).wrap());
+            }
             StandbyPhase::Audio { from, title, artist } => {
                 ui.label(egui::RichText::new(tf("{name} 正在播放", &[("name", from)])).size(15.0 * k).color(p.ok));
                 if let Some(ti) = title {
@@ -715,12 +729,17 @@ pub fn standby(ui: &mut Ui, v: Standby) -> StandbyOut {
         }
         ui.add_space(20.0 * k);
         // Status chips.
-        let chips = [(p.ok, t("ZapCast 可接收").to_string(), None), v.airplay.clone()];
+        let mut chips = vec![(p.ok, t("ZapCast 可接收").to_string(), None)];
+        chips.push(v.airplay.clone());
+        if v.miracast_on || !v.miracast.1.is_empty() {
+            chips.push(v.miracast.clone());
+        }
         let font = regular(13.5 * k);
         let widths: Vec<f32> = chips.iter().map(|(_, s, _)| ui.painter().layout_no_wrap(s.clone(), font.clone(), p.muted).size().x + 44.0 * k).collect();
-        let total = widths.iter().sum::<f32>() + 16.0 * k;
+        let gap = 16.0 * k;
+        let total = widths.iter().sum::<f32>() + gap * (chips.len().saturating_sub(1) as f32);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0 * k;
+            ui.spacing_mut().item_spacing.x = gap;
             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
             for (i, (dot, text, hover)) in chips.iter().enumerate() {
                 let mut r = theme::pill(ui, text, Some(*dot), 13.5 * k);

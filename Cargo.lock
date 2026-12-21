@@ -6373,6 +6373,7 @@ dependencies = [
  "zapcast-airplay",
  "zapcast-core",
  "zapcast-media",
+ "zapcast-miracast",
  "zapcast-net",
  "zapcast-web",
  "zip",
@@ -6417,6 +6418,15 @@ dependencies = [
  "x11rb",
  "zapcast-core",
  "zapcast-net",
+]
+
+[[package]]
+name = "zapcast-miracast"
+version = "0.2.0"
+dependencies = [
+ "crossbeam-channel",
+ "serde",
+ "windows 0.61.3",
 ]
 
 [[package]]

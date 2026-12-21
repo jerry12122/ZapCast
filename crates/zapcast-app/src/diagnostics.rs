@@ -22,6 +22,7 @@ pub(crate) struct Report {
     selected_encoder: Option<String>,
     skipped_encoders: Vec<(String, String)>,
     settings: serde_json::Value,
+    miracast: zapcast_miracast::Probe,
 }
 
 #[derive(Debug, Serialize)]
@@ -218,6 +219,7 @@ pub(crate) fn build_report(
         selected_encoder,
         skipped_encoders,
         settings: sanitized_settings(settings),
+        miracast: zapcast_miracast::probe(),
     }
 }
 

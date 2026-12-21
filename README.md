@@ -80,6 +80,7 @@ ZapCast 是一個用 Rust 寫的桌面程式，同一個程式可以「投影」
 - **硬體編碼優先**：Windows 依序試 NVIDIA NVENC、AMD AMF、Windows Media Foundation。接收端能解 H.265 時優先用 H.265。
 - **跟著網路調畫質**：自家 UDP 協定，依丟包調整碼率，碼率降到最低還在丟包就降解析度；丟包時重新要關鍵幀。
 - **AirPlay**：接收端可以同時收 iPhone、iPad、Mac 的螢幕鏡像（透過另外安裝的 UxPlay）。
+- **Miracast**（Windows，預設關）：接收端可用系統 Miracast 收 Windows 筆電或 Android 手機的投影，走同一套搶佔規則。
 - **深色模式**：可以跟著系統切換，也可以固定淺色或深色。
 
 ## 📦 下載
@@ -200,7 +201,8 @@ Android / Android TV 應用在 [`apps/android/`](apps/android/)，是獨立的 G
 - [x] 分享到瀏覽器、從瀏覽器投螢幕和手機鏡頭
 - [ ] Windows、macOS、Linux 實機測試
 - [ ] Linux AppImage、打包 FFmpeg 的 macOS .app
-- [ ] 自動更新、延伸桌面、Miracast 接收（規劃中）
+- [x] Miracast 接收（Windows `MiracastReceiver`，實機待測）
+- [ ] 自動更新、延伸桌面
 - [x] Android 手機投影端與 Android TV / Google TV 接收端（`apps/android/`）
 
 ## 🙏 致謝

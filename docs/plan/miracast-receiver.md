@@ -2,7 +2,7 @@
 
 > 2026-12-18。狀態從 SPEC §5.3「第二期評估」改為「預計支援」。本文件只是規劃，標「待驗證」的地方要先做小實驗確認。
 >
-> 狀態（0.2.0，2026-12-20）：仍未實作。沒有 `zapcast-miracast` crate，設定裡也還沒有「接收 Miracast」。Windows 上仍請用系統內建「投影到此電腦」頂替。
+> 狀態（2026-12-21）：已實作 `zapcast-miracast`。Windows 走做法 A（`Windows.Media.Miracast.MiracastReceiver`）；Linux / macOS 可編譯並跑單元測試，啟動時回報不支援。設定「接收」分頁有「接收 Miracast」（預設關）。畫面若無法從 MediaSource 讀進 ZapCast，待機畫面會寫「畫面由 Windows 顯示」。Windows 實機與多張網卡仍待測。PIN 由 Windows 產生，不能沿用 ZapCast 的 4 位數 PIN。
 
 ## 1. 目標
 讓 Windows 筆電、Android 手機等用系統內建的 Miracast（Windows「投影 / 連線」）直接投到 ZapCast 接收端，不必裝任何東西。和自家協議、AirPlay 一樣交給 Session Manager 管理，遵守同一套搶佔規則。

@@ -16,6 +16,7 @@
 - PIN：關閉 / 固定 / 每次隨機；配對過的電腦免再輸入，信任清單可撤銷。PIN 也會傳給 AirPlay。
 - 音訊跟著畫面走（±0.5% 速率微調，差太多直接重對）、時鐘同步、延遲與碼率統計。
 - AirPlay：接收端啟動 UxPlay 子程序（預設帶 `-vsync no`，畫面不等音訊），進同一個搶佔邏輯；iPhone 純音樂時待機畫面顯示曲名。
+- Miracast（Windows，預設關）：接收端用系統 `MiracastReceiver` 聽 Wi-Fi Display 連線，進同一個搶佔邏輯。網卡要支援 Wi-Fi Direct。PIN 由 Windows 產生。
 - **分享到瀏覽器**：投影端可開 WebRTC 觀看頁（預設埠 47810），同一區網最多 4 個瀏覽器；有人在看才擷取與編碼。接收端可選擇允許手機／瀏覽器投過來（WHIP，投屏與鏡頭走自簽 HTTPS）。細節見 `plan/web-receiver.md`。
 - 網卡自動選擇（有線優先，略過 VPN 和虛擬網卡）、網路變更自動重新綁定、待機時螢幕不睡。接收端可常駐、單一執行個體、還原視窗位置。
 - 設定 → 一般 →「匯出診斷資訊」會打包記錄、版本、網卡與編碼器，並拿掉 PIN、配對金鑰與網頁代碼。
@@ -38,7 +39,7 @@
 - 投影來源卡片目前是示意圖，還沒有即時縮圖。
 - Wayland 會盡量用上次的 portal restore token；權杖失效時仍會跳出系統分享對話框。X11 視窗優先走 Composite pixmap。
 - 尚未簽章，Windows 可能會跳 SmartScreen 警告。
-- Windows 投影頁可選「延伸到這台（第二螢幕）」：需自行安裝 Virtual Display Driver（MIT，安裝要 UAC）。結束投影或程式退出後應移除 ZapCast 建立的虛擬螢幕。Miracast、Android / Android TV 都在之後的階段。macOS／Linux 原生投影已能建置，實機延遲與權限流程待測。
+- Windows 投影頁可選「延伸到這台（第二螢幕）」：需自行安裝 Virtual Display Driver（MIT，安裝要 UAC）。結束投影或程式退出後應移除 ZapCast 建立的虛擬螢幕。Miracast 接收已接上 Windows `MiracastReceiver`，實機與網卡相容性待測；畫面若讀不進 ZapCast 視窗，會改由 Windows 顯示。Android / Android TV 桌面互通已另做。macOS／Linux 原生投影已能建置，實機延遲與權限流程待測。
 
 ## 測試時請留意
 
