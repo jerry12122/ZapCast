@@ -116,6 +116,28 @@ pub struct ViewerShared {
     pub udp_blocked: bool,
 }
 
+/// Store the newest picture after cropping odd edges and capping a huge screen frame.
+/// The UI uploads whatever size lands here, so a stable screen cast keeps one texture.
+fn publish_picture(shared: &Mutex<ViewerShared>, mut picture: VideoFrame, latency_ms: Option<f32>) {
+    let Some(prepared) = crate::present::prepare_rgba(picture.width, picture.height, &picture.data) else {
+        return;
+    };
+    if let Some(data) = prepared.data {
+        picture.width = prepared.width;
+        picture.height = prepared.height;
+        picture.stride = prepared.width as usize * 4;
+        picture.data = data;
+    }
+    let mut s = shared.lock().unwrap();
+    s.stats.width = picture.width;
+    s.stats.height = picture.height;
+    if let Some(lat) = latency_ms {
+        s.stats.latency_ms = Some(lat);
+    }
+    s.frame = Some(picture);
+    s.frame_seq += 1;
+}
+
 enum ConnCmd {
     Present,
     Reject(String),
@@ -1077,11 +1099,7 @@ impl Inner {
                                     pl.video_shown(p.pts_us);
                                 }
                                 frames += 1;
-                                let mut s = self.shared.lock().unwrap();
-                                s.stats.width = p.width;
-                                s.stats.height = p.height;
-                                s.frame = Some(p);
-                                s.frame_seq += 1;
+                                publish_picture(&self.shared, p, None);
                             }
                         }
                         Err(e) => {
@@ -1371,12 +1389,7 @@ fn spawn_media_threads(
                                     pl.video_shown(p.pts_us);
                                 }
                                 decoded.fetch_add(1, Ordering::Relaxed);
-                                let mut s = shared.lock().unwrap();
-                                s.stats.width = p.width;
-                                s.stats.height = p.height;
-                                s.stats.latency_ms = lat;
-                                s.frame = Some(p);
-                                s.frame_seq += 1;
+                                publish_picture(&shared, p, lat);
                             }
                         }
                         Err(e) => {

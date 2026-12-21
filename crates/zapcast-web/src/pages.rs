@@ -57,4 +57,14 @@ mod tests {
         assert!(SEND_HTML.contains("42001f"));
         assert!(SEND_HTML.contains("packetization-mode=1"));
     }
+
+    #[test]
+    fn screen_capture_is_capped_and_even_sized() {
+        assert!(SEND_HTML.contains("frameRate: { ideal: 30, max: 30 }"));
+        assert!(SEND_HTML.contains("width: { max: 1920 }"));
+        assert!(SEND_HTML.contains("st.width & ~1"));
+        assert!(SEND_HTML.contains("st.height & ~1"));
+        // Camera keeps its own quality presets; the screen cap must not replace them.
+        assert!(SEND_HTML.contains("q720: { width: 1280, height: 720, fps: 30, kbps: 3000 }"));
+    }
 }
