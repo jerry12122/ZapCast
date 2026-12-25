@@ -100,21 +100,31 @@ pub fn share_window(ctx: &egui::Context, share: &WebShare) -> bool {
     stop || !open
 }
 
+fn standby_panel_scale(rect: Rect) -> f32 {
+    // A TV in full screen is read, and its QR code scanned, from further away.
+    (rect.height() / 690.0).clamp(1.0, 2.0)
+}
+
+pub fn standby_panel_height(rect: Rect) -> f32 {
+    170.0 * standby_panel_scale(rect)
+}
+
 /// The Viewer standby panel in the bottom-left corner: how to cast from a phone
 /// or a browser.
 pub fn standby_panel(ui: &mut egui::Ui, rect: Rect, info: &WebReceiveInfo) {
     let Some(url) = info.urls.first() else { return };
     let p = pal(ui.ctx());
-    let area = Rect::from_min_size(rect.left_bottom() + Vec2::new(24.0, -170.0), Vec2::new(420.0_f32.min(rect.width() - 48.0), 150.0));
+    let k = standby_panel_scale(rect);
+    let area = Rect::from_min_size(rect.left_bottom() + Vec2::new(24.0, -170.0 * k), Vec2::new((420.0 * k).min(rect.width() - 48.0), 150.0 * k));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Min)));
     let ui = &mut child;
-    qr(ui, url, 120.0);
+    qr(ui, url, 120.0 * k);
     ui.add_space(12.0);
     ui.vertical(|ui| {
-        ui.label(egui::RichText::new(t("用手機或瀏覽器投過來")).font(bold(15.0)).color(p.text));
-        ui.label(egui::RichText::new(t("掃 QR 碼，可以投螢幕或手機鏡頭。")).size(13.0).color(p.muted));
+        ui.label(egui::RichText::new(t("用手機或瀏覽器投過來")).font(bold(15.0 * k)).color(p.text));
+        ui.label(egui::RichText::new(t("掃 QR 碼，可以投螢幕或手機鏡頭。")).size(13.0 * k).color(p.muted));
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(url).monospace().size(12.0).color(p.faint));
-        ui.label(egui::RichText::new(tf("代碼 {code}", &[("code", &info.code)])).font(bold(15.0)).color(p.accent));
+        ui.label(egui::RichText::new(url).monospace().size(12.0 * k).color(p.faint));
+        ui.label(egui::RichText::new(tf("代碼 {code}", &[("code", &info.code)])).font(bold(15.0 * k)).color(p.accent));
     });
 }

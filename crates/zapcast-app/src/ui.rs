@@ -434,7 +434,11 @@ impl ZapApp {
         let keep = self.sources.get(self.selected_source).map(|s| s.kind.clone());
         self.sources = list_sources();
         self.sources_at = Instant::now();
-        self.selected_source = keep.and_then(|k| self.sources.iter().position(|s| s.kind == k)).unwrap_or(0);
+        if let Some(k) = keep {
+            // The chosen window closed: select nothing. Falling back to the first source
+            // would put the whole desktop on the TV with the next click.
+            self.selected_source = self.sources.iter().position(|s| s.kind == k).unwrap_or(usize::MAX);
+        }
     }
 
     fn cast_phase(&self) -> Option<CastPhase> {
@@ -453,8 +457,16 @@ impl ZapApp {
         if self.viewers_at.elapsed() > Duration::from_secs(1) {
             self.viewers_at = Instant::now();
             if let Some(b) = &self.browser {
+                // Follow the device, not its place in the list: a TV that turns up later
+                // must not become the target.
+                let keep = self.selected_viewer.and_then(|i| self.viewers.get(i)).map(|v| v.advert.device_id.clone());
                 self.viewers = b.snapshot();
-                self.viewers.sort_by(|a, b| a.advert.name.cmp(&b.advert.name));
+                self.selected_viewer = self.viewers.iter().position(|v| Some(&v.advert.device_id) == keep.as_ref());
+                if let (None, [only]) = (self.selected_viewer, &self.viewers[..]) {
+                    if only.proto_major == zapcast_core::proto::PROTO_MAJOR {
+                        self.selected_viewer = Some(0);
+                    }
+                }
             }
         }
         self.poll_vdd();
@@ -526,7 +538,8 @@ impl ZapApp {
             .sources
             .iter()
             .map(|s| SourceCard {
-                label: s.label.clone(),
+                // The card already says it is a window; the title needs the room.
+                label: s.label.strip_prefix("視窗：").unwrap_or(&s.label).to_string(),
                 sub: match s.kind {
                     SourceKind::Monitor { .. } => tf("整個螢幕 · {hz} Hz", &[("hz", &s.refresh_hz)]),
                     SourceKind::Window { .. } => t("單一視窗").to_string(),
@@ -544,6 +557,7 @@ impl ZapApp {
         let cta = match &target {
             Some((_, name, _)) if extend && !self.vdd_creating => (tf("延伸到 {name}", &[("name", name)]), true),
             Some(_) if extend && self.vdd_creating => (t("正在建立第二螢幕…").to_string(), false),
+            Some(_) if self.selected_source == usize::MAX => (t("先選要投影的畫面").to_string(), false),
             Some((_, name, _)) if !self.sources.is_empty() => (tf("投影到 {name}", &[("name", name)]), true),
             Some(_) => (t("沒有可以投影的畫面").to_string(), false),
             None if peer_newer_name.is_some() && !self.sources.is_empty() => {
@@ -660,10 +674,12 @@ impl ZapApp {
             }
             PubState::Ended(reason) => {
                 let viewer = c.viewer_name.clone();
-                self.ended = Some(match preempted {
-                    Some(by) => Ended { warn: true, text: tf("「{by}」投影到 {viewer} 了，你的投影已結束", &[("by", &by), ("viewer", &viewer)]) },
-                    None => Ended { warn: false, text: tf("投影結束：{reason}", &[("reason", &reason)]) },
-                });
+                self.ended = match preempted {
+                    Some(by) => Some(Ended { warn: true, text: tf("「{by}」投影到 {viewer} 了，你的投影已結束", &[("by", &by), ("viewer", &viewer)]) }),
+                    // The user pressed stop and needs no notice about it.
+                    None if reason == t("已停止") => None,
+                    None => Some(Ended { warn: false, text: tf("投影結束：{reason}", &[("reason", &reason)]) }),
+                };
                 self.cast = None;
                 self.cast_started = None;
             }
@@ -898,6 +914,7 @@ impl ZapApp {
                         miracast_on: false,
                         miracast: (p.faint, String::new(), None),
                         fullscreen: self.fullscreen,
+                        reserve_bottom: 0.0,
                         error: if starting { None } else { self.viewer_err.as_deref() },
                     },
                 );
@@ -976,6 +993,7 @@ impl ZapApp {
         let miracast_status = g.miracast_status.clone();
         let miracast_hosted = g.miracast_hosted;
         let meta = g.airplay_meta.clone();
+        let airplay_external = g.airplay_external && g.active.as_ref().is_some_and(|a| a.protocol == zapcast_core::session::Protocol::AirPlay);
         let active_name = g.active.as_ref().map(|a| a.name.clone()).unwrap_or_default();
         let ips: Vec<String> = g.listen.iter().map(|a| a.ip().to_string()).collect();
         let web = g.web.clone();
@@ -1056,6 +1074,7 @@ impl ZapApp {
                     DisplayState::Idle => StandbyPhase::Idle,
                     DisplayState::AudioPlaying => StandbyPhase::Audio { from: active_name.clone(), title: meta.0.clone(), artist: meta.1.clone() },
                     DisplayState::Casting if miracast_hosted => StandbyPhase::MiracastHosted(active_name.clone()),
+                    DisplayState::Casting if airplay_external => StandbyPhase::AirPlayHosted(active_name.clone()),
                     DisplayState::Casting => StandbyPhase::Starting(active_name.clone()),
                 };
                 standby_out = views::standby(
@@ -1072,6 +1091,8 @@ impl ZapApp {
                         miracast_on: self.settings.miracast_enabled,
                         miracast: miracast.clone(),
                         fullscreen: self.fullscreen,
+                        // Kept while a cast starts too, so the text does not jump.
+                        reserve_bottom: if web.is_some() { crate::web_ui::standby_panel_height(rect) } else { 0.0 },
                         error: None,
                     },
                 );

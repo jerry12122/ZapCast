@@ -193,6 +193,10 @@ fn open_one_with_hw(
         // One-frame VBV (§4.2).
         (*p).rc_buffer_size = (cfg.bitrate_kbps as i64 * 1000 / cfg.fps.max(1) as i64) as i32;
         (*p).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+        // What swscale and the D3D11 Video Processor produce here. Unsaid, a phone or
+        // browser guesses BT.709 for HD and shows shifted colours.
+        (*p).colorspace = ff::ffi::AVColorSpace::AVCOL_SPC_SMPTE170M;
+        (*p).color_range = ff::ffi::AVColorRange::AVCOL_RANGE_MPEG;
         if let Some((device_ref, frames_ref)) = hw {
             (*p).hw_device_ctx = ff::ffi::av_buffer_ref(device_ref);
             (*p).hw_frames_ctx = ff::ffi::av_buffer_ref(frames_ref);
@@ -528,6 +532,10 @@ impl VideoEncoder {
             data: vec![0; cfg.src_width as usize * cfg.src_height as usize * 4],
             pts_us: 0,
         };
+        #[cfg(windows)]
+        me.probe_first_frame(&blank)
+            .map_err(|e| format!("first frame failed: {e}"))?;
+        #[cfg(not(windows))]
         me.encode(&blank)
             .map_err(|e| format!("first frame failed: {e}"))?;
         // Restart cleanly so the probe frame never reaches the viewer.
@@ -546,6 +554,45 @@ impl VideoEncoder {
         #[cfg(not(windows))]
         let pipeline = None;
         Self::open_candidate_with_gpu(self.candidate, cfg, self.browser, pipeline)
+    }
+
+    /// Probe with the kind of frame the encoder was opened for. NVENC reads
+    /// `hw_frames_ctx` from every frame once it is open for D3D11, so a CPU frame
+    /// here crashes the process instead of returning an error.
+    #[cfg(windows)]
+    fn probe_first_frame(&mut self, blank: &VideoFrame) -> anyhow::Result<()> {
+        let Some(pipeline) = self.gpu_pipeline() else {
+            return self.encode(blank).map(|_| ());
+        };
+        let frame = crate::d3d11::gpu_frame_from_cpu(&pipeline, blank)?;
+        let Err(e) = self.encode_gpu_frame(frame.clone()) else {
+            return Ok(());
+        };
+        if self.gpu.as_ref().is_none_or(|g| g.hw.is_none()) {
+            return Err(e);
+        }
+        log::info!(
+            "encoder: {} failed on D3D11 frames ({e}); using GPU NV12 readback",
+            self.candidate.ffmpeg_name
+        );
+        self.use_nv12_readback()?;
+        self.encode_gpu_frame(frame).map(|_| ())
+    }
+
+    /// Stop submitting D3D11 frames and reopen the encoder for NV12 read back from the GPU.
+    #[cfg(windows)]
+    fn use_nv12_readback(&mut self) -> anyhow::Result<()> {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.hw = None;
+        }
+        self.gpu_status = GpuPathStatus::Active {
+            detail: "GPU NV12 readback".into(),
+        };
+        self.pix = Pixel::NV12;
+        let (enc, _) =
+            open_one(&self.candidate, &self.cfg, self.browser).map_err(anyhow::Error::msg)?;
+        self.enc = enc;
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -780,16 +827,7 @@ impl VideoEncoder {
                     log::warn!(
                         "encoder: D3D11 submit failed ({e}); switching to GPU NV12 readback"
                     );
-                    if let Some(gpu) = self.gpu.as_mut() {
-                        gpu.hw = None;
-                    }
-                    self.gpu_status = GpuPathStatus::Active {
-                        detail: "GPU NV12 readback".into(),
-                    };
-                    self.pix = Pixel::NV12;
-                    let (enc, _) = open_one(&self.candidate, &self.cfg, self.browser)
-                        .map_err(anyhow::Error::msg)?;
-                    self.enc = enc;
+                    self.use_nv12_readback()?;
                     self.force_key = force_key;
                 }
             }

@@ -81,7 +81,7 @@ const REORDER_HOLD: usize = 2;
 /// Video decoder with optional D3D11VA acceleration and software fallback.
 pub struct VideoDecoder {
     inner: DecoderInner,
-    scaler: Option<(scaling::Context, u32, u32, Pixel)>,
+    scaler: Option<Scaler>,
     rgba: ff::frame::Video,
     /// CPU frame that receives a transferred hardware surface (Windows only).
     #[cfg(windows)]
@@ -92,6 +92,9 @@ pub struct VideoDecoder {
     pub hw_skip_reason: Option<String>,
     /// Set after a mid-stream hardware failure; the viewer should request a keyframe.
     need_keyframe: bool,
+    /// Decode, but do not hand the picture out. Set while newer packets already wait:
+    /// copying and converting a picture nobody will see is what keeps a viewer behind.
+    pub skip_output: bool,
     allow_reorder: bool,
     reorder: Vec<VideoFrame>,
     /// Holds SPS/PPS (and VPS) and refuses to start until a complete keyframe arrives.
@@ -255,6 +258,7 @@ impl VideoDecoder {
             hw_skip_reason: None,
             need_keyframe: false,
             allow_reorder,
+            skip_output: false,
             reorder: Vec::new(),
             gate: DecodeGate::new(),
         })
@@ -327,6 +331,7 @@ impl VideoDecoder {
             hw_skip_reason: None,
             need_keyframe: false,
             allow_reorder,
+            skip_output: false,
             reorder: Vec::new(),
             gate: DecodeGate::new(),
         })
@@ -445,7 +450,10 @@ impl VideoDecoder {
             DecoderInner::Software(sw) => {
                 sw.dec.send_packet(&pkt)?;
                 while sw.dec.receive_frame(&mut sw.frame).is_ok() {
-                    cpu_frames.push(clone_cpu_frame(&sw.frame));
+                    if self.skip_output {
+                        continue;
+                    }
+                    cpu_frames.push(std::mem::replace(&mut sw.frame, ff::frame::Video::empty()));
                 }
             }
             #[cfg(windows)]
@@ -481,6 +489,9 @@ impl VideoDecoder {
                 if hw.dec.receive_frame(&mut hw.frame).is_err() {
                     break;
                 }
+                if self.skip_output {
+                    continue;
+                }
                 let fmt = hw.frame.format();
                 if fmt == Pixel::D3D11 || fmt == Pixel::D3D11VA_VLD {
                     // Drop any previous transfer so FFmpeg reallocates for this size/format.
@@ -495,10 +506,11 @@ impl VideoDecoder {
                     if ret < 0 {
                         anyhow::bail!("av_hwframe_transfer_data failed (error {ret})");
                     }
-                    self.sw_frame.set_pts(hw.frame.pts());
-                    clone_cpu_frame(&self.sw_frame)
+                    // Timestamp, and the colour matrix and range that conversion needs.
+                    unsafe { ff::ffi::av_frame_copy_props(self.sw_frame.as_mut_ptr(), hw.frame.as_ptr()) };
+                    std::mem::replace(&mut self.sw_frame, ff::frame::Video::empty())
                 } else {
-                    clone_cpu_frame(&hw.frame)
+                    std::mem::replace(&mut hw.frame, ff::frame::Video::empty())
                 }
             };
             cpu_frames.push(transferred);
@@ -511,15 +523,14 @@ impl VideoDecoder {
         frame: &ff::frame::Video,
         pts_us: u64,
     ) -> anyhow::Result<VideoFrame> {
-        let (w, h, fmt) = (frame.width(), frame.height(), frame.format());
+        let (w, h) = (frame.width(), frame.height());
         anyhow::ensure!(w > 0 && h > 0, "decoded frame has no size");
-        if self.scaler.as_ref().map(|s| (s.1, s.2, s.3)) != Some((w, h, fmt)) {
-            let sc =
-                scaling::Context::get(fmt, w, h, Pixel::RGBA, w, h, scaling::Flags::FAST_BILINEAR)?;
-            self.scaler = Some((sc, w, h, fmt));
+        let key = ScalerKey::of(frame);
+        if self.scaler.as_ref().map(|s| &s.key) != Some(&key) {
+            self.scaler = Some(Scaler::new(key)?);
             self.rgba = ff::frame::Video::new(Pixel::RGBA, w, h);
         }
-        self.scaler.as_mut().unwrap().0.run(frame, &mut self.rgba)?;
+        self.scaler.as_mut().unwrap().run(frame, &mut self.rgba)?;
         let stride = self.rgba.stride(0);
         let row = w as usize * 4;
         let src = self.rgba.data(0);
@@ -537,47 +548,78 @@ impl VideoDecoder {
     }
 }
 
-/// Copy a CPU frame so the decoder can reuse its receive buffer.
-fn clone_cpu_frame(src: &ff::frame::Video) -> ff::frame::Video {
-    let mut dst = ff::frame::Video::new(src.format(), src.width(), src.height());
-    dst.set_pts(src.pts());
-    let planes = src.planes();
-    for i in 0..planes {
-        let src_stride = src.stride(i);
-        let dst_stride = dst.stride(i);
-        let height = plane_height(src, i);
-        let src_data = src.data(i);
-        let dst_data = dst.data_mut(i);
-        let row = src_stride.min(dst_stride);
-        for y in 0..height {
-            let src_off = y * src_stride;
-            let dst_off = y * dst_stride;
-            if src_off + row <= src_data.len() && dst_off + row <= dst_data.len() {
-                dst_data[dst_off..dst_off + row].copy_from_slice(&src_data[src_off..src_off + row]);
-            }
-        }
-    }
-    dst
+#[derive(PartialEq)]
+struct ScalerKey {
+    width: u32,
+    height: u32,
+    format: ff::ffi::AVPixelFormat,
+    /// `AVColorSpace` as a number; swscale's coefficient table uses the same values.
+    matrix: i32,
+    full_range: bool,
 }
 
-fn plane_height(frame: &ff::frame::Video, plane: usize) -> usize {
-    let h = frame.height() as usize;
-    match frame.format() {
-        Pixel::NV12 | Pixel::NV21 | Pixel::P010LE | Pixel::P010BE => {
-            if plane == 0 {
-                h
-            } else {
-                h.div_ceil(2)
-            }
+impl ScalerKey {
+    fn of(f: &ff::frame::Video) -> Self {
+        let p = unsafe { &*f.as_ptr() };
+        ScalerKey {
+            width: f.width(),
+            height: f.height(),
+            format: f.format().into(),
+            matrix: p.colorspace as i32,
+            full_range: p.color_range == ff::ffi::AVColorRange::AVCOL_RANGE_JPEG,
         }
-        Pixel::YUV420P | Pixel::YUVJ420P | Pixel::YUV420P10LE | Pixel::YUV420P10BE => {
-            if plane == 0 {
-                h
-            } else {
-                h.div_ceil(2)
+    }
+}
+
+/// YUV to RGBA. `ffmpeg_next::software::scaling` always converts as BT.601 limited
+/// range on one thread; phones and browsers send BT.709, and a 1440p picture needs
+/// more than one thread to keep up with 60 fps.
+struct Scaler {
+    ctx: *mut ff::ffi::SwsContext,
+    key: ScalerKey,
+}
+
+unsafe impl Send for Scaler {}
+
+impl Scaler {
+    fn new(key: ScalerKey) -> anyhow::Result<Self> {
+        use ff::ffi::*;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        unsafe {
+            let ctx = sws_alloc_context();
+            anyhow::ensure!(!ctx.is_null(), "sws_alloc_context failed");
+            let s = Scaler { ctx, key };
+            for (name, value) in [
+                (c"srcw", s.key.width as i64),
+                (c"srch", s.key.height as i64),
+                (c"src_format", s.key.format as i64),
+                (c"dstw", s.key.width as i64),
+                (c"dsth", s.key.height as i64),
+                (c"dst_format", AVPixelFormat::AV_PIX_FMT_RGBA as i64),
+                (c"sws_flags", scaling::Flags::FAST_BILINEAR.bits() as i64),
+                (c"threads", threads as i64),
+            ] {
+                let ret = av_opt_set_int(ctx.cast(), name.as_ptr(), value, 0);
+                anyhow::ensure!(ret >= 0, "swscale option {name:?} failed (error {ret})");
             }
+            let ret = sws_init_context(ctx, std::ptr::null_mut(), std::ptr::null_mut());
+            anyhow::ensure!(ret >= 0, "sws_init_context failed (error {ret})");
+            let table = sws_getCoefficients(s.key.matrix);
+            sws_setColorspaceDetails(ctx, table, s.key.full_range as i32, table, 1, 0, 1 << 16, 1 << 16);
+            Ok(s)
         }
-        _ => h,
+    }
+
+    fn run(&mut self, src: &ff::frame::Video, dst: &mut ff::frame::Video) -> anyhow::Result<()> {
+        let ret = unsafe { ff::ffi::sws_scale_frame(self.ctx, dst.as_mut_ptr(), src.as_ptr()) };
+        anyhow::ensure!(ret >= 0, "sws_scale_frame failed (error {ret})");
+        Ok(())
+    }
+}
+
+impl Drop for Scaler {
+    fn drop(&mut self) {
+        unsafe { ff::ffi::sws_freeContext(self.ctx) };
     }
 }
 

@@ -248,7 +248,10 @@ pub fn picker(ui: &mut Ui, v: Picker) -> PickerOut {
         ui.add_space(12.0);
     }
     let gap = 16.0;
-    let card_h = (ui.available_height() - 44.0 - 20.0).max(240.0);
+    // The button under the cards must stay inside the window, whatever its size.
+    let y = ui.spacing().item_spacing.y;
+    let footer = 20.0 + 44.0 + 26.0 + 3.0 * y + if v.extend_available { 42.0 + 2.0 * y } else { 0.0 };
+    let card_h = (ui.available_height() - footer).max(200.0);
     let col_w = ((ui.available_width() - gap) / 2.0).max(200.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -622,6 +625,8 @@ pub enum StandbyPhase {
     Starting(String),
     /// Miracast is connected, but Windows is presenting the picture.
     MiracastHosted(String),
+    /// AirPlay is connected, but UxPlay shows the picture in its own window.
+    AirPlayHosted(String),
     Audio { from: String, title: Option<String>, artist: Option<String> },
 }
 
@@ -640,6 +645,8 @@ pub struct Standby<'a> {
     /// Dot colour and text of the Miracast chip; hover text for details.
     pub miracast: (Color32, String, Option<String>),
     pub fullscreen: bool,
+    /// Height at the bottom that belongs to the browser cast panel.
+    pub reserve_bottom: f32,
     /// Error from starting the receiver, if it failed.
     pub error: Option<&'a str>,
 }
@@ -658,15 +665,19 @@ pub fn standby(ui: &mut Ui, v: Standby) -> StandbyOut {
     let mut out = StandbyOut::default();
     let rect = ui.max_rect();
     // Scale up on big screens (a TV in full screen).
-    let k = (rect.height() / 552.0).clamp(1.0, 2.2);
+    let body_h = rect.height() - v.reserve_bottom;
+    let k = (body_h / 552.0).clamp(1.0, 2.2);
     let mut col = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(24.0)).layout(egui::Layout::top_down(egui::Align::Center)));
     let ui = &mut col;
     let content_h = (if v.pin.is_some() { 420.0 } else { 330.0 }) * k;
-    ui.add_space(((rect.height() - content_h) / 2.0 - 24.0).max(8.0));
-    // Logo on a soft plate.
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(56.0 * k), Sense::hover());
-    ui.painter().image(v.logo.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-    ui.add_space(16.0 * k);
+    // In a small window the text matters more than the logo.
+    let logo = body_h >= content_h;
+    ui.add_space(((body_h - content_h) / 2.0 - 24.0).max(0.0));
+    if logo {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(56.0 * k), Sense::hover());
+        ui.painter().image(v.logo.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        ui.add_space(16.0 * k);
+    }
     ui.label(egui::RichText::new(v.name).font(bold(40.0 * k)).color(p.text));
     ui.add_space(2.0 * k);
     if !v.ips.is_empty() {
@@ -716,6 +727,11 @@ pub fn standby(ui: &mut Ui, v: Standby) -> StandbyOut {
                 ui.label(egui::RichText::new(tf("{name} 正在以 Miracast 投影", &[("name", from)])).size(16.0 * k).color(p.ok));
                 ui.add_space(6.0 * k);
                 ui.add(egui::Label::new(egui::RichText::new(t("畫面由 Windows 顯示，ZapCast 負責連線與搶佔。")).size(13.5 * k).color(p.muted)).wrap());
+            }
+            StandbyPhase::AirPlayHosted(from) => {
+                ui.label(egui::RichText::new(tf("{name} 正在以 AirPlay 投影", &[("name", from)])).size(16.0 * k).color(p.ok));
+                ui.add_space(6.0 * k);
+                ui.add(egui::Label::new(egui::RichText::new(t("畫面顯示在 UxPlay 的視窗裡。")).size(13.5 * k).color(p.muted)).wrap());
             }
             StandbyPhase::Audio { from, title, artist } => {
                 ui.label(egui::RichText::new(tf("{name} 正在播放", &[("name", from)])).size(15.0 * k).color(p.ok));
@@ -831,7 +847,7 @@ pub fn playing_overlay(ui: &mut Ui, rect: Rect, v: Playing) -> PlayingOut {
     ui.painter().circle_filled(Pos2::new(pill.left() + 18.0, pill.center().y), 4.5, p.ok);
     ui.painter().galley(Pos2::new(pill.left() + 31.0, pill.center().y - g.size().y / 2.0), g, p.text);
     // Control bar, bottom centre.
-    let bar = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 52.0), Vec2::new(220.0, 52.0));
+    let bar = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 52.0), Vec2::new(220.0, 60.0));
     ui.painter().rect(bar, CornerRadius::same(14), card, Stroke::new(1.0_f32, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(10.0, 8.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 10.0;

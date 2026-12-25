@@ -46,7 +46,7 @@ impl CaptureBackend for Wgc {
             for w in ws {
                 let title = w.title().unwrap_or_default();
                 let pid = w.process_id().unwrap_or(0);
-                if title.trim().is_empty() || pid == me || !w.is_valid() {
+                if title.trim().is_empty() || pid == me || !w.is_valid() || is_cloaked(&w) {
                     continue;
                 }
                 let proc_name = w.process_name().unwrap_or_default();
@@ -88,6 +88,15 @@ impl CaptureBackend for Wgc {
             SourceKind::TestPattern => unreachable!(),
         }
     }
+}
+
+/// Suspended store apps and system pickers keep "visible" windows that Windows does not
+/// draw. Casting one would only show a blank picture.
+fn is_cloaked(w: &Window) -> bool {
+    use ::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut cloaked = 0u32;
+    let hwnd = ::windows::Win32::Foundation::HWND(w.as_raw_hwnd());
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4) }.is_ok() && cloaked != 0
 }
 
 /// WGC always bakes the cursor when the user asked to show it. Overlay is DXGI-only.

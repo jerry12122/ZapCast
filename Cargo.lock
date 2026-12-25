@@ -6351,6 +6351,7 @@ version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "log",
+ "windows 0.61.3",
 ]
 
 [[package]]

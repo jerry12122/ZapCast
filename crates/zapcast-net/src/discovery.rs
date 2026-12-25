@@ -1,7 +1,7 @@
 //! mDNS: viewers advertise `_zapcast._tcp`, publishers browse for them (§4.1).
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use zapcast_core::nic::{self, Iface};
@@ -82,6 +82,27 @@ pub fn filter_advertised_addrs(ifaces: &[Iface], bound: &[IpAddr]) -> Vec<IpAddr
     }
     out.sort();
     out
+}
+
+fn our_subnets() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let all = if_addrs::get_if_addrs().unwrap_or_default().into_iter();
+    all.filter_map(|i| match i.addr {
+        if_addrs::IfAddr::V4(a) => Some((a.ip, a.netmask)),
+        _ => None,
+    })
+    .collect()
+}
+
+/// A viewer with several network cards announces them all, and publishers connect to the
+/// first. Put the ones on a network we share in front. An address we own ourselves is not
+/// the viewer's: every PC with a mobile hotspot has the same 192.168.137.1.
+fn sort_reachable_first(addrs: &mut [IpAddr], ours: &[(Ipv4Addr, Ipv4Addr)]) {
+    addrs.sort_by_key(|a| {
+        let IpAddr::V4(a) = a else { return (true, *a) };
+        let same = |(ip, mask): &(Ipv4Addr, Ipv4Addr)| ip.to_bits() & mask.to_bits() == a.to_bits() & mask.to_bits();
+        let shared = ours.iter().any(same) && !ours.iter().any(|(ip, _)| ip == a);
+        (!shared, IpAddr::V4(*a))
+    });
 }
 
 /// Viewer side: publishes the service and updates its TXT record on state changes.
@@ -193,7 +214,7 @@ impl Browser {
                                 IpAddr::V6(_) => false,
                             })
                             .collect();
-                        addrs.sort();
+                        sort_reachable_first(&mut addrs, &our_subnets());
                         f2.lock().unwrap().insert(info.fullname.clone(), FoundViewer { fullname: info.fullname.clone(), advert, addrs, proto_major, last_seen: Instant::now() });
                     }
                     ServiceEvent::ServiceRemoved(_, fullname) => {
@@ -236,6 +257,16 @@ mod tests {
 
     fn iface(name: &str, ip: &str) -> Iface {
         Iface { name: name.into(), ip: ip.parse().unwrap(), is_loopback: ip.starts_with("127.") }
+    }
+
+    #[test]
+    fn addresses_on_a_shared_network_come_first() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let v4 = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let ours = [(v4("192.168.127.9"), v4("255.255.255.0")), (v4("192.168.137.1"), v4("255.255.255.0"))];
+        let mut addrs = vec![ip("10.0.1.50"), ip("192.168.137.1"), ip("192.168.127.38")];
+        sort_reachable_first(&mut addrs, &ours);
+        assert_eq!(addrs, [ip("192.168.127.38"), ip("10.0.1.50"), ip("192.168.137.1")]);
     }
 
     #[test]

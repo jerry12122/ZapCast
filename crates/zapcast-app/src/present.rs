@@ -53,10 +53,10 @@ pub fn viewer_repaint_delay(_new_picture: bool, live_or_starting: bool) -> Durat
     }
 }
 
-/// Longest side kept for the desktop texture. The window is smaller than this;
-/// a phone screen that ignores capture limits must not upload a huge texture
-/// on every frame.
-pub const MAX_PRESENT_SIDE: u32 = 1920;
+/// Longest side kept for the desktop texture. Up to 4K the picture is uploaded as it
+/// is: shrinking it here blurs text and takes longer than the bigger upload (24 ms
+/// against 3 ms for 1440p), which held a 1440p cast well under 60 fps.
+pub const MAX_PRESENT_SIDE: u32 = 3840;
 
 /// A picture prepared for the egui texture. `data` is `None` when the source
 /// buffer can be uploaded unchanged.
@@ -272,12 +272,12 @@ mod tests {
 
     #[test]
     fn odd_or_oversized_screen_frames_become_a_stable_even_picture() {
-        let raw = vec![3u8; 1081 * 2401 * 4];
-        let first = prepare_rgba(1081, 2401, &raw).unwrap();
+        let raw = vec![3u8; 1081 * 4001 * 4];
+        let first = prepare_rgba(1081, 4001, &raw).unwrap();
         assert_eq!(first.width % 2, 0);
         assert_eq!(first.height % 2, 0);
         assert!(first.width.max(first.height) <= MAX_PRESENT_SIDE);
-        let again = prepare_rgba(1081, 2401, &raw).unwrap();
+        let again = prepare_rgba(1081, 4001, &raw).unwrap();
         assert_eq!((first.width, first.height), (again.width, again.height));
         let sizes = vec![[first.width as usize, first.height as usize]; 30];
         assert_eq!(screen_cast_texture_rebuilds(&sizes), 1);

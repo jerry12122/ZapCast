@@ -29,6 +29,7 @@ Windows 用 D3D11VA 解 H.264 / HEVC，高解析度時比較省 CPU。畫面有�
 信任的裝置	Trusted devices	信任的设备
 停止投影	Stop casting	停止投屏
 先選一台接收裝置	Pick a receiver first	先选择一台接收设备
+先選要投影的畫面	Pick what to cast first	先选择要投屏的画面
 全螢幕	Full screen	全屏
 全部	All	全部
 兩台要在同一個網段。公司或飯店網路常會擋裝置互相發現，這時可以在投影頁直接輸入對方 IP。	Both computers need to be on the same subnet. Office and hotel networks often stop devices from finding each other; you can then type the other computer's IP on the Cast page.	两台要在同一个网段。公司或酒店网络常会阻止设备互相发现，这时可以在投屏页直接输入对方 IP。
@@ -327,3 +328,5 @@ AirPlay 請用 uxplay-windows 接收	Receive AirPlay with uxplay-windows	AirPlay
 打開 Virtual Display Driver 下載頁	Open the Virtual Display Driver download page	打开 Virtual Display Driver 下载页
 裝好了，再檢查一次	Installed, check again	装好了，再检查一次
 Mac 若要當成獨立顯示器：螢幕鏡像輸出後選「作為獨立顯示器使用」。	On a Mac, to use this as a separate display: after Screen Mirroring, choose Use As Separate Display.	Mac 若要当成独立显示器：屏幕镜像输出后选“作为独立显示器使用”。
+{name} 正在以 AirPlay 投影	{name} is casting with AirPlay	{name} 正在以 AirPlay 投屏
+畫面顯示在 UxPlay 的視窗裡。	The picture is in the UxPlay window.	画面显示在 UxPlay 的窗口里。

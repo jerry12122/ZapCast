@@ -118,6 +118,15 @@ pub fn gpu_frame_from_texture(src: &ID3D11Texture2D, width: u32, height: u32, pt
     Ok(crate::GpuFrame { texture, device, context, width, height, pts_us })
 }
 
+/// Upload a CPU picture as a GPU frame, for the encoder's first-frame probe.
+pub fn gpu_frame_from_cpu(pipeline: &GpuPipeline, frame: &VideoFrame) -> anyhow::Result<GpuFrame> {
+    let texture = create_bgra_texture(&pipeline.device, frame.width, frame.height)?;
+    unsafe {
+        pipeline.context.UpdateSubresource(&texture, 0, None, frame.data.as_ptr().cast(), frame.stride as u32, 0);
+    }
+    Ok(GpuFrame { texture, device: pipeline.device.clone(), context: pipeline.context.clone(), width: frame.width, height: frame.height, pts_us: frame.pts_us })
+}
+
 /// Copy a capture texture into a new DEFAULT BGRA texture owned by the pipeline.
 pub fn copy_bgra_texture(
     device: &ID3D11Device,
@@ -126,6 +135,14 @@ pub fn copy_bgra_texture(
     width: u32,
     height: u32,
 ) -> anyhow::Result<ID3D11Texture2D> {
+    let texture = create_bgra_texture(device, width, height)?;
+    unsafe {
+        context.CopyResource(&texture, src);
+    }
+    Ok(texture)
+}
+
+fn create_bgra_texture(device: &ID3D11Device, width: u32, height: u32) -> anyhow::Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
@@ -138,15 +155,11 @@ pub fn copy_bgra_texture(
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
-    let texture = unsafe {
+    unsafe {
         let mut tex = None;
         device.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(|e| anyhow::anyhow!("CreateTexture2D BGRA: {e}"))?;
-        tex.ok_or_else(|| anyhow::anyhow!("CreateTexture2D BGRA returned None"))?
-    };
-    unsafe {
-        context.CopyResource(&texture, src);
+        tex.ok_or_else(|| anyhow::anyhow!("CreateTexture2D BGRA returned None"))
     }
-    Ok(texture)
 }
 
 fn create_nv12_texture(device: &ID3D11Device, width: u32, height: u32, staging: bool) -> anyhow::Result<ID3D11Texture2D> {
@@ -297,8 +310,8 @@ impl VideoProcessor {
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc).map_err(|e| anyhow::anyhow!("CreateVideoProcessorEnumerator: {e}"))? };
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0).map_err(|e| anyhow::anyhow!("CreateVideoProcessor: {e}"))? };
 
-        let input_cs = color_space(false, true);
-        let output_cs = color_space(true, false);
+        let input_cs = color_space(true);
+        let output_cs = color_space(false);
         unsafe {
             video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input_cs);
             video_context.VideoProcessorSetOutputColorSpace(&processor, &output_cs);
@@ -341,7 +354,7 @@ impl VideoProcessor {
             view.ok_or_else(|| anyhow::anyhow!("CreateVideoProcessorOutputView returned None"))?
         };
 
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             OutputIndex: 0,
             InputFrameOrField: 0,
@@ -354,12 +367,11 @@ impl VideoProcessor {
             pInputSurfaceRight: ManuallyDrop::new(None),
             ppFutureSurfacesRight: ptr::null_mut(),
         };
-        unsafe {
-            self.video_context
-                .VideoProcessorBlt(&self.processor, &output_view, 0, &[stream])
-                .map_err(|e| anyhow::anyhow!("VideoProcessorBlt: {e}"))?;
-        }
-        Ok(())
+        let done = unsafe { self.video_context.VideoProcessorBlt(&self.processor, &output_view, 0, std::slice::from_ref(&stream)) };
+        // The struct does not release its views. A leaked view keeps the whole input
+        // picture in GPU memory, about 15 MB per frame at 1440p.
+        unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
+        done.map_err(|e| anyhow::anyhow!("VideoProcessorBlt: {e}"))
     }
 
     fn matches(&self, input_w: u32, input_h: u32, output_w: u32, output_h: u32) -> bool {
@@ -367,14 +379,12 @@ impl VideoProcessor {
     }
 }
 
-/// Pack `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` bits.
-fn color_space(bt709_limited: bool, rgb_full: bool) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-    let usage = 0u32;
-    let rgb_range = if rgb_full { 0 } else { 1 };
-    let matrix = if bt709_limited { 1 } else { 0 };
-    let xv = 0u32;
-    let nominal = if rgb_full { 1 } else { 2 };
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: usage | (rgb_range << 1) | (matrix << 2) | (xv << 3) | (nominal << 4) }
+/// Pack `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` bits: BT.601 (matrix bit 0), the same as
+/// the CPU path, so both look alike on every viewer.
+fn color_space(full_range: bool) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+    let rgb_range = if full_range { 0 } else { 1 };
+    let nominal = if full_range { D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255 } else { D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235 };
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (rgb_range << 1) | ((nominal.0 as u32) << 4) }
 }
 
 /// FFmpeg D3D11VA device + NV12 frames pool wrapping an existing capture device.

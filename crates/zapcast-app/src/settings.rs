@@ -141,7 +141,24 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        std::fs::read_to_string(Self::path()).map(|s| Self::parse(&s)).unwrap_or_default()
+    }
+
+    /// A field this version cannot read (another version wrote it, or it was
+    /// edited by hand) falls back to its default. The others must survive:
+    /// losing `device_id` and the trust lists would force every pairing again.
+    fn parse(text: &str) -> Self {
+        if let Ok(s) = serde_json::from_str(text) {
+            return s;
+        }
+        let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(text) else {
+            return Self::default();
+        };
+        fields.retain(|k, v| {
+            let one = serde_json::Value::Object([(k.clone(), v.clone())].into_iter().collect());
+            serde_json::from_value::<Self>(one).is_ok()
+        });
+        serde_json::from_value(serde_json::Value::Object(fields)).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -150,7 +167,11 @@ impl Settings {
             let _ = std::fs::create_dir_all(d);
         }
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(p, s);
+            // Replace in one step, so a crash or power cut cannot leave half a file.
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
         }
     }
 
@@ -192,6 +213,16 @@ mod tests {
         assert!(partial.idle_auto_install);
         assert_eq!(partial.update_channel, default_update_channel());
         assert!(partial.last_update_check.is_none());
+    }
+
+    #[test]
+    fn one_unreadable_field_does_not_reset_the_others() {
+        let s = Settings { device_name: "客廳".into(), pin_mode: PinMode::Fixed, setup_seen: true, ..Settings::default() };
+        let mut v = serde_json::to_value(&s).unwrap();
+        v["pin_mode"] = "from-a-newer-version".into();
+        v["window"] = 3.into();
+        assert_eq!(Settings::parse(&v.to_string()), Settings { pin_mode: PinMode::Off, window: None, ..s });
+        assert_eq!(Settings::parse("{\"device_na").device_name, Settings::default().device_name);
     }
 
     #[test]

@@ -332,7 +332,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let (ctx, crx) = bounded::<CaptureEvent>(16);
     let want_gpu = req.allow_hardware && !matches!(req.source, SourceKind::TestPattern);
     let cap = capture::start(&req.source, CaptureOptions { cursor: req.cursor, cursor_overlay: overlay, max_fps: fps, gpu_frames: want_gpu }, ctx)?;
-    let first = loop {
+    let mut first = loop {
         match crx.recv_timeout(Duration::from_secs(5)) {
             Ok(CaptureEvent::Frame(f)) => break f,
             Ok(CaptureEvent::Cursor(_)) => {}
@@ -368,8 +368,13 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         if Instant::now() > deadline {
             anyhow::bail!("{}", t("對方沒有回應"));
         }
-        // Keep the capture queue drained while the viewer decides.
-        while crx.try_recv().is_ok() {}
+        // Keep the capture queue drained while the viewer decides, and start with the
+        // newest picture: a still screen would not send another one to replace it.
+        while let Ok(ev) = crx.try_recv() {
+            if let CaptureEvent::Frame(f) = ev {
+                first = f;
+            }
+        }
         // A heartbeat so the viewer's reader wakes up even if its read timeout
         // misbehaves, and so a dead viewer is noticed by the failed write.
         if last_ping.elapsed() >= Duration::from_secs(1) {
@@ -528,7 +533,8 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     let mut abr = Abr::new(kbps, now_us() / 1000);
     let mut clock = ClockSync::default();
     let mut reduced = false;
-    let mut src_size = (first.width(), first.height());
+    let mut src_size = (first_w, first_h);
+    first.set_pts_us(now_us());
     let mut last_ping = Instant::now() - Duration::from_secs(5);
     let mut frames = 0u32;
     let mut fps_at = Instant::now();
@@ -538,6 +544,13 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
     // the viewer, otherwise one lost packet freezes the picture until something moves.
     let mut last_frame: Option<zapcast_media::CapturedFrame> = None;
     let mut last_sent = Instant::now();
+    let send_cursor = |update: &zapcast_core::cursor::CursorUpdate| {
+        if overlay {
+            if let Err(e) = sender.lock().unwrap().send(StreamKind::Cursor, update.pts_us, false, &update.to_bytes()) {
+                log::debug!("cursor send: {e}");
+            }
+        }
+    };
     let reason = 'main: loop {
         if stop.load(Ordering::Relaxed) {
             let _ = writer.send(Message::Stop);
@@ -604,13 +617,22 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
         let frame = match pending.take() {
             Some(f) => f,
             None => match crx.recv_timeout(Duration::from_millis(100)) {
-                Ok(CaptureEvent::Frame(f)) => f,
-                Ok(CaptureEvent::Cursor(update)) => {
-                    if overlay {
-                        if let Err(e) = sender.lock().unwrap().send(StreamKind::Cursor, update.pts_us, false, &update.to_bytes()) {
-                            log::debug!("cursor send: {e}");
+                Ok(CaptureEvent::Frame(mut f)) => {
+                    // Encoding fell behind: send what is on the screen now, not the backlog.
+                    while let Ok(ev) = crx.try_recv() {
+                        match ev {
+                            CaptureEvent::Frame(newer) => f = newer,
+                            CaptureEvent::Cursor(update) => send_cursor(&update),
+                            CaptureEvent::Ended => {
+                                let _ = writer.send(Message::SourceEnded);
+                                break 'main t("要投的視窗已經關閉").into();
+                            }
                         }
                     }
+                    f
+                }
+                Ok(CaptureEvent::Cursor(update)) => {
+                    send_cursor(&update);
                     continue;
                 }
                 Ok(CaptureEvent::Ended) => {
