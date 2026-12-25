@@ -1418,7 +1418,8 @@ impl Inner {
                     quick_exits = if started.elapsed() < Duration::from_secs(15) { quick_exits + 1 } else { 0 };
                     // UxPlay can crash when a phone drops off the network: come back at once,
                     // but slow down and say so when it cannot stay up.
-                    log::warn!("UxPlay exited ({code:?})");
+                    let last = self.airplay.lock().unwrap().as_ref().map(|a| a.last_line()).unwrap_or_default();
+                    log::warn!("UxPlay exited ({code:?}) after {:.1} s, quick exits in a row: {quick_exits}; last line: {last}", started.elapsed().as_secs_f32());
                     self.airplay_restart(quick_exits);
                     started = Instant::now();
                 }
@@ -1496,6 +1497,7 @@ impl Inner {
         }
         let probe = zapcast_miracast::probe();
         if !probe.can_receive() {
+            log::warn!("Miracast cannot receive here: {:?}", probe.reason);
             let reason = if cfg!(windows) {
                 probe.reason.unwrap_or_else(|| t("這台電腦無法接收 Miracast").into())
             } else {
@@ -1534,6 +1536,12 @@ impl Inner {
             let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) else {
                 continue;
             };
+            match &ev {
+                MiracastEvent::Frame(_) | MiracastEvent::Log(_) => {}
+                // Not the whole event: it carries the PIN.
+                MiracastEvent::ClientConnecting { name, .. } => log::debug!("miracast: {name:?} is connecting"),
+                other => log::debug!("miracast: {other:?}"),
+            }
             match ev {
                 MiracastEvent::Listening => {
                     self.shared.lock().unwrap().miracast_status = t("Miracast 等待連線").into();

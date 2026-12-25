@@ -826,6 +826,8 @@ pub struct Playing<'a> {
     /// Show the overlay (pointer moved lately or the cast just started).
     pub show_controls: bool,
     pub fullscreen: bool,
+    /// Offer the turn button (a phone's screen can arrive sideways).
+    pub can_turn: bool,
     /// Numbers for the "show stats" setting.
     pub stats: Option<String>,
 }
@@ -833,6 +835,7 @@ pub struct Playing<'a> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlayingOut {
     pub fullscreen: bool,
+    pub turn: bool,
     pub end: bool,
 }
 
@@ -866,13 +869,16 @@ pub fn playing_overlay(ui: &mut Ui, rect: Rect, v: Playing) -> PlayingOut {
     ui.painter().circle_filled(Pos2::new(pill.left() + 18.0, pill.center().y), 4.5, p.ok);
     ui.painter().galley(Pos2::new(pill.left() + 31.0, pill.center().y - g.size().y / 2.0), g, p.text);
     // Control bar, bottom centre.
-    let bar = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 52.0), Vec2::new(220.0, 60.0));
+    let bar = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 52.0), Vec2::new(if v.can_turn { 266.0 } else { 220.0 }, 60.0));
     ui.painter().rect(bar, CornerRadius::same(14), card, Stroke::new(1.0_f32, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(10.0, 8.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 10.0;
     let (icon, name) = if v.fullscreen { (Icon::Restore, t("離開全螢幕")) } else { (Icon::Fullscreen, t("全螢幕")) };
     if theme::icon_button(&mut row, icon, name, 36.0, false, false).clicked() {
         out.fullscreen = true;
+    }
+    if v.can_turn && theme::icon_button(&mut row, Icon::Refresh, t("旋轉畫面（R）"), 36.0, false, false).clicked() {
+        out.turn = true;
     }
     if theme::primary_button(&mut row, t("結束接收"), true, Some(p.danger), 150.0).clicked() {
         out.end = true;

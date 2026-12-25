@@ -77,8 +77,13 @@ pub struct ZapApp {
     fullscreen: bool,
     /// When we last asked the OS to change fullscreen. The viewport flag can lag.
     fullscreen_requested_at: Option<Instant>,
+    /// Maximize again when full screen ends.
+    maximize_after: bool,
     /// Video is filling the window; the glow clear colour should stay black.
     video_fill: bool,
+    /// Quarter turns to the left the person gave this cast. A phone browser always sends
+    /// its screen upright and says nothing about how the phone is held.
+    turns: u8,
     // Shared
     show_settings: bool,
     settings_tab: usize,
@@ -89,6 +94,10 @@ pub struct ZapApp {
     show_setup: bool,
     /// What the person picked on the welcome page; applied when they leave it.
     setup_role: Mode,
+    /// Whether this computer can receive Miracast. Asked once each time the
+    /// settings open, on a worker: it runs `netsh`.
+    miracast_probe: Option<zapcast_miracast::Probe>,
+    miracast_rx: Option<crossbeam_channel::Receiver<zapcast_miracast::Probe>>,
     /// Since when the device search has found nothing.
     none_since: Option<Instant>,
     /// UxPlay on this computer, rechecked every few seconds.
@@ -222,7 +231,9 @@ impl ZapApp {
             shown_cursor_seq: 0,
             fullscreen: false,
             fullscreen_requested_at: None,
+            maximize_after: false,
             video_fill: false,
+            turns: 0,
             show_settings: false,
             settings_tab: 0,
             pending_restart: false,
@@ -230,6 +241,8 @@ impl ZapApp {
             show_setup: false,
             setup_role,
             none_since: None,
+            miracast_probe: None,
+            miracast_rx: None,
             uxplay_found: None,
             screen_access: None,
             checked_at: Instant::now(),
@@ -419,6 +432,9 @@ impl ZapApp {
         let s = &self.settings;
         let uxplay = if s.airplay_enabled { self.uxplay_bin() } else { None };
         self.viewer_uxplay = uxplay.clone();
+        if s.airplay_enabled && uxplay.is_none() {
+            log::warn!("AirPlay is on but UxPlay was not found (chosen path: {:?})", s.uxplay_path);
+        }
         let cfg = ViewerConfig {
             device_id: s.device_id.clone(),
             name: s.device_name.clone(),
@@ -990,6 +1006,7 @@ impl ZapApp {
         if !casting {
             self.texture = None;
             self.cursor_tex = None;
+            self.turns = 0;
         }
         if g.cursor_seq != self.shown_cursor_seq {
             self.shown_cursor_seq = g.cursor_seq;
@@ -1057,15 +1074,21 @@ impl ZapApp {
                 standby_out.fullscreen = true;
             }
             if let (true, Some(tex)) = (has_video, &self.texture) {
-                let [w, h] = tex.size();
+                let size = tex.size_vec2();
+                let sideways = self.turns % 2 == 1;
+                let [w, h] = if sideways { [tex.size()[1], tex.size()[0]] } else { tex.size() };
                 let r = letterbox(w as u32, h as u32, rect.width(), rect.height());
                 let dst = egui::Rect::from_min_size(rect.min + egui::vec2(r.x, r.y), egui::vec2(r.w, r.h));
-                ui.painter().image(tex.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                // Turned about its centre, so it is placed at the size it has before the turn.
+                let before = egui::Rect::from_center_size(dst.center(), if sideways { egui::vec2(dst.height(), dst.width()) } else { dst.size() });
+                egui::Image::new((tex.id(), size)).rotate(-std::f32::consts::FRAC_PI_2 * self.turns as f32, egui::Vec2::splat(0.5)).paint_at(ui, before);
                 if let (Some(cur), Some(ctex)) = (overlay_cursor.as_ref().filter(|c| c.visible), &self.cursor_tex) {
                     let cr = cursor_overlay_rect(cur.x, cur.y, cur.hotspot_x, cur.hotspot_y, cur.width, cur.height, w as u32, h as u32, &r);
                     let cdst = egui::Rect::from_min_size(rect.min + egui::vec2(cr.x, cr.y), egui::vec2(cr.w, cr.h));
                     ui.painter().image(ctex.id(), cdst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 }
+                // A computer's picture is never sideways, and its pointer is drawn separately.
+                let can_turn = overlay_cursor.is_none();
                 let moved = ui.input(|i| i.pointer.time_since_last_movement() < 2.5 && i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
                 let stats_text = self.settings.show_stats.then(|| {
                     let decoder = if stats.decoder_mode.is_empty() { "SW" } else { stats.decoder_mode.as_str() };
@@ -1089,8 +1112,9 @@ impl ZapApp {
                 play_out = views::playing_overlay(
                     ui,
                     rect,
-                    views::Playing { from: &active_name, height: stats.height, fps: stats.fps, show_controls: moved || just_started, fullscreen: self.fullscreen, stats: stats_text },
+                    views::Playing { from: &active_name, height: stats.height, fps: stats.fps, show_controls: moved || just_started, fullscreen: self.fullscreen, can_turn, stats: stats_text },
                 );
+                play_out.turn |= can_turn && fresh_key(ctx, egui::Key::R);
             } else {
                 let phase = match display {
                     DisplayState::Idle => StandbyPhase::Idle,
@@ -1123,6 +1147,9 @@ impl ZapApp {
                 }
             }
         });
+        if play_out.turn {
+            self.turns = (self.turns + 1) % 4;
+        }
         if standby_out.fullscreen || play_out.fullscreen {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
@@ -1169,7 +1196,18 @@ impl ZapApp {
         };
         self.fullscreen = on;
         self.fullscreen_requested_at = Some(Instant::now());
+        // winit keeps a maximized borderless window above the taskbar even in full
+        // screen, which leaves a strip at the bottom undrawn. Restore it first.
+        if cfg!(windows) && on {
+            self.maximize_after = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+            if self.maximize_after {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            }
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        if !on && std::mem::take(&mut self.maximize_after) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
     }
 
     /// If the OS left fullscreen on its own, put the title bar back. Do not
@@ -1186,6 +1224,10 @@ impl ZapApp {
     // ---------- Settings ----------
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
+        let rx = self.miracast_rx.get_or_insert_with(|| crate::runtime::spawn_detached(zapcast_miracast::probe));
+        if let Ok(probe) = rx.try_recv() {
+            self.miracast_probe = Some(probe);
+        }
         let p = pal(ctx);
         let env = crate::settings_page::Env {
             nics: {
@@ -1199,8 +1241,8 @@ impl ZapApp {
             uxplay_install: self.uxplay_install.clone(),
             last_update_check: self.settings.last_update_check,
             update_checking: self.update_snap.checking,
-            miracast_probe: miracast_probe_text(),
-            miracast_ready: zapcast_miracast::probe().can_receive(),
+            miracast_probe: miracast_probe_text(self.miracast_probe.as_ref()),
+            miracast_ready: self.miracast_probe.as_ref().is_some_and(|p| p.can_receive()),
         };
         let mut out = crate::settings_page::Out::default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 8 });
@@ -1455,6 +1497,7 @@ impl ZapApp {
 
     fn close_settings(&mut self) {
         self.show_settings = false;
+        self.miracast_rx = None;
         self.settings.tidy();
         self.settings.save();
         if self.pending_restart {
@@ -1614,6 +1657,7 @@ impl eframe::App for ZapApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _watch = crate::logs::FrameWatch::begin();
         self.apply_startup_window(ctx);
         self.handle_close(ctx);
         self.persist_geom(ctx, false);
@@ -1690,15 +1734,10 @@ impl eframe::App for ZapApp {
     }
 }
 
-fn miracast_probe_text() -> String {
-    let probe = zapcast_miracast::probe();
-    if probe.can_receive() {
-        t("這台電腦可以接收 Miracast").into()
-    } else if !cfg!(windows) {
-        t("這台電腦目前無法接收 Miracast").into()
-    } else if let Some(reason) = probe.reason {
-        reason
-    } else {
-        t("這台電腦目前無法接收 Miracast").into()
+fn miracast_probe_text(probe: Option<&zapcast_miracast::Probe>) -> &'static str {
+    match probe {
+        None => t("正在檢查…"),
+        Some(p) if p.can_receive() => t("這台電腦可以接收 Miracast"),
+        Some(_) => t("這台電腦目前無法接收 Miracast"),
     }
 }

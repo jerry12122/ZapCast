@@ -37,12 +37,15 @@ fn main() -> eframe::Result {
             None
         }
     };
-    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_hal=warn,wgpu_core=warn,naga=warn"));
     if let Ok(f) = zapcast_app::logs::rotate_and_open(&dir) {
         builder.target(env_logger::Target::Pipe(Box::new(f)));
     }
     builder.init();
-    log::info!("ZapCast {} starting", env!("CARGO_PKG_VERSION"));
+    zapcast_app::logs::log_panics();
+    zapcast_app::logs::watch_for_hangs();
+    log::info!("ZapCast {} starting from {:?}", env!("CARGO_PKG_VERSION"), std::env::current_exe().unwrap_or_default());
+    log::debug!("settings: {}", zapcast_app::diagnostics::sanitized_settings(&settings));
     let (boot_health, boot_decision) = zapcast_app::update::begin_boot();
     // After an auto-update, --check must pass or this start counts as a failure.
     if boot_health.pending_verify {
@@ -71,7 +74,40 @@ fn main() -> eframe::Result {
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         ..Default::default()
     };
-    eframe::run_native("ZapCast", options, Box::new(move |cc| Ok(Box::new(zapcast_app::ui::ZapApp::new(cc, settings, boot_health, boot_decision)))))
+    #[cfg(windows)]
+    let options = eframe::NativeOptions { wgpu_options: direct3d(!settings.allow_tearing), ..options };
+    let run = |options| {
+        let (settings, boot_health, boot_decision) = (settings.clone(), boot_health.clone(), boot_decision.clone());
+        eframe::run_native("ZapCast", options, Box::new(move |cc| Ok(Box::new(zapcast_app::ui::ZapApp::new(cc, settings, boot_health, boot_decision)))))
+    };
+    // With OpenGL some Windows display drivers show the whole window black for single
+    // frames while a cast is still. Direct3D's flip presentation does not.
+    #[cfg(windows)]
+    if std::env::var_os("ZAPCAST_OPENGL").is_none() {
+        log::info!("drawing with Direct3D 12");
+        match run(eframe::NativeOptions { renderer: eframe::Renderer::Wgpu, ..options.clone() }) {
+            Err(eframe::Error::Wgpu(e)) => log::warn!("Direct3D 12 is not usable, falling back to OpenGL: {e}"),
+            done => return done,
+        }
+    }
+    log::info!("drawing with OpenGL");
+    run(eframe::NativeOptions { renderer: eframe::Renderer::Glow, ..options })
+}
+
+#[cfg(windows)]
+fn direct3d(vsync: bool) -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::{egui_wgpu, wgpu};
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    // The default reserves over 300 MB up front, which a window like this never fills.
+    let device = setup.device_descriptor.clone();
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor { memory_hints: wgpu::MemoryHints::MemoryUsage, ..device(adapter) });
+    egui_wgpu::WgpuConfiguration {
+        present_mode: if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
+        desired_maximum_frame_latency: Some(1),
+        wgpu_setup: setup.into(),
+        ..Default::default()
+    }
 }
 
 /// Window setup: our own title bar on Windows, macOS keeps its traffic lights

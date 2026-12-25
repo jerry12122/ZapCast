@@ -23,7 +23,7 @@ pub struct Env {
     /// Last finished update check, Unix seconds.
     pub last_update_check: Option<u64>,
     /// Miracast probe summary for the receive tab.
-    pub miracast_probe: String,
+    pub miracast_probe: &'static str,
     /// True when this computer can start Miracast receive.
     pub miracast_ready: bool,
     /// A check is running on the worker.
@@ -224,7 +224,7 @@ fn receive(ui: &mut Ui, s: &mut Settings, env: &Env, out: &mut Out) {
         });
     });
     if s.miracast_enabled {
-        note(ui, &env.miracast_probe, if env.miracast_ready { p.muted } else { p.warn });
+        note(ui, env.miracast_probe, if env.miracast_ready { p.muted } else { p.warn });
         note(ui, t("Miracast 的 PIN 由 Windows 產生，不是上面那組。延遲通常比用 ZapCast 投影高。"), p.muted);
     }
     theme::group(ui, t("手機和瀏覽器"), |g| {

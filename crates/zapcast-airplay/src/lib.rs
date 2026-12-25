@@ -356,6 +356,8 @@ fn emit_line(tx: &Sender<AirPlayEvent>, line: &str, connections: &mut Connection
     let ev = connections.filter(line, parse_line(line));
     if let AirPlayEvent::Log(l) = &ev {
         log::debug!("uxplay: {l}");
+    } else {
+        log::debug!("uxplay: {line} -> {ev:?}");
     }
     let _ = tx.send(ev);
 }
@@ -382,7 +384,8 @@ fn spawn_uxplay(cfg: &UxPlayConfig, standalone: bool) -> std::io::Result<Child> 
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
     }
-    let child = cmd.spawn()?;
+    let child = cmd.spawn().map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", cfg.binary.display())))?;
+    log::info!("started UxPlay {:?} (uxplay-windows: {standalone}, pid {})", cfg.binary, child.id());
     #[cfg(windows)]
     end_with_zapcast(&child);
     Ok(child)

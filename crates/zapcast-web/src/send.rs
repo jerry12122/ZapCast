@@ -202,6 +202,9 @@ fn route_https(req: &Request, access: &Access, casts: &Casts, tx: &Sender<Incomi
                 return denied(d);
             }
             let id = p["/whip/".len()..p.len() - "/state".len()].parse::<u64>().ok();
+            if let Some(s) = req.query.get("stats") {
+                log::debug!("browser cast sends {}", s.chars().filter(|c| !c.is_control()).take(300).collect::<String>());
+            }
             match id.and_then(|id| casts.lock().unwrap().get(&id).map(|e| e.state.lock().unwrap().json())) {
                 Some(v) => Response::json(200, &v),
                 None => Response::json(404, &json!({"state": "ended", "reason": "gone"})),
