@@ -30,6 +30,8 @@ pub struct Settings {
     /// Keep the screen on while the viewer waits (default on).
     pub keep_awake_standby: bool,
     pub show_stats: bool,
+    /// Enlarge a phone's picture until the black bars it brought along are off the screen (default on).
+    pub hide_black_bars: bool,
     /// "zh-TW", "en" or "zh-CN"; None follows the system language.
     pub language: Option<String>,
     pub allow_hardware_encoding: bool,
@@ -87,6 +89,7 @@ impl Default for Settings {
             allow_tearing: false,
             keep_awake_standby: true,
             show_stats: false,
+            hide_black_bars: true,
             language: None,
             allow_hardware_encoding: true,
             allow_hardware_decoding: true,

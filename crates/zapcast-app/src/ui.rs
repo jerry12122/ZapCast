@@ -12,6 +12,7 @@ use crate::views::{self, CastPhase, Chrome, DeviceRow, DeviceStatus, SourceArt, 
 use eframe::egui;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
+use zapcast_core::black_bars::{Bars, BlackBars};
 use zapcast_core::cursor::cursor_overlay_rect;
 use zapcast_core::layout::letterbox;
 use zapcast_core::pairing::PinMode;
@@ -84,6 +85,10 @@ pub struct ZapApp {
     /// Quarter turns to the left the person gave this cast. A phone browser always sends
     /// its screen upright and says nothing about how the phone is held.
     turns: u8,
+    black_bars: BlackBars,
+    /// What `black_bars` last said to hide, and when it looked.
+    bars: Bars,
+    bars_checked: Instant,
     // Shared
     show_settings: bool,
     settings_tab: usize,
@@ -234,6 +239,9 @@ impl ZapApp {
             maximize_after: false,
             video_fill: false,
             turns: 0,
+            black_bars: BlackBars::default(),
+            bars: Bars::default(),
+            bars_checked: Instant::now(),
             show_settings: false,
             settings_tab: 0,
             pending_restart: false,
@@ -992,6 +1000,8 @@ impl ZapApp {
                             }
                         }
                         TextureAction::Rebuild => {
+                            self.black_bars = BlackBars::default();
+                            self.bars = Bars::default();
                             self.texture = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR));
                         }
                     }
@@ -1007,6 +1017,22 @@ impl ZapApp {
             self.texture = None;
             self.cursor_tex = None;
             self.turns = 0;
+            self.black_bars = BlackBars::default();
+            self.bars = Bars::default();
+        }
+        // By the clock, not by new pictures: a paused video sends none.
+        if let Some(f) = g.frame.as_ref().filter(|f| has_video && self.bars_checked.elapsed() >= Duration::from_millis(200) && f.data.len() == (f.width as usize) * (f.height as usize) * 4) {
+            self.bars_checked = Instant::now();
+            let w = f.width as usize;
+            let before = self.bars;
+            self.bars = self.black_bars.observe(zapcast_core::now_us() / 1000, w, f.height as usize, |x, y| {
+                let i = (y * w + x) * 4;
+                let [r, g, b] = [f.data[i] as u32, f.data[i + 1] as u32, f.data[i + 2] as u32];
+                ((r * 77 + g * 150 + b * 29) >> 8) as u8
+            });
+            if self.bars != before {
+                log::debug!("black bars: {:?} of {}x{}", self.bars, f.width, f.height);
+            }
         }
         if g.cursor_seq != self.shown_cursor_seq {
             self.shown_cursor_seq = g.cursor_seq;
@@ -1078,7 +1104,14 @@ impl ZapApp {
                 let sideways = self.turns % 2 == 1;
                 let [w, h] = if sideways { [tex.size()[1], tex.size()[0]] } else { tex.size() };
                 let r = letterbox(w as u32, h as u32, rect.width(), rect.height());
+                // A computer's picture is never sideways, and its pointer is drawn separately.
+                let can_turn = overlay_cursor.is_none();
+                let bars = if sideways { Bars { x: self.bars.y, y: self.bars.x } } else { self.bars };
+                let zoom = if can_turn && self.settings.hide_black_bars { bars.zoom(w as f32, h as f32, rect.width(), rect.height()) } else { 1.0 };
+                let zoom = ctx.animate_value_with_time(ui.id().with("bars"), zoom, 0.25);
                 let dst = egui::Rect::from_min_size(rect.min + egui::vec2(r.x, r.y), egui::vec2(r.w, r.h));
+                // What this pushes off the screen is the bars.
+                let dst = egui::Rect::from_center_size(dst.center(), dst.size() * zoom);
                 // Turned about its centre, so it is placed at the size it has before the turn.
                 let before = egui::Rect::from_center_size(dst.center(), if sideways { egui::vec2(dst.height(), dst.width()) } else { dst.size() });
                 egui::Image::new((tex.id(), size)).rotate(-std::f32::consts::FRAC_PI_2 * self.turns as f32, egui::Vec2::splat(0.5)).paint_at(ui, before);
@@ -1087,8 +1120,6 @@ impl ZapApp {
                     let cdst = egui::Rect::from_min_size(rect.min + egui::vec2(cr.x, cr.y), egui::vec2(cr.w, cr.h));
                     ui.painter().image(ctex.id(), cdst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 }
-                // A computer's picture is never sideways, and its pointer is drawn separately.
-                let can_turn = overlay_cursor.is_none();
                 let moved = ui.input(|i| i.pointer.time_since_last_movement() < 2.5 && i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
                 let stats_text = self.settings.show_stats.then(|| {
                     let decoder = if stats.decoder_mode.is_empty() { "SW" } else { stats.decoder_mode.as_str() };
@@ -1112,9 +1143,10 @@ impl ZapApp {
                 play_out = views::playing_overlay(
                     ui,
                     rect,
-                    views::Playing { from: &active_name, height: stats.height, fps: stats.fps, show_controls: moved || just_started, fullscreen: self.fullscreen, can_turn, stats: stats_text },
+                    views::Playing { from: &active_name, height: stats.height, fps: stats.fps, show_controls: moved || just_started, fullscreen: self.fullscreen, can_turn, hide_bars: can_turn.then_some(self.settings.hide_black_bars), stats: stats_text },
                 );
                 play_out.turn |= can_turn && fresh_key(ctx, egui::Key::R);
+                play_out.toggle_bars |= can_turn && fresh_key(ctx, egui::Key::B);
             } else {
                 let phase = match display {
                     DisplayState::Idle => StandbyPhase::Idle,
@@ -1149,6 +1181,10 @@ impl ZapApp {
         });
         if play_out.turn {
             self.turns = (self.turns + 1) % 4;
+        }
+        if play_out.toggle_bars {
+            self.settings.hide_black_bars = !self.settings.hide_black_bars;
+            self.settings.save();
         }
         if standby_out.fullscreen || play_out.fullscreen {
             self.set_fullscreen(ctx, !self.fullscreen);
