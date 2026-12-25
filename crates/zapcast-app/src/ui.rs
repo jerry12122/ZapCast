@@ -87,6 +87,10 @@ pub struct ZapApp {
     notice: Option<String>,
     // First-run checklist
     show_setup: bool,
+    /// What the person picked on the welcome page; applied when they leave it.
+    setup_role: Mode,
+    /// Since when the device search has found nothing.
+    none_since: Option<Instant>,
     /// UxPlay on this computer, rechecked every few seconds.
     uxplay_found: Option<zapcast_airplay::UxPlayInstall>,
     /// macOS screen recording permission, rechecked with UxPlay.
@@ -146,6 +150,10 @@ fn lang_of(s: &Settings) -> crate::i18n::Lang {
     s.language.as_deref().and_then(crate::i18n::Lang::from_code).unwrap_or_else(crate::i18n::Lang::system)
 }
 
+fn apply_later() -> &'static str {
+    t("新設定會在這次投影結束後套用")
+}
+
 impl ZapApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -168,6 +176,7 @@ impl ZapApp {
         let update_channel = settings.update_channel;
         let last_update_check = settings.last_update_check;
         let auto_check_updates = settings.auto_check_updates;
+        let setup_role = settings.mode;
         let mut app = ZapApp {
             logo: load_png(ctx, "logo", include_bytes!("../../../assets/zapcast-logo-64.png"), false),
             logo_big: load_png(ctx, "logo-big", include_bytes!("../../../assets/zapcast-256.png"), true),
@@ -219,6 +228,8 @@ impl ZapApp {
             pending_restart: false,
             notice: None,
             show_setup: false,
+            setup_role,
+            none_since: None,
             uxplay_found: None,
             screen_access: None,
             checked_at: Instant::now(),
@@ -398,6 +409,9 @@ impl ZapApp {
     }
 
     fn start_viewer(&mut self) {
+        self.pending_restart = false;
+        // Also here, so a half-typed PIN can never open the receiver to everyone.
+        self.settings.tidy();
         if let Some(viewer) = self.viewer.take() {
             self.runtime.retire(crate::runtime::Retired::Viewer(viewer));
         }
@@ -405,12 +419,11 @@ impl ZapApp {
         let s = &self.settings;
         let uxplay = if s.airplay_enabled { self.uxplay_bin() } else { None };
         self.viewer_uxplay = uxplay.clone();
-        let pin_mode = if s.pin_mode == PinMode::Fixed && s.effective_fixed_pin().is_none() { PinMode::Off } else { s.pin_mode };
         let cfg = ViewerConfig {
             device_id: s.device_id.clone(),
             name: s.device_name.clone(),
             confirm_required: s.confirm_required,
-            pin_mode,
+            pin_mode: s.pin_mode,
             fixed_pin: s.fixed_pin.clone(),
             nic: s.nic.clone(),
             trusted: s.trusted_publishers.clone(),
@@ -566,6 +579,10 @@ impl ZapApp {
             None => (t("先選一台接收裝置").to_string(), false),
         };
         let ended = self.ended.as_ref().map(|e| (if e.warn { p.warn } else { p.faint }, e.text.clone()));
+        let none_found = if self.viewers.is_empty() { self.none_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(8) } else { false };
+        if !self.viewers.is_empty() {
+            self.none_since = None;
+        }
         let mut out = views::PickerOut::default();
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             out = views::picker(
@@ -582,6 +599,7 @@ impl ZapApp {
                     cast_mode: &mut self.cast_mode,
                     extend_available: cfg!(windows),
                     cta,
+                    none_found,
                     ended,
                 },
             );
@@ -595,7 +613,11 @@ impl ZapApp {
         if self.web_share.as_ref().is_some_and(|w| crate::web_ui::share_window(ctx, w)) {
             self.web_share = None;
         }
+        if out.firewall {
+            crate::setup_page::open_firewall_settings();
+        }
         if out.refresh {
+            self.none_since = None;
             self.start_browser();
             self.refresh_sources();
         }
@@ -1006,7 +1028,7 @@ impl ZapApp {
         } else if !self.settings.airplay_enabled || airplay_status == t("AirPlay 未啟用") {
             (p.faint, t("AirPlay 未開啟").to_string(), None)
         } else if airplay_status.starts_with(&failed_prefix) {
-            (p.danger, t("AirPlay 無法啟動").to_string(), Some(airplay_status.clone()))
+            (p.danger, t("AirPlay 無法啟動").to_string(), Some(format!("{airplay_status}\n{}", t("會自動再試"))))
         } else if airplay_status == t("AirPlay 等待連線") || airplay_status.is_empty() {
             (p.ok, t("AirPlay 可接收").to_string(), None)
         } else {
@@ -1200,9 +1222,6 @@ impl ZapApp {
             if let Some(v) = &self.viewer {
                 v.update(self.settings.confirm_required, self.settings.trusted_publishers.clone());
             }
-            if out.restart {
-                self.sync_uxplay_windows_arguments();
-            }
         }
         if out.autostart {
             if let Err(e) = crate::autostart::sync(self.settings.receiver_autostart) {
@@ -1233,8 +1252,8 @@ impl ZapApp {
                 self.notice = Some(tf("無法開啟記錄檔資料夾：{e}", &[("e", &e)]));
             }
         }
-        if out.recheck_uxplay {
-            self.recheck();
+        if out.open_firewall {
+            crate::setup_page::open_firewall_settings();
         }
         if out.update_channel {
             self.updates.set_channel(self.settings.update_channel);
@@ -1392,22 +1411,21 @@ impl ZapApp {
 
     fn setup_ui(&mut self, ctx: &egui::Context) {
         let p = pal(ctx);
+        let (uxplay_standalone, uxplay_machine_override) = (self.uxplay_standalone(), self.uxplay_machine_override());
         let env = crate::setup_page::Env {
             uxplay: self.uxplay_found.as_ref().map(|p| p.path.display().to_string()),
-            uxplay_standalone: self.uxplay_standalone(),
-            uxplay_machine_override: self.uxplay_machine_override(),
+            uxplay_standalone,
+            uxplay_machine_override,
             airplay_enabled: self.settings.airplay_enabled,
             uxplay_install: &self.uxplay_install,
             screen_access: self.screen_access,
+            welcome: (!self.settings.setup_seen).then_some((&mut self.setup_role, &mut self.settings.device_name)),
         };
         let mut out = crate::setup_page::Out::default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 20 });
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            out = crate::setup_page::page(ui, &env);
+            out = crate::setup_page::page(ui, env);
         });
-        if out.recheck {
-            self.recheck();
-        }
         if out.open_screen_settings {
             crate::setup_page::open_screen_settings();
         }
@@ -1418,17 +1436,41 @@ impl ZapApp {
                 self.start_viewer();
             }
         }
+        if out.open_firewall {
+            crate::setup_page::open_firewall_settings();
+        }
         if out.done {
-            self.settings.setup_seen = true;
-            self.settings.save();
+            let first = !std::mem::replace(&mut self.settings.setup_seen, true);
             self.show_setup = false;
+            self.settings.tidy();
+            if first && self.settings.mode != self.setup_role {
+                self.settings.mode = self.setup_role;
+                self.enter_mode();
+            } else if first {
+                self.pending_restart = true;
+            }
+            self.settings.save();
         }
     }
 
-    /// Leave the settings page, restarting the receiver if a setting needs it.
     fn close_settings(&mut self) {
         self.show_settings = false;
-        if std::mem::take(&mut self.pending_restart) && self.settings.mode == Mode::Viewer {
+        self.settings.tidy();
+        self.settings.save();
+        if self.pending_restart {
+            self.sync_uxplay_windows_arguments();
+            if self.settings.mode == Mode::Viewer && self.session_activity().busy() {
+                self.notice = Some(apply_later().to_string());
+            }
+        }
+    }
+
+    /// Restart the receiver for a changed setting, but never under a running cast.
+    fn apply_pending_restart(&mut self) {
+        if self.pending_restart && !self.show_settings && self.settings.mode == Mode::Viewer && !self.session_activity().busy() {
+            if self.notice.as_deref() == Some(apply_later()) {
+                self.notice = None;
+            }
             self.start_viewer();
         }
     }
@@ -1577,9 +1619,12 @@ impl eframe::App for ZapApp {
         self.persist_geom(ctx, false);
         self.sync_fullscreen(ctx);
         if !self.fullscreen {
+            // On the welcome page the switch follows the cards, and nothing starts yet.
+            let welcome = !self.settings.setup_seen;
+            let mode = if welcome { self.setup_role } else { self.settings.mode };
             let bar = views::TitleBar {
                 logo: &self.logo,
-                mode: (!self.show_settings && !self.setup_visible()).then_some(if self.settings.mode == Mode::Publisher { 0 } else { 1 }),
+                mode: (!self.show_settings && !self.show_setup).then_some(if mode == Mode::Publisher { 0 } else { 1 }),
                 status: self.title_status(ctx),
                 settings_open: self.show_settings,
                 chrome: self.chrome,
@@ -1597,7 +1642,10 @@ impl eframe::App for ZapApp {
                 if self.show_settings {
                     self.close_settings();
                 }
-                if mode != self.settings.mode {
+                self.show_setup = false;
+                if welcome {
+                    self.setup_role = mode;
+                } else if mode != self.settings.mode {
                     self.settings.mode = mode;
                     self.settings.save();
                     self.enter_mode();
@@ -1614,6 +1662,7 @@ impl eframe::App for ZapApp {
         }
         self.poll_runtime();
         self.poll_prerequisites();
+        self.apply_pending_restart();
         self.poll_updates(ctx);
         self.update_banner(ctx);
         self.rollback_dialog(ctx);

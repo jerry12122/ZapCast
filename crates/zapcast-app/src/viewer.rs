@@ -1,7 +1,7 @@
 //! Viewer engine (§2.3, §5): advertises itself, accepts native casts, AirPlay and
 //! Miracast, and lets the session manager decide who is on screen.
 use crate::i18n::{t, tf};
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender, RecvTimeoutError};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -171,6 +171,8 @@ struct Inner {
     next_id: AtomicU64,
     airplay: Mutex<Option<Supervisor>>,
     airplay_source: Mutex<Option<u64>>,
+    /// UxPlay did not start; the event loop tries again.
+    airplay_down: AtomicBool,
     miracast: Mutex<Option<MiracastSupervisor>>,
     miracast_source: Mutex<Option<u64>>,
     /// AirPlay restarts (`taskkill`, wait, spawn) are queued here so the UI
@@ -204,6 +206,7 @@ impl Viewer {
             next_id: AtomicU64::new(1),
             airplay: Mutex::new(None),
             airplay_source: Mutex::new(None),
+            airplay_down: AtomicBool::new(false),
             miracast: Mutex::new(None),
             miracast_source: Mutex::new(None),
             airplay_kick,
@@ -1249,9 +1252,10 @@ impl Inner {
         match sup.start() {
             Ok(()) => self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into(),
             Err(e) => {
+                log::warn!("AirPlay start failed: {e}");
                 self.shared.lock().unwrap().airplay_status =
                     tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
-                return;
+                self.airplay_down.store(true, Ordering::Relaxed);
             }
         }
         *self.airplay.lock().unwrap() = Some(sup);
@@ -1328,7 +1332,8 @@ impl Inner {
                     held = None;
                     ended_at = Some(Instant::now());
                 }
-                Err(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
             // Normally the closed connection already said so; this covers a UxPlay whose
             // output ZapCast cannot read.
@@ -1370,6 +1375,7 @@ impl Inner {
                     log::warn!("AirPlay restart failed: {e}");
                     self.shared.lock().unwrap().airplay_status =
                         tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
+                    self.airplay_down.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -1381,6 +1387,12 @@ impl Inner {
         let mut quick_exits = 0u32;
         while !self.stop.load(Ordering::Relaxed) {
             let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) else {
+                // It never came up, so no exit event will bring it back.
+                if self.airplay_down.swap(false, Ordering::Relaxed) {
+                    quick_exits += 1;
+                    self.airplay_restart(quick_exits);
+                    started = Instant::now();
+                }
                 continue;
             };
             match ev {
@@ -1450,6 +1462,7 @@ impl Inner {
         self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into();
     }
 
+    /// Start UxPlay again after a pause that grows with each quick failure.
     fn airplay_restart(&self, quick_exits: u32) {
         if quick_exits >= 2 {
             let why = self.airplay.lock().unwrap().as_ref().map(|a| a.last_line()).unwrap_or_default();
@@ -1467,7 +1480,10 @@ impl Inner {
                 if let Err(e) = a.start() {
                     log::warn!("AirPlay restart failed: {e}");
                     self.shared.lock().unwrap().airplay_status = tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
+                    self.airplay_down.store(true, Ordering::Relaxed);
+                    return;
                 }
+                self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into();
             }
         }
     }

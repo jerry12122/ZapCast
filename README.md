@@ -66,7 +66,7 @@ ZapCast 是一個用 Rust 寫的桌面程式，同一個程式可以「投影」
     </td>
     <td width="50%" valign="top">
       <img src="assets/screenshots/settings.png" alt="設定頁的「接收」分頁：先問我、PIN 配對和接收 AirPlay。">
-      <br><b>設定</b>：一般、接收、投影、網路、信任的裝置五個分頁。介面有繁體中文、簡體中文和英文，也有深色模式。
+      <br><b>設定</b>：一般、接收、信任的裝置、網路、進階五個分頁。介面有繁體中文、簡體中文和英文，也有深色模式。
     </td>
   </tr>
 </table>

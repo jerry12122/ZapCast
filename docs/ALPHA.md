@@ -39,7 +39,7 @@
 - 投影來源卡片目前是示意圖，還沒有即時縮圖。
 - Wayland 會盡量用上次的 portal restore token；權杖失效時仍會跳出系統分享對話框。X11 視窗優先走 Composite pixmap。
 - 尚未簽章，Windows 可能會跳 SmartScreen 警告。
-- Windows 投影頁可選「延伸到這台（第二螢幕）」：需自行安裝 Virtual Display Driver（MIT，安裝要 UAC）。結束投影或程式退出後應移除 ZapCast 建立的虛擬螢幕。Miracast 接收已接上 Windows `MiracastReceiver`，實機與網卡相容性待測；畫面若讀不進 ZapCast 視窗，會改由 Windows 顯示。Android / Android TV 桌面互通已另做。macOS／Linux 原生投影已能建置，實機延遲與權限流程待測。
+- Windows 投影頁可選「當作第二螢幕」：需自行安裝 Virtual Display Driver（MIT，安裝要 UAC）。結束投影或程式退出後應移除 ZapCast 建立的虛擬螢幕。Miracast 接收已接上 Windows `MiracastReceiver`，實機與網卡相容性待測；畫面若讀不進 ZapCast 視窗，會改由 Windows 顯示。Android / Android TV 桌面互通已另做。macOS／Linux 原生投影已能建置，實機延遲與權限流程待測。
 
 ## 測試時請留意
 

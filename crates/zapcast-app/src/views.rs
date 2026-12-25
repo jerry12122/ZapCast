@@ -80,7 +80,7 @@ pub fn title_bar(ctx: &egui::Context, bar: TitleBar) -> TitleOut {
                     ui.add_space(12.0);
                 }
                 ui.add_space(4.0);
-                let gear = theme::icon_button(ui, Icon::Gear, 34.0, false, bar.settings_open).on_hover_text(t("設定"));
+                let gear = theme::icon_button(ui, Icon::Gear, t("設定"), 34.0, false, bar.settings_open);
                 if gear.clicked() {
                     out.toggle_settings = true;
                 }
@@ -107,8 +107,9 @@ pub fn title_bar(ctx: &egui::Context, bar: TitleBar) -> TitleOut {
 fn window_buttons(ui: &mut Ui) {
     let p = pal(ui.ctx());
     let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-    let buttons = [(Icon::Close, 0u8), (if maximized { Icon::Restore } else { Icon::Maximize }, 1), (Icon::Minimize, 2)];
-    for (icon, which) in buttons {
+    let (icon, name) = if maximized { (Icon::Restore, t("還原視窗")) } else { (Icon::Maximize, t("最大化")) };
+    let buttons = [(Icon::Close, t("關閉視窗"), 0u8), (icon, name, 1), (Icon::Minimize, t("最小化"), 2)];
+    for (icon, name, which) in buttons {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, TITLE_H), Sense::click());
         let hovered = resp.hovered();
         let (fill, fg) = match (which, hovered) {
@@ -118,6 +119,7 @@ fn window_buttons(ui: &mut Ui) {
         };
         ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
         icons::paint_width(ui.painter(), icon, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), fg, 1.4);
+        theme::describe(ui, &resp, egui::WidgetType::Button, name, None, 0);
         if resp.clicked() {
             let cmd = match which {
                 0 => egui::ViewportCommand::Close,
@@ -208,6 +210,8 @@ pub struct Picker<'a> {
     pub extend_available: bool,
     /// Button text and whether it can be pressed.
     pub cta: (String, bool),
+    /// The search has come up empty for a while: say what to check.
+    pub none_found: bool,
     /// Message about the cast that just ended, with a "got it" action.
     pub ended: Option<(Color32, String)>,
 }
@@ -217,6 +221,7 @@ pub struct PickerOut {
     pub refresh: bool,
     pub cast: bool,
     pub dismiss_ended: bool,
+    pub firewall: bool,
     /// "Share to browsers" was pressed.
     pub share: bool,
 }
@@ -263,7 +268,7 @@ pub fn picker(ui: &mut Ui, v: Picker) -> PickerOut {
                 ui.horizontal(|ui| {
                     theme::section_title(ui, t("接收裝置"), t("同一個網路上"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::icon_button(ui, Icon::Refresh, 32.0, true, false).on_hover_text(t("重新整理")).clicked() {
+                        if theme::icon_button(ui, Icon::Refresh, t("重新整理"), 32.0, true, false).clicked() {
                             out.refresh = true;
                         }
                     });
@@ -272,7 +277,19 @@ pub fn picker(ui: &mut Ui, v: Picker) -> PickerOut {
                 let list_h = (ui.available_height() - if *v.manual_open { 74.0 } else { 34.0 }).max(80.0);
                 egui::ScrollArea::vertical().id_salt("devices").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    if v.devices.is_empty() {
+                    if v.devices.is_empty() && v.none_found {
+                        ui.label(egui::RichText::new(t("還沒找到接收裝置")).font(bold(15.0)).color(p.text));
+                        for step in [t("1. 在要顯示畫面的電腦上也打開 ZapCast，切到「接收」。"), t("2. 兩台連到同一個 Wi‑Fi 或網路。"), t("3. 兩台的防火牆都要允許 ZapCast。")] {
+                            ui.add(egui::Label::new(egui::RichText::new(step).size(13.5).color(p.muted)).wrap());
+                        }
+                        if cfg!(windows) && theme::ghost_button(ui, None, t("打開防火牆設定")).clicked() {
+                            out.firewall = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(13.0).color(p.faint));
+                            ui.label(egui::RichText::new(t("找到後會自動出現在這裡")).size(12.5).color(p.faint));
+                        });
+                    } else if v.devices.is_empty() {
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
                             ui.add(egui::Spinner::new().size(20.0).color(p.faint));
@@ -355,7 +372,7 @@ pub fn picker(ui: &mut Ui, v: Picker) -> PickerOut {
     ui.add_space(20.0);
     ui.vertical_centered(|ui| {
         if v.extend_available {
-            let labels = [t("鏡像"), t("延伸到這台（第二螢幕）")];
+            let labels = [t("鏡像"), t("當作第二螢幕")];
             if let Some(i) = theme::segmented(ui, &labels, Some(*v.cast_mode), false) {
                 *v.cast_mode = i;
             }
@@ -405,7 +422,7 @@ fn device_row(ui: &mut Ui, d: &DeviceRow, selected: bool) -> egui::Response {
     let sub_font = regular(12.5);
     let sub = theme::elide(painter, &sub, &sub_font, rect.right() - right_pad - x);
     let sub_color = if matches!(d.status, DeviceStatus::Incompatible | DeviceStatus::PeerNewer) { p.danger } else { p.muted };
-    painter.text(Pos2::new(x, rect.center().y + 11.0), Align2::LEFT_CENTER, sub, sub_font, sub_color);
+    painter.text(Pos2::new(x, rect.center().y + 11.0), Align2::LEFT_CENTER, &sub, sub_font, sub_color);
     let mark = Rect::from_center_size(Pos2::new(rect.right() - 24.0, rect.center().y), Vec2::splat(20.0));
     if selected {
         painter.circle_filled(mark.center(), 10.0, p.accent);
@@ -413,6 +430,7 @@ fn device_row(ui: &mut Ui, d: &DeviceRow, selected: bool) -> egui::Response {
     } else if d.pin {
         icons::paint(painter, Icon::Lock, mark, p.muted);
     }
+    theme::describe(ui, &resp, egui::WidgetType::RadioButton, &format!("{} {sub}", d.name), Some(selected), 10);
     if d.status == DeviceStatus::Incompatible {
         resp
     } else {
@@ -443,6 +461,7 @@ fn source_card(ui: &mut Ui, s: &SourceCard, selected: bool, w: f32) -> egui::Res
     let sub_font = regular(12.5);
     let sub = theme::elide(painter, &s.sub, &sub_font, w - 4.0);
     painter.text(Pos2::new(rect.left() + 2.0, thumb.bottom() + 27.0), Align2::LEFT_TOP, sub, sub_font, p.muted);
+    theme::describe(ui, &resp, egui::WidgetType::RadioButton, &s.label, Some(selected), 10);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -851,8 +870,8 @@ pub fn playing_overlay(ui: &mut Ui, rect: Rect, v: Playing) -> PlayingOut {
     ui.painter().rect(bar, CornerRadius::same(14), card, Stroke::new(1.0_f32, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(10.0, 8.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 10.0;
-    let fs = theme::icon_button(&mut row, if v.fullscreen { Icon::Restore } else { Icon::Fullscreen }, 36.0, false, false);
-    if fs.on_hover_text(if v.fullscreen { t("離開全螢幕") } else { t("全螢幕") }).clicked() {
+    let (icon, name) = if v.fullscreen { (Icon::Restore, t("離開全螢幕")) } else { (Icon::Fullscreen, t("全螢幕")) };
+    if theme::icon_button(&mut row, icon, name, 36.0, false, false).clicked() {
         out.fullscreen = true;
     }
     if theme::primary_button(&mut row, t("結束接收"), true, Some(p.danger), 150.0).clicked() {

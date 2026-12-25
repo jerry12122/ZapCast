@@ -312,7 +312,7 @@ fn run(req: CastRequest, stop: Arc<AtomicBool>, sh: Arc<Mutex<PubShared>>) -> an
             }
         }
     } else if let Some(nonce) = auth_nonce {
-        let key = req.trusted.key(&req.viewer_id).ok_or_else(|| anyhow::anyhow!("{}", t("對方記得這台電腦，但這台沒有配對紀錄。請在對方設定裡撤銷信任後重新配對")))?;
+        let key = req.trusted.key(&req.viewer_id).ok_or_else(|| anyhow::anyhow!("{}", t("對方記得這台電腦，但這台沒有配對紀錄。請在對方的設定 →「信任的裝置」移除這台，再重新配對")))?;
         conn.set_auth(key, nonce);
         pairing_key = Some(key);
     }

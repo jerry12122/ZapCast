@@ -141,7 +141,21 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).map(|s| Self::parse(&s)).unwrap_or_default()
+        let mut s = std::fs::read_to_string(Self::path()).map(|s| Self::parse(&s)).unwrap_or_default();
+        s.tidy();
+        s
+    }
+
+    /// Repair fields left half typed. A bad fixed PIN gets a new one: turning
+    /// PIN off instead would let anyone in while the settings say otherwise.
+    pub fn tidy(&mut self) {
+        self.device_name = self.device_name.trim().to_string();
+        if self.device_name.is_empty() {
+            self.device_name = Self::default().device_name;
+        }
+        if !zapcast_core::pairing::is_valid_pin(&self.fixed_pin) {
+            self.fixed_pin = zapcast_core::pairing::random_pin();
+        }
     }
 
     /// A field this version cannot read (another version wrote it, or it was
@@ -280,5 +294,16 @@ mod tests {
         assert!(s.start_receiver_minimized());
         s.mode = Mode::Publisher;
         assert!(!s.start_receiver_minimized());
+    }
+
+    #[test]
+    fn tidy_repairs_a_blank_name_and_a_bad_pin_only() {
+        let mut s = Settings { device_name: "  ".into(), pin_mode: PinMode::Fixed, fixed_pin: "12".into(), ..Settings::default() };
+        s.tidy();
+        assert_eq!(s.device_name, Settings::default().device_name);
+        assert!(s.effective_fixed_pin().is_some(), "PIN must not silently turn off");
+        let mut s = Settings { device_name: " 客廳 ".into(), fixed_pin: "0420".into(), ..Settings::default() };
+        s.tidy();
+        assert_eq!((s.device_name.as_str(), s.fixed_pin.as_str()), ("客廳", "0420"));
     }
 }

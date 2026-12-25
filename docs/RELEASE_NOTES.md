@@ -45,7 +45,7 @@ Linux / macOS 請先安裝系統的 FFmpeg（套件內的 `zapcast` 啟動器會
 
 1. 打開 ZapCast → 設定 → 一般。
 2. 按 **匯出診斷資訊**。Windows 會寫到 `%APPDATA%\ZapCast\`，Linux / macOS 會寫到 `~/.config/ZapCast/`，檔名是 `ZapCast-diagnostics-*.zip`。
-3. 或按 **開啟記錄檔資料夾**，附上 `zapcast.log` 與 `zapcast.prev.log`。
+3. 或到 設定 → 進階 →「記錄檔」按 **打開資料夾**，附上 `zapcast.log` 與 `zapcast.prev.log`。
 
 診斷檔會拿掉 PIN、配對金鑰、網頁代碼與權杖。請不要另外貼上 `settings.json`。
 
