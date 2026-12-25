@@ -35,9 +35,9 @@ Linux / macOS 請先安裝系統的 FFmpeg（套件內的 `zapcast` 啟動器會
 
 - Windows 硬體編碼可用時，擷取畫面可留在 GPU 上轉成 NV12 再編碼；軟體編碼與游標畫進畫面時仍走 CPU。
 - 解碼是 FFmpeg 軟體解碼，高解析度時接收端 CPU 會比較吃重。
-- AirPlay 需要自行安裝 UxPlay；畫面在 UxPlay 自己的視窗。
+- AirPlay 需要自行安裝 UxPlay；畫面顯示在 ZapCast 視窗內。
 - 尚未程式碼簽章。
-- Miracast、延伸桌面、Android 都在之後的階段。
+- Miracast 和 Android TV 已經可以測試，不同網卡與電視晶片的相容性還在確認。
 
 更完整的清單見 `ALPHA.md`。
 
