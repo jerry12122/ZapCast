@@ -29,6 +29,7 @@ class SessionManager(var confirmRequired: Boolean) {
         SessionState.Idle -> null
     }
 
+    @Synchronized
     fun request(src: Source): List<SessionAction> {
         val out = ArrayList<SessionAction>()
         val current = when (val s = state) {
@@ -58,6 +59,7 @@ class SessionManager(var confirmRequired: Boolean) {
         return out
     }
 
+    @Synchronized
     fun answer(id: Long, accept: Boolean): List<SessionAction> {
         val s = state
         if (s is SessionState.Pending && s.request.id == id) {
@@ -71,6 +73,7 @@ class SessionManager(var confirmRequired: Boolean) {
         return emptyList()
     }
 
+    @Synchronized
     fun ended(id: Long): List<SessionAction> {
         return when (val s = state) {
             is SessionState.Active -> if (s.source.id == id) {

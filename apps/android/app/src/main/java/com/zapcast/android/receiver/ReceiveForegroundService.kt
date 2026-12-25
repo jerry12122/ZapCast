@@ -8,6 +8,7 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.zapcast.android.MainActivity
 import com.zapcast.android.Prefs
@@ -30,13 +31,15 @@ import java.util.concurrent.TimeUnit
 
 class ReceiveForegroundService : Service() {
     private var server: ViewerServer? = null
+    private var web: WebReceiver? = null
     private var nsd: NsdHelper? = null
     // Wi-Fi power saving holds packets back for up to 100 ms or more, which shows as stutter.
-    private val wifiLock by lazy {
+    // Not every TV knows the low-latency kind, so hold the older one as well.
+    private val wifiLocks by lazy {
         @Suppress("DEPRECATION")
-        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager).createWifiLock(mode, "zapcast-cast")
-            .apply { setReferenceCounted(false) }
+        val modes = listOfNotNull(WifiManager.WIFI_MODE_FULL_HIGH_PERF, if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else null)
+        val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+        modes.map { m -> wifi.createWifiLock(m, "zapcast-cast-$m").apply { setReferenceCounted(false) } }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -82,17 +85,18 @@ class ReceiveForegroundService : Service() {
                 return accepted
             }
             override fun onCasting(info: IncomingStart) {
-                wifiLock.acquire()
+                wifiLocks.forEach { it.acquire() }
                 ReceiveBus.casting(info)
             }
             override fun onVideo(frame: Frame, codec: VideoCodec): Boolean = ReceiveBus.video(frame, codec)
             override fun onAudio(frame: Frame) { ReceiveBus.audio(frame) }
-            override fun onCursor(update: CursorUpdate) {}
+            override fun onCursor(update: CursorUpdate) { ReceiveBus.onCursor?.invoke(update) }
             override fun onStats(lossPct: Float, kbps: Int, fps: Float) { ReceiveBus.stats(lossPct, kbps, fps) }
             override fun onEnded() {
-                wifiLock.release()
+                releaseWifi()
                 ReceiveBus.ended()
             }
+            override fun onLog(message: String) { Log.i("ZapCast", message) }
             override fun onBusyBy(name: String?) {
                 ReceiveBus.busyBy = name
                 publish()
@@ -112,14 +116,18 @@ class ReceiveForegroundService : Service() {
         server = srv
         ReceiveBus.port = srv.port
         srv.start()
+        if (prefs.webReceive && WebNative.available) {
+            // The fixed PIN is the browser's code too, so there is only one number to know.
+            val code = if (prefs.pinMode == PinMode.Fixed) prefs.fixedPin.ifEmpty { null } else null
+            web = WebReceiver(applicationContext, srv, callbacks, prefs.deviceName, code).also { it.start() }
+        }
         nsd = NsdHelper(this)
         publish()
         ReceiveBus.standby(callbacks.currentPin())
         return START_STICKY
     }
 
-    // No cursor overlay: the sender then draws the pointer into the picture itself.
-    private fun receiveCaps() = Zapcast.localCaps(hevc = VideoDecoder.hasHevc, cursorOverlay = false)
+    private fun receiveCaps() = Zapcast.localCaps(hevc = VideoDecoder.hasHevc)
 
     private fun publish() {
         val prefs = Prefs(this)
@@ -139,10 +147,14 @@ class ReceiveForegroundService : Service() {
 
     private fun shutdown() {
         nsd?.unpublish()
+        web?.stop()
+        web = null
         server?.stop()
         server = null
-        if (wifiLock.isHeld) wifiLock.release()
+        releaseWifi()
     }
+
+    private fun releaseWifi() = wifiLocks.forEach { if (it.isHeld) it.release() }
 
     override fun onDestroy() {
         shutdown()
@@ -175,6 +187,7 @@ object ReceiveBus {
     @Volatile var onCasting: ((IncomingStart) -> Unit)? = null
     @Volatile var onVideo: ((Frame, VideoCodec) -> Boolean)? = null
     @Volatile var onAudio: ((Frame) -> Unit)? = null
+    @Volatile var onCursor: ((CursorUpdate) -> Unit)? = null
     @Volatile var onStats: ((Float, Int, Float) -> Unit)? = null
     @Volatile var onEnded: (() -> Unit)? = null
     /** The cast on screen, for a screen that opens while one is already running. */

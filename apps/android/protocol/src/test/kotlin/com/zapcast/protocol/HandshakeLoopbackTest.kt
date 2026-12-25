@@ -160,4 +160,57 @@ class HandshakeLoopbackTest {
         assertTrue(ended.get()?.contains("結束了接收") == true, "sender was told: ${ended.get()}")
         viewer.stop()
     }
+
+    @Test
+    fun aBrowserCastAndANativeOneTakeTurns() {
+        val answer = java.util.concurrent.atomic.AtomicBoolean(true)
+        val standby = java.util.concurrent.atomic.AtomicInteger()
+        val callbacks = object : ViewerCallbacks {
+            override fun onStandby(pin: String?) {}
+            override fun onNeedConfirm(name: String) = answer.get()
+            override fun onCasting(info: IncomingStart) {}
+            override fun onVideo(frame: Frame, codec: VideoCodec) = true
+            override fun onAudio(frame: Frame) {}
+            override fun onCursor(update: CursorUpdate) {}
+            override fun onEnded() { standby.incrementAndGet() }
+            override fun onBusyBy(name: String?) {}
+            override fun currentPin(): String? = null
+        }
+        val viewer = ViewerServer(ViewerIdentity("view-4", "TV", confirmRequired = true), callbacks, preferredPort = 0)
+        viewer.start()
+        val casting = CountDownLatch(1)
+        val pubEnded = AtomicReference<String>()
+        val pub = PublisherSession(PublisherIdentity("pub-4", "Phone"), "127.0.0.1", viewer.port, "view-4", "TV", TrustStore()) { ev ->
+            when (ev) {
+                is PublisherEvent.Casting -> casting.countDown()
+                is PublisherEvent.Ended -> pubEnded.set(ev.reason)
+                else -> {}
+            }
+        }
+        val t = Thread { pub.run(CastParams(VideoCodec.H264, 640, 360, 30, 2000, false, "test")) }
+        t.start()
+        assertTrue(casting.await(8, TimeUnit.SECONDS))
+
+        val out = AtomicReference<String>()
+        answer.set(false)
+        val refused = viewer.Guest("Safari") { out.set(it) }
+        assertTrue(refused.enter() != null && !refused.onScreen)
+        refused.leave()
+        assertTrue(t.isAlive && viewer.busyBy == "Phone", "a refused cast must not disturb the running one")
+
+        answer.set(true)
+        val guest = viewer.Guest("Safari") { out.set(it) }
+        assertTrue(guest.enter() == null && guest.onScreen && viewer.busyBy == "Safari")
+        t.join(3000)
+        assertTrue(pubEnded.get()?.contains("Safari") == true, "sender was told: ${pubEnded.get()}")
+        Thread.sleep(300)
+        assertTrue(standby.get() == 0 && viewer.busyBy == "Safari", "the old cast must not clear the new one")
+
+        viewer.endCast()
+        Thread.sleep(200)
+        assertTrue(out.get()?.contains("結束了接收") == true)
+        guest.leave()
+        assertTrue(standby.get() == 1 && viewer.busyBy == null)
+        viewer.stop()
+    }
 }

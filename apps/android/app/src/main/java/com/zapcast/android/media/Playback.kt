@@ -15,6 +15,9 @@ class Playback(private val onUnplayable: (IncomingStart) -> Unit) {
     @Volatile private var info: IncomingStart? = null
     private var decoder: VideoDecoder? = null
     private var needKeyframe = true
+    private var turns = 0
+    /** A decoder froze or broke down here before: no more low-latency settings. */
+    private var playSafe = false
     private val audioLock = Any()
     private var audio: AudioPlayer? = null
     private var audioFailed = false
@@ -32,12 +35,23 @@ class Playback(private val onUnplayable: (IncomingStart) -> Unit) {
         this.info = info
     }
 
+    /** Quarter turns to the right the picture is shown with. */
+    @Synchronized
+    fun turn(turns: Int) {
+        if (turns == this.turns) return
+        stopVideo()
+        this.turns = turns
+    }
+
     /** Returns false when only a keyframe will get the picture going (again). */
     @Synchronized
     fun video(frame: Frame, codec: VideoCodec): Boolean {
         val surface = surface ?: return false
         val info = info ?: return false
-        if (decoder?.let { it.failed || it.codec != codec } == true) stopVideo()
+        decoder?.let {
+            if (it.failed) playSafe = true
+            if (it.failed || it.codec != codec) stopVideo()
+        }
         if (needKeyframe && !frame.keyframe) return false
         val dec = decoder ?: open(surface, info, codec, frame.data) ?: return false
         needKeyframe = !dec.queue(frame.data, frame.ptsUs, frame.keyframe)
@@ -47,7 +61,7 @@ class Playback(private val onUnplayable: (IncomingStart) -> Unit) {
     private fun open(surface: Surface, info: IncomingStart, codec: VideoCodec, keyframe: ByteArray): VideoDecoder? {
         val (csd0, csd1) = Nal.extractCsd(keyframe, codec == VideoCodec.Hevc)
         if (csd0 == null) return null
-        val dec = VideoDecoder(surface, codec, info.width, info.height)
+        val dec = VideoDecoder(surface, codec, info.width, info.height, turns * 90, lowLatency = !playSafe)
         return try {
             dec.start(csd0, csd1)
             decoder = dec
@@ -87,7 +101,7 @@ class Playback(private val onUnplayable: (IncomingStart) -> Unit) {
         }
     }
 
-    fun describe(): String = decoder?.let { "${it.name}  %.0f ms".format(it.decodeMs) } ?: ""
+    fun describe(): String = decoder?.describe() ?: ""
 
     private fun stopVideo() {
         decoder?.stop()

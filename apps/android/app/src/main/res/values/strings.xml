@@ -49,4 +49,13 @@
     <string name="no_network">Not connected to a network</string>
     <string name="unplayable">This device cannot play %1$s. Lower the screen resolution on the sending side and cast again.</string>
     <string name="stats">%1$.0f fps  %2$.1f Mbps  lost %3$.1f%%</string>
+    <string name="browser">Browser</string>
+    <string name="camera_of">%1$s\'s camera</string>
+    <string name="web_title">Cast from a phone or browser</string>
+    <string name="web_hint">Scan to cast a screen or a phone camera, or open this address:</string>
+    <string name="web_code">Code %1$s</string>
+    <string name="web_receive">Let phones and browsers cast with a QR code</string>
+    <string name="keys_phone">Left / Right: rotate\nUp / Down: hide black bars (%1$s)</string>
+    <string name="on">on</string>
+    <string name="off">off</string>
 </resources>

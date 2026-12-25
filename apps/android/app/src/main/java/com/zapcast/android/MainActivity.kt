@@ -2,12 +2,20 @@ package com.zapcast.android
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
+import android.view.PixelCopy
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -16,21 +24,27 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -54,10 +68,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -73,14 +93,28 @@ import com.zapcast.android.discovery.NsdHelper
 import com.zapcast.android.media.Playback
 import com.zapcast.android.receiver.ReceiveBus
 import com.zapcast.android.receiver.ReceiveForegroundService
+import com.zapcast.android.receiver.WebNative
 import com.zapcast.android.sender.CastBus
 import com.zapcast.android.sender.CastForegroundService
+import com.zapcast.protocol.Bars
+import com.zapcast.protocol.BlackBars
+import com.zapcast.protocol.CursorShape
 import com.zapcast.protocol.FoundViewer
 import com.zapcast.protocol.IncomingStart
 import com.zapcast.protocol.PinMode
 import com.zapcast.protocol.PublisherEvent
 import com.zapcast.protocol.Zapcast
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.coroutines.resume
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
@@ -113,6 +147,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        if (prefs.readingBack) {
+            Log.w("ZapCast", "the app went down while reading the picture back: black bars stay from now on")
+            prefs.hideBlackBars = false
+            prefs.readingBack = false
+        }
+        hideBars = prefs.hideBlackBars
+        logLastExit()
         multicast = NetUtil.acquireMulticastLock(this)
         requestNeededPermissions()
         if (isTv) {
@@ -124,6 +165,14 @@ class MainActivity : ComponentActivity() {
                 ZapCastRoot(isTv = isTv, prefs = prefs, activity = this)
             }
         }
+    }
+
+    /** A crash in a driver leaves nothing in our own log; Android remembers it.
+     *  Several, as the receiving service starts again by itself in between. */
+    private fun logLastExit() {
+        if (Build.VERSION.SDK_INT < 30) return
+        val exits = getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(null, 0, 3)
+        for (e in exits) Log.i("ZapCast", "earlier exit: $e")
     }
 
     override fun onDestroy() {
@@ -195,16 +244,38 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    fun readingBack(on: Boolean) {
+        if (prefs.readingBack != on) prefs.readingBack = on
+    }
+
     /** OK / Info on the remote, while a cast is showing. */
     var showStats by mutableStateOf(false)
         private set
 
+    /**
+     * Whether the picture comes from a phone, or a browser on one. A computer's is never sideways,
+     * and tells itself apart by sending its pointer separately.
+     */
+    var fromPhone by mutableStateOf(true)
+    /** Quarter turns to the right. A phone browser always sends its screen upright. */
+    var turns by mutableStateOf(0)
+    var hideBars by mutableStateOf(true)
+        private set
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (ReceiveBus.current != null && keyCode in STATS_KEYS) {
-            showStats = !showStats
-            return true
+        if (ReceiveBus.current == null) return super.onKeyDown(keyCode, event)
+        val left = keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+        val up = keyCode == KeyEvent.KEYCODE_DPAD_UP
+        when {
+            keyCode in STATS_KEYS -> showStats = !showStats
+            fromPhone && (left || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) -> turns = (turns + if (left) 3 else 1) % 4
+            fromPhone && (up || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) -> {
+                hideBars = !hideBars
+                prefs.hideBlackBars = hideBars
+            }
+            else -> return super.onKeyDown(keyCode, event)
         }
-        return super.onKeyDown(keyCode, event)
+        return true
     }
 
     private companion object {
@@ -347,14 +418,23 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
     var confirmName by remember { mutableStateOf<String?>(null) }
     var confirmCb by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
     var address by remember { mutableStateOf("") }
+    // The link for the QR code and the code to type.
+    var web by remember { mutableStateOf<Pair<String, String>?>(null) }
     var settingsOpen by remember { mutableStateOf(false) }
     var unplayable by remember { mutableStateOf<IncomingStart?>(null) }
     var stats by remember { mutableStateOf("") }
+    var pointer by remember { mutableStateOf<Pointer?>(null) }
     val playback = remember { Playback { info -> activity.runOnUiThread { unplayable = info } } }
 
     DisposableEffect(Unit) {
         fun show(info: IncomingStart?) {
+            if (info?.publisherId != casting?.publisherId) {
+                activity.fromPhone = true
+                activity.turns = 0
+                playback.turn(0)
+            }
             casting = info
+            if (info == null) pointer = null
             unplayable = null
             stats = ""
             // Turns off the TV's own picture smoothing, which adds a noticeable delay.
@@ -378,6 +458,21 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
         }
         ReceiveBus.onVideo = playback::video
         ReceiveBus.onAudio = playback::audio
+        var shape: CursorShape? = null
+        var image: ImageBitmap? = null
+        ReceiveBus.onCursor = { u ->
+            u.shape?.let { s ->
+                // Only the first time does a shape come with its pixels.
+                if (!s.isReference()) shape = s.also { image = pointerImage(it) }
+            }
+            val s = shape
+            val i = image
+            val next = if (u.visible && s != null && i != null) Pointer(i, u.x - s.hotspotX, u.y - s.hotspotY) else null
+            activity.runOnUiThread {
+                pointer = next
+                activity.fromPhone = false
+            }
+        }
         ReceiveBus.onStats = { loss, kbps, fps ->
             val text = activity.getString(R.string.stats, fps, kbps / 1000f, loss) + "\n" + playback.describe()
             activity.runOnUiThread { stats = text }
@@ -390,6 +485,7 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
             ReceiveBus.confirmHandler = null
             ReceiveBus.onVideo = null
             ReceiveBus.onAudio = null
+            ReceiveBus.onCursor = null
             ReceiveBus.onStats = null
             playback.end()
         }
@@ -397,7 +493,9 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
     // A TV is often on before its network is, and the address can change later.
     LaunchedEffect(Unit) {
         while (true) {
-            address = NetUtil.ipv4Addresses().firstOrNull()?.let { "$it:${ReceiveBus.port}" } ?: ""
+            val ip = NetUtil.ipv4Addresses().firstOrNull()
+            address = ip?.let { "$it:${ReceiveBus.port}" } ?: ""
+            web = ip?.takeIf { WebNative.available }?.let(WebNative::info)?.split('\n')?.let { it[0] to it[1] }
             delay(3_000)
         }
     }
@@ -406,24 +504,18 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         casting?.let { info ->
-            AndroidView(
-                factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) { playback.setSurface(holder.surface) }
-                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-                            override fun surfaceDestroyed(holder: SurfaceHolder) { playback.setSurface(null) }
-                        })
-                    }
-                },
-                modifier = Modifier.align(Alignment.Center).aspectRatio(info.width.toFloat() / info.height.coerceAtLeast(1)),
-            )
+            CastPicture(info, playback, pointer, activity)
             var labelShown by remember(info.publisherId) { mutableStateOf(true) }
-            LaunchedEffect(info.publisherId) { delay(5_000); labelShown = false }
+            LaunchedEffect(info.publisherId, activity.turns, activity.hideBars) {
+                labelShown = true
+                delay(5_000)
+                labelShown = false
+            }
             val overlay = Modifier.padding(16.dp).background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp)
             if (labelShown) {
                 Text(
-                    stringResource(R.string.casting_from, info.publisherName) + "\n" + stringResource(R.string.back_stop),
+                    stringResource(R.string.casting_from, info.publisherName) + "\n" + stringResource(R.string.back_stop) +
+                        if (isTv && activity.fromPhone) "\n" + stringResource(R.string.keys_phone, stringResource(if (activity.hideBars) R.string.on else R.string.off)) else "",
                     color = Color.White,
                     modifier = Modifier.align(Alignment.TopStart).then(overlay),
                 )
@@ -453,22 +545,40 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
                 if (settingsOpen) {
                     SettingsBlock(prefs) { settingsOpen = false; activity.restartReceive() }
                 } else {
-                    Text(stringResource(R.string.standby_title), color = Color.White, fontSize = if (isTv) 40.sp else 28.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(12.dp))
-                    Text(prefs.deviceName, color = Color(0xFF8E98F0), fontSize = if (isTv) 32.sp else 22.sp)
-                    Text(
-                        if (address.isEmpty()) stringResource(R.string.no_network) else "${stringResource(R.string.local_ip)}  $address",
-                        color = Color(0xFFB8C0D0),
-                        fontSize = if (isTv) 22.sp else 16.sp,
-                    )
-                    pin?.let {
-                        Spacer(Modifier.height(16.dp))
-                        Text("${stringResource(R.string.pin_label)}  $it", color = Color.White, fontSize = if (isTv) 48.sp else 32.sp, fontWeight = FontWeight.Bold)
+                    val about = @Composable {
+                        Text(stringResource(R.string.standby_title), color = Color.White, fontSize = if (isTv) 40.sp else 28.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(12.dp))
+                        Text(prefs.deviceName, color = Color(0xFF8E98F0), fontSize = if (isTv) 32.sp else 22.sp)
+                        Text(
+                            if (address.isEmpty()) stringResource(R.string.no_network) else "${stringResource(R.string.local_ip)}  $address",
+                            color = Color(0xFFB8C0D0),
+                            fontSize = if (isTv) 22.sp else 16.sp,
+                        )
+                        pin?.let {
+                            Spacer(Modifier.height(16.dp))
+                            Text("${stringResource(R.string.pin_label)}  $it", color = Color.White, fontSize = if (isTv) 48.sp else 32.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.height(24.dp))
+                        Text(stringResource(R.string.scan_hint), color = Color(0xFF9AA3B5), fontSize = if (isTv) 18.sp else 14.sp)
+                        Spacer(Modifier.height(32.dp))
+                        val settings = remember { FocusRequester() }
+                        // Or the first press after a cast would only bring the focus back.
+                        if (isTv) LaunchedEffect(Unit) { settings.requestFocus() }
+                        FocusButton(stringResource(R.string.settings), Modifier.focusRequester(settings)) { settingsOpen = true }
                     }
-                    Spacer(Modifier.height(24.dp))
-                    Text(stringResource(R.string.scan_hint), color = Color(0xFF9AA3B5), fontSize = if (isTv) 18.sp else 14.sp)
-                    Spacer(Modifier.height(32.dp))
-                    FocusButton(stringResource(R.string.settings)) { settingsOpen = true }
+                    val card = web
+                    if (isTv && card != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(48.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) { about() }
+                            WebCard(card.first, card.second)
+                        }
+                    } else {
+                        about()
+                        card?.let {
+                            Spacer(Modifier.height(24.dp))
+                            WebCard(it.first, it.second)
+                        }
+                    }
                 }
             }
         }
@@ -476,7 +586,7 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
             val accept = remember { FocusRequester() }
             LaunchedEffect(name) { accept.requestFocus() }
             Column(
-                Modifier.align(Alignment.Center).background(Color(0xFF1B2430), RoundedCornerShape(16.dp)).padding(24.dp),
+                Modifier.align(Alignment.Center).background(Color(0xFF1B2430), RoundedCornerShape(16.dp)).border(2.dp, Color(0xFF8E98F0), RoundedCornerShape(16.dp)).padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(stringResource(R.string.incoming, name), color = Color.White, fontSize = 20.sp)
@@ -488,6 +598,114 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
             }
         }
     }
+}
+
+/** The picture, as large as fits, with the sender's black bars pushed off the edges. */
+@Composable
+private fun CastPicture(info: IncomingStart, playback: Playback, pointer: Pointer?, activity: MainActivity) {
+    val turns = activity.turns
+    val (w, h) = if (turns % 2 == 1) info.height to info.width else info.width to info.height
+    var view by remember { mutableStateOf<SurfaceView?>(null) }
+    var bars by remember(info, turns) { mutableStateOf(Bars()) }
+    val hide = activity.fromPhone && activity.hideBars
+    LaunchedEffect(turns) { playback.turn(turns) }
+    // However the cast ends, the app is still here.
+    DisposableEffect(Unit) { onDispose { activity.readingBack(false) } }
+    LaunchedEffect(view, info, turns, hide) {
+        bars = Bars()
+        val v = view
+        if (!hide || v == null) return@LaunchedEffect
+        // Small is enough to find a bar with, and cheap to copy.
+        val k = min(1f, 320f / max(w, h))
+        val small = Bitmap.createBitmap((w * k).toInt().coerceAtLeast(1), (h * k).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val px = IntArray(small.width * small.height)
+        val finder = BlackBars()
+        var copies = 0
+        while (true) {
+            delay(250)
+            if (copies == 0) activity.readingBack(true)
+            if (!v.copyTo(small)) continue
+            if (++copies == 20) activity.readingBack(false)
+            bars = withContext(Dispatchers.Default) {
+                small.getPixels(px, 0, small.width, 0, 0, small.width, small.height)
+                finder.observe(SystemClock.elapsedRealtime(), small.width, small.height) { x, y ->
+                    val c = px[y * small.width + x]
+                    (AndroidColor.red(c) * 77 + AndroidColor.green(c) * 150 + AndroidColor.blue(c) * 29) shr 8
+                }
+            }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
+        val fit = min(maxWidth.value / w, maxHeight.value / h)
+        val zoom by animateFloatAsState(bars.zoom(w.toFloat(), h.toFloat(), maxWidth.value, maxHeight.value), tween(250), label = "bars")
+        val size = Modifier.requiredSize((w * fit * zoom).dp, (h * fit * zoom).dp)
+        AndroidView(
+            factory = { ctx ->
+                SurfaceView(ctx).apply {
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) { playback.setSurface(holder.surface) }
+                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+                        override fun surfaceDestroyed(holder: SurfaceHolder) { playback.setSurface(null) }
+                    })
+                    view = this
+                }
+            },
+            modifier = size,
+        )
+        // The pointer is in pixels of the sender's screen. When a slow network makes it send a
+        // smaller picture, that is still the size the cast began with.
+        val screen = remember(info.publisherId) { info }
+        val scr = if (abs(screen.width.toFloat() / screen.height - info.width.toFloat() / info.height) < 0.02f && screen.width > info.width) screen else info
+        Canvas(size.clipToBounds()) {
+            pointer?.let { p ->
+                scale(this.size.width / scr.width, this.size.height / scr.height, Offset.Zero) {
+                    drawImage(p.image, Offset(p.x.toFloat(), p.y.toFloat()))
+                }
+            }
+        }
+    }
+}
+
+/** Returns false when there is nothing to copy yet, or the device does not let us. */
+private suspend fun SurfaceView.copyTo(to: Bitmap): Boolean = suspendCancellableCoroutine { done ->
+    try {
+        PixelCopy.request(this, to, { done.resume(it == PixelCopy.SUCCESS) }, Handler(Looper.getMainLooper()))
+    } catch (_: IllegalArgumentException) {
+        done.resume(false)
+    }
+}
+
+@Composable
+private fun WebCard(url: String, code: String) {
+    val qr = remember(url) {
+        val dark = WebNative.qr(url)
+        val n = sqrt(dark.size.toFloat()).toInt()
+        if (n == 0) return@remember null
+        val argb = IntArray(n * n) { if (dark[it] == 1.toByte()) AndroidColor.BLACK else AndroidColor.WHITE }
+        Bitmap.createBitmap(argb, n, n, Bitmap.Config.ARGB_8888).asImageBitmap()
+    } ?: return
+    Column(
+        Modifier.background(Color(0xFF1B2430), RoundedCornerShape(16.dp)).padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(stringResource(R.string.web_title), color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        // Scanners need the white margin.
+        Image(qr, null, Modifier.background(Color.White, RoundedCornerShape(8.dp)).padding(20.dp).size(200.dp), filterQuality = FilterQuality.None)
+        Text(stringResource(R.string.web_hint), color = Color(0xFF9AA3B5), fontSize = 14.sp)
+        Text(url.substringBefore("/?"), color = Color.White, fontSize = 18.sp)
+        Text(stringResource(R.string.web_code, code), color = Color.White, fontSize = 18.sp)
+    }
+}
+
+private class Pointer(val image: ImageBitmap, val x: Int, val y: Int)
+
+private fun pointerImage(s: CursorShape): ImageBitmap? {
+    if (s.width !in 1..512 || s.height !in 1..512 || s.pixels.size != s.width * s.height * 4) return null
+    // BGRA bytes are an ARGB int in little-endian order.
+    val argb = IntArray(s.width * s.height)
+    ByteBuffer.wrap(s.pixels).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(argb)
+    return Bitmap.createBitmap(argb, s.width, s.height, Bitmap.Config.ARGB_8888).asImageBitmap()
 }
 
 /** A button whose focus can be made out from the sofa. */
@@ -507,6 +725,7 @@ private fun SettingsBlock(prefs: Prefs, onSaved: () -> Unit) {
     var pinMode by remember { mutableStateOf(prefs.pinMode) }
     var pin by remember { mutableStateOf(prefs.fixedPin) }
     var confirm by remember { mutableStateOf(prefs.confirmRequired) }
+    var web by remember { mutableStateOf(prefs.webReceive) }
     // Not the name field: on a TV, focusing that opens the keyboard over the page.
     val first = remember { FocusRequester() }
     LaunchedEffect(Unit) { first.requestFocus() }
@@ -522,29 +741,38 @@ private fun SettingsBlock(prefs: Prefs, onSaved: () -> Unit) {
         if (pinMode == PinMode.Fixed) {
             OutlinedTextField(pin, { if (it.length <= 4) pin = it.filter { ch -> ch.isDigit() } }, label = { Text(stringResource(R.string.pin_label)) }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
         }
-        // Kept short and to the left: "down" on a remote goes by the distance between centres,
-        // and would skip a switch at the far edge or a full-width row.
-        var confirmFocused by remember { mutableStateOf(false) }
-        Row(
-            Modifier
-                .padding(vertical = 8.dp)
-                .border(if (confirmFocused) 2.dp else 0.dp, if (confirmFocused) Color.White else Color.Transparent, RoundedCornerShape(12.dp))
-                .onFocusChanged { confirmFocused = it.isFocused }
-                .toggleable(confirm) { confirm = it }
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(stringResource(R.string.confirm_cast), color = Color.White)
-            Switch(confirm, null)
-        }
+        FocusSwitch(stringResource(R.string.confirm_cast), confirm) { confirm = it }
+        if (WebNative.available) FocusSwitch(stringResource(R.string.web_receive), web) { web = it }
         FocusButton(stringResource(R.string.save)) {
             prefs.deviceName = name
             prefs.pinMode = pinMode
             prefs.fixedPin = pin
             prefs.confirmRequired = confirm
+            prefs.webReceive = web
             onSaved()
         }
+    }
+}
+
+/**
+ * Kept short and to the left: "down" on a remote goes by the distance between centres, and would
+ * skip a switch at the far edge or a full-width row.
+ */
+@Composable
+private fun FocusSwitch(label: String, on: Boolean, onChange: (Boolean) -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .padding(vertical = 8.dp)
+            .border(if (focused) 2.dp else 0.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(12.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .toggleable(on, onValueChange = onChange)
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = Color.White)
+        Switch(on, null)
     }
 }
 

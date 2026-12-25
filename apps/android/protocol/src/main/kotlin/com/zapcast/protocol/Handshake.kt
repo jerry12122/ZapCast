@@ -322,6 +322,7 @@ interface ViewerCallbacks {
     fun currentPin(): String?
     fun onPaired(deviceId: String, name: String, key: ByteArray) {}
     fun onStats(lossPct: Float, kbps: Int, fps: Float) {}
+    fun onLog(message: String) {}
 }
 
 /**
@@ -337,7 +338,7 @@ class ViewerServer(
     private val server = Conn.listen(preferredPort)
     val port: Int = server.localPort
     private val nextId = java.util.concurrent.atomic.AtomicLong(1)
-    private val conns = HashMap<Long, Conn>()
+    private val peers = HashMap<Long, Peer>()
     @Volatile var busyBy: String? = null
         private set
     @Volatile var pairingPin: String? = null
@@ -352,18 +353,87 @@ class ViewerServer(
     fun stop() {
         stop.set(true)
         try { server.close() } catch (_: Exception) {}
-        synchronized(conns) { conns.values.forEach { it.shutdown() } }
+        livePeers().forEach { if (it is NativePeer) it.conn.shutdown() else it.end("接收端已關閉") }
     }
 
     /** Ends the current cast from this side, and says so to the sender. */
     fun endCast() {
-        Thread {
-            val live = synchronized(conns) { conns.values.toList() }
-            for (c in live) {
-                try { c.send(Message.Rejected("對方結束了接收")) } catch (_: Exception) {}
-                c.shutdown()
+        Thread { livePeers().forEach { it.end("對方結束了接收") } }.start()
+    }
+
+    private fun livePeers() = synchronized(peers) { peers.values.toList() }
+
+    /** Whoever is casting, or asking to. */
+    private interface Peer {
+        /** Another cast takes the screen. */
+        fun preempted(by: String)
+        fun end(reason: String)
+    }
+
+    private class NativePeer(val conn: Conn) : Peer {
+        override fun preempted(by: String) {
+            try { conn.send(Message.Preempted(by)) } catch (_: Exception) {}
+        }
+        override fun end(reason: String) {
+            try { conn.send(Message.Rejected(reason)) } catch (_: Exception) {}
+            conn.shutdown()
+        }
+    }
+
+    /**
+     * A cast that arrives by another road (a browser) and takes its turn like the others.
+     * [onOut] is told why when it loses the screen or is ended here. Always call [leave].
+     */
+    inner class Guest(private val name: String, onOut: (String) -> Unit) {
+        private val id = nextId.getAndIncrement()
+        private val peer = object : Peer {
+            override fun preempted(by: String) = onOut("已被 $by 搶佔")
+            override fun end(reason: String) = onOut(reason)
+        }
+        val onScreen get() = this@ViewerServer.onScreen == id
+
+        /** Returns why not, or null when it may show. Can wait for someone to answer. */
+        fun enter(): String? {
+            synchronized(peers) { peers[id] = peer }
+            val refused = admit(Source(id, ProtocolKind.Web, MediaKind.Mirror, name))
+            if (refused == null) present(id, name)
+            return refused
+        }
+
+        fun leave() = this@ViewerServer.leave(id)
+    }
+
+    /** Asks whether [src] may have the screen, and tells whoever had it. Returns why not. */
+    private fun admit(src: Source): String? {
+        fun preempt(a: SessionAction) {
+            if (a is SessionAction.Preempt) synchronized(peers) { peers[a.old.id] }?.preempted(a.by)
+        }
+        for (a in manager.request(src)) {
+            preempt(a)
+            if (a is SessionAction.AskConfirm) {
+                val answered = manager.answer(src.id, callbacks.onNeedConfirm(src.name))
+                // Empty when someone else asked in the meantime.
+                if (answered.none { it is SessionAction.Present }) return "對方拒絕了投影"
+                answered.forEach(::preempt)
             }
-        }.start()
+        }
+        return null
+    }
+
+    private fun present(id: Long, name: String) {
+        busyBy = name
+        callbacks.onBusyBy(name)
+        onScreen = id
+    }
+
+    private fun leave(id: Long) {
+        synchronized(peers) { peers.remove(id) }
+        if (manager.ended(id).any { it is SessionAction.ShowStandby }) {
+            busyBy = null
+            callbacks.onBusyBy(null)
+            callbacks.onEnded()
+            callbacks.onStandby(callbacks.currentPin())
+        }
     }
 
     fun answerConfirm(accept: Boolean) {
@@ -380,7 +450,8 @@ class ViewerServer(
             Thread({
                 try {
                     handle(Conn.wrap(sock))
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    callbacks.onLog("connection from ${sock.inetAddress?.hostAddress} ended: $e")
                 }
             }, "zapcast-viewer-conn").apply { isDaemon = true; start() }
         }
@@ -466,18 +537,11 @@ class ViewerServer(
         val peerMinor = authenticatedPeerMinor(hello.protoMinor, st.protoMinor)
         val useEnc = mediaEncryptionEnabled(pairingKey != null, Zapcast.PROTO_MINOR, peerMinor, hello.caps, identity.caps)
         val id = nextId.getAndIncrement()
-        synchronized(conns) { conns[id] = conn }
+        synchronized(peers) { peers[id] = NativePeer(conn) }
         try {
             session(conn, id, hello, st, useEnc, pairingKey)
         } finally {
-            synchronized(conns) { conns.remove(id) }
-            val acts = manager.ended(id)
-            if (acts.any { it is SessionAction.ShowStandby }) {
-                busyBy = null
-                callbacks.onBusyBy(null)
-                callbacks.onEnded()
-                callbacks.onStandby(callbacks.currentPin())
-            }
+            leave(id)
             conn.shutdown()
         }
     }
@@ -490,40 +554,11 @@ class ViewerServer(
         useEncryption: Boolean,
         pairingKey: ByteArray?,
     ) {
-        val src = Source(id, ProtocolKind.Native, MediaKind.Mirror, hello.name)
-        val acts = manager.request(src)
-        for (a in acts) {
-            when (a) {
-                is SessionAction.Preempt -> {
-                    synchronized(conns) { conns[a.old.id] }?.let {
-                        try { it.send(Message.Preempted(a.by)) } catch (_: Exception) {}
-                    }
-                }
-                is SessionAction.AskConfirm -> {
-                    val ok = callbacks.onNeedConfirm(hello.name)
-                    val answered = manager.answer(id, ok)
-                    if (answered.any { it is SessionAction.Reject }) {
-                        conn.send(Message.Rejected("對方拒絕了投影"))
-                        return
-                    }
-                    for (b in answered) {
-                        if (b is SessionAction.Preempt) {
-                            synchronized(conns) { conns[b.old.id] }?.let {
-                                try { it.send(Message.Preempted(b.by)) } catch (_: Exception) {}
-                            }
-                        }
-                    }
-                }
-                is SessionAction.Reject -> {
-                    conn.send(Message.Rejected("busy"))
-                    return
-                }
-                else -> {}
-            }
+        admit(Source(id, ProtocolKind.Native, MediaKind.Mirror, hello.name))?.let {
+            conn.send(Message.Rejected(it))
+            return
         }
-        busyBy = hello.name
-        callbacks.onBusyBy(hello.name)
-        onScreen = id
+        present(id, hello.name)
         val info = IncomingStart(start.codec, start.width, start.height, start.fps, start.audio, hello.name, hello.deviceId)
         callbacks.onCasting(info)
 
@@ -632,7 +667,10 @@ class ViewerServer(
                 }
                 try {
                     when (val m = conn.recv()) {
-                        Message.Stop, Message.SourceEnded -> return
+                        Message.Stop, Message.SourceEnded -> {
+                            callbacks.onLog("${hello.name} stopped casting")
+                            return
+                        }
                         is Message.Ping -> {
                             lastHeard = System.currentTimeMillis()
                             conn.send(Message.Pong(m.t1, nowUs(), nowUs()))
@@ -652,9 +690,8 @@ class ViewerServer(
                         else -> lastHeard = System.currentTimeMillis()
                     }
                 } catch (e: SignalError) {
-                    if (isTimeout(e)) {
-                        if (System.currentTimeMillis() - lastHeard > 5_000) return
-                    } else {
+                    if (!isTimeout(e) || System.currentTimeMillis() - lastHeard > 5_000) {
+                        callbacks.onLog("lost ${hello.name}: ${e.message}")
                         return
                     }
                 }

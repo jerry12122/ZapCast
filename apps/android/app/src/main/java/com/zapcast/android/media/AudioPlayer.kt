@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -14,6 +15,7 @@ class AudioPlayer {
     private var track: AudioTrack? = null
     private var drainer: Thread? = null
     private val running = AtomicBoolean(false)
+    @Volatile private var newestUs = 0L
 
     fun start() {
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, 48_000, 2)
@@ -56,10 +58,15 @@ class AudioPlayer {
         val dec = decoder ?: return
         val ix = try { dec.dequeueInputBuffer(5_000) } catch (_: Exception) { return }
         if (ix < 0) return
-        val buf = dec.getInputBuffer(ix) ?: return
-        buf.clear()
-        buf.put(opus)
-        dec.queueInputBuffer(ix, 0, opus.size, ptsUs, 0)
+        try {
+            val buf = dec.getInputBuffer(ix) ?: return
+            buf.clear()
+            buf.put(opus)
+            dec.queueInputBuffer(ix, 0, opus.size, ptsUs, 0)
+            newestUs = ptsUs
+        } catch (e: RuntimeException) {
+            Log.w("ZapCast", "sound packet skipped", e)
+        }
     }
 
     fun stop() {
@@ -81,7 +88,8 @@ class AudioPlayer {
             val ix = try { dec.dequeueOutputBuffer(info, 10_000) } catch (_: Exception) { break }
             if (ix >= 0) {
                 val buf = dec.getOutputBuffer(ix)
-                if (buf != null && info.size > 0) {
+                // What piled up during a hiccup is left out, or the sound would stay behind for good.
+                if (buf != null && info.size > 0 && newestUs - info.presentationTimeUs < MAX_BEHIND_US) {
                     val pcm = ByteArray(info.size)
                     buf.position(info.offset)
                     buf.get(pcm)
@@ -93,6 +101,8 @@ class AudioPlayer {
     }
 
     companion object {
+        private const val MAX_BEHIND_US = 200_000L
+
         fun opusHead(): ByteArray {
             val b = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN)
             b.put("OpusHead".toByteArray(Charsets.US_ASCII))
