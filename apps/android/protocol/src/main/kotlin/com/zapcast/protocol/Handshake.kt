@@ -313,13 +313,15 @@ interface ViewerCallbacks {
     fun onStandby(pin: String?)
     fun onNeedConfirm(name: String): Boolean
     fun onCasting(info: IncomingStart)
-    fun onVideo(frame: Frame, codec: VideoCodec)
+    /** Returns false when the picture could not be used and only a keyframe will help. */
+    fun onVideo(frame: Frame, codec: VideoCodec): Boolean
     fun onAudio(frame: Frame)
     fun onCursor(update: CursorUpdate)
     fun onEnded()
     fun onBusyBy(name: String?)
     fun currentPin(): String?
     fun onPaired(deviceId: String, name: String, key: ByteArray) {}
+    fun onStats(lossPct: Float, kbps: Int, fps: Float) {}
 }
 
 /**
@@ -340,6 +342,8 @@ class ViewerServer(
         private set
     @Volatile var pairingPin: String? = null
         private set
+    /** The session on screen; one that was just preempted may still have pictures in flight. */
+    @Volatile private var onScreen = 0L
 
     fun start() {
         Thread({ acceptLoop() }, "zapcast-viewer-accept").apply { isDaemon = true; start() }
@@ -349,6 +353,17 @@ class ViewerServer(
         stop.set(true)
         try { server.close() } catch (_: Exception) {}
         synchronized(conns) { conns.values.forEach { it.shutdown() } }
+    }
+
+    /** Ends the current cast from this side, and says so to the sender. */
+    fun endCast() {
+        Thread {
+            val live = synchronized(conns) { conns.values.toList() }
+            for (c in live) {
+                try { c.send(Message.Rejected("對方結束了接收")) } catch (_: Exception) {}
+                c.shutdown()
+            }
+        }.start()
     }
 
     fun answerConfirm(accept: Boolean) {
@@ -444,7 +459,7 @@ class ViewerServer(
             }
         }
         val st = start!!
-        if (!hello.caps.contains(st.codec.wire) && !identity.caps.contains(st.codec.wire)) {
+        if (!identity.caps.contains(st.codec.wire)) {
             conn.send(Message.Error(ErrorCode.CodecUnsupported, st.codec.wire))
             conn.shutdown(); return
         }
@@ -508,29 +523,44 @@ class ViewerServer(
         }
         busyBy = hello.name
         callbacks.onBusyBy(hello.name)
-        callbacks.onCasting(
-            IncomingStart(start.codec, start.width, start.height, start.fps, start.audio, hello.name, hello.deviceId),
-        )
+        onScreen = id
+        val info = IncomingStart(start.codec, start.width, start.height, start.fps, start.audio, hello.name, hello.deviceId)
+        callbacks.onCasting(info)
 
         val sessionId = SecureRandom().nextInt().toLong() and 0xffffffffL
         val media = if (useEncryption) MediaReceiver.bindAwaitingCrypto(sessionId) else MediaReceiver.bind(sessionId)
         val running = AtomicBoolean(true)
         val codecNow = arrayOf(start.codec)
         val decodedHint = longArrayOf(0)
-        val pump = Thread({
+        Thread({
             val gate = KeyframeGate()
+            var last = -1L
             while (running.get()) {
-                media.videoPoll(20)?.let { frame ->
-                    callbacks.onVideo(frame, codecNow[0])
-                    if (frame.keyframe) gate.onKeyframe()
-                    decodedHint[0]++
+                val frame = media.videoPoll(20)
+                val now = nowUs() / 1000
+                if (frame != null && onScreen == id) {
+                    // Lost on the way or squeezed out of the queue, a missing number means a damaged picture.
+                    if (last >= 0 && frame.frameId != ((last + 1) and 0xffffffffL)) gate.onDamage(now)
+                    last = frame.frameId
+                    if (callbacks.onVideo(frame, codecNow[0])) {
+                        if (frame.keyframe) gate.onKeyframe()
+                        decodedHint[0]++
+                    } else {
+                        gate.requestNow(now)
+                    }
                 }
-                media.audioPoll()?.let { callbacks.onAudio(it) }
+                if (gate.poll(now, media.takeKeyframeLost())) {
+                    try { conn.send(Message.KeyframeRequest) } catch (_: Exception) {}
+                }
+            }
+        }, "zapcast-viewer-video").apply { isDaemon = true; start() }
+        // Apart from the video, so that a slow picture does not make the sound stutter.
+        Thread({
+            while (running.get()) {
+                media.audioPoll(20)?.let { if (onScreen == id) callbacks.onAudio(it) }
                 media.cursorPoll()?.let { f -> CursorUpdate.fromBytes(f.data)?.let { callbacks.onCursor(it) } }
             }
-        }, "zapcast-viewer-media")
-        pump.isDaemon = true
-        pump.start()
+        }, "zapcast-viewer-audio").apply { isDaemon = true; start() }
 
         try {
             if (useEncryption) {
@@ -577,7 +607,6 @@ class ViewerServer(
                 conn.setReadTimeout(200)
             }
 
-            val gate = KeyframeGate()
             var lastStats = System.currentTimeMillis()
             var lastPing = System.currentTimeMillis() - 10_000
             var lastHeard = System.currentTimeMillis()
@@ -598,13 +627,8 @@ class ViewerServer(
                     framesAt = total
                     val kbps = (stats.bytes * 8f / 1000f / dt).toInt()
                     val loss = stats.videoLoss.lossPct()
-                    if (stats.framesDropped > 0) gate.onDamage(nowUs() / 1000)
-                    if (gate.poll(nowUs() / 1000, stats.keyframeLost)) {
-                        conn.send(Message.KeyframeRequest)
-                    }
                     conn.send(Message.Stats(loss, kbps, fps))
-                } else if (gate.poll(nowUs() / 1000, false)) {
-                    conn.send(Message.KeyframeRequest)
+                    if (onScreen == id) callbacks.onStats(loss, kbps, fps)
                 }
                 try {
                     when (val m = conn.recv()) {
@@ -621,6 +645,9 @@ class ViewerServer(
                         is Message.Reconfigure -> {
                             lastHeard = System.currentTimeMillis()
                             codecNow[0] = m.codec
+                            if (onScreen == id) {
+                                callbacks.onCasting(info.copy(codec = m.codec, width = m.width, height = m.height, fps = m.fps))
+                            }
                         }
                         else -> lastHeard = System.currentTimeMillis()
                     }

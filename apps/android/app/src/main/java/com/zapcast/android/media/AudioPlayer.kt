@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AudioPlayer {
     private var decoder: MediaCodec? = null
     private var track: AudioTrack? = null
+    private var drainer: Thread? = null
     private val running = AtomicBoolean(false)
 
     fun start() {
@@ -48,7 +49,7 @@ class AudioPlayer {
         tr.play()
         track = tr
         running.set(true)
-        Thread({ drain() }, "zapcast-audio-play").start()
+        drainer = Thread({ drain() }, "zapcast-audio-play").apply { start() }
     }
 
     fun queue(opus: ByteArray, ptsUs: Long) {
@@ -63,6 +64,8 @@ class AudioPlayer {
 
     fun stop() {
         running.set(false)
+        // It must be out of the track and decoder before they are released.
+        drainer?.join(500)
         try { track?.stop() } catch (_: Exception) {}
         try { track?.release() } catch (_: Exception) {}
         try { decoder?.stop() } catch (_: Exception) {}

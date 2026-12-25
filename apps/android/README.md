@@ -3,7 +3,7 @@
 原生 Android 應用，協議與桌面版 `zapcast-core` / `zapcast-net` 對齊，可與 Windows、macOS、Linux 上的 ZapCast **雙向互通**。
 
 - **手機／平板**：投影端。用 `MediaProjection` 擷取螢幕、`MediaCodec` 硬編 H.264 / HEVC，並可用 `AudioPlaybackCapture` 分享系統聲音。
-- **Android TV / Google TV**：偵測 `FEATURE_LEANBACK` 後進入接收端。待機畫面顯示裝置名稱、本機 IP、PIN 與掃碼提示；`MediaCodec` 硬解到 `SurfaceView`，`AudioTrack` 播放 Opus。
+- **Android TV / Google TV**：偵測 `FEATURE_LEANBACK` 後進入接收端。待機畫面顯示裝置名稱、本機 IP、PIN 與設定；投影中按返回鍵結束、按 OK 鍵顯示解析度、流量、掉包與解碼延遲；`MediaCodec` 硬解到 `SurfaceView`，`AudioTrack` 播放 Opus。
 - 手機也可以切到「接收」。找不到 mDNS 時可手動輸入 IP（跨子網 / ZeroTier）。
 
 本目錄是獨立 Gradle 專案，**不會**加入根目錄 Cargo workspace。

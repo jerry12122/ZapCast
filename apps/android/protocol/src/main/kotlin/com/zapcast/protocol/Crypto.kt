@@ -1,13 +1,7 @@
 package com.zapcast.protocol
 
-import java.security.KeyFactory
-import java.security.KeyPairGenerator
-import java.security.PrivateKey
-import java.security.PublicKey
-import java.security.spec.PKCS8EncodedKeySpec
-import java.security.spec.X509EncodedKeySpec
+import com.google.crypto.tink.subtle.X25519
 import javax.crypto.Cipher
-import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -19,18 +13,13 @@ class DecryptException(message: String) : Exception(message)
 enum class Direction(val id: Int) { Send(0), Recv(1) }
 
 /** Ephemeral X25519 key pair, wire-compatible with `x25519-dalek`. */
-class KeyPairX25519 private constructor(
-    private val privateKey: PrivateKey,
-    val publicBytes: ByteArray,
-) {
+class KeyPairX25519 private constructor(private val privateKey: ByteArray) {
+    val publicBytes: ByteArray = X25519.publicFromPrivate(privateKey)
+
     fun diffieHellman(peerPublic: ByteArray): ByteArray {
         if (peerPublic.size != 32) throw KeyExchangeException("peer public key must be 32 bytes")
         val shared = try {
-            val peer = decodePublic(peerPublic)
-            val ka = KeyAgreement.getInstance("X25519")
-            ka.init(privateKey)
-            ka.doPhase(peer, true)
-            ka.generateSecret()
+            X25519.computeSharedSecret(privateKey, peerPublic)
         } catch (e: Exception) {
             throw KeyExchangeException("peer public key is not contributory")
         }
@@ -41,33 +30,11 @@ class KeyPairX25519 private constructor(
     }
 
     companion object {
-        private val PKCS8_PREFIX = Hex.decode("302e020100300506032b656e04220420")!!
-        private val SPKI_PREFIX = Hex.decode("302a300506032b656e032100")!!
-
-        fun generate(): KeyPairX25519 {
-            val gen = KeyPairGenerator.getInstance("X25519")
-            val kp = gen.generateKeyPair()
-            return KeyPairX25519(kp.private, encodePublic(kp.public))
-        }
+        fun generate(): KeyPairX25519 = KeyPairX25519(X25519.generatePrivateKey())
 
         fun fromPrivate(secret: ByteArray): KeyPairX25519 {
             require(secret.size == 32)
-            val kf = KeyFactory.getInstance("X25519")
-            val priv = kf.generatePrivate(PKCS8EncodedKeySpec(PKCS8_PREFIX + secret))
-            // Derive public by DH with the base point via KeyPairGenerator is not available;
-            // Java does not expose public from private easily. Callers that need a public
-            // key should use generate(). This helper is unused on the wire path.
-            return KeyPairX25519(priv, ByteArray(32))
-        }
-
-        fun encodePublic(pub: PublicKey): ByteArray {
-            val enc = pub.encoded
-            return enc.copyOfRange(enc.size - 32, enc.size)
-        }
-
-        fun decodePublic(raw: ByteArray): PublicKey {
-            val kf = KeyFactory.getInstance("X25519")
-            return kf.generatePublic(X509EncodedKeySpec(SPKI_PREFIX + raw))
+            return KeyPairX25519(secret.copyOf())
         }
     }
 }
@@ -130,9 +97,17 @@ class SessionCrypto private constructor(
         return out to plain.size
     }
 
+    // Looked up once: this runs for every packet, and the lookup is slow on a TV.
+    private val keySpec = SecretKeySpec(key, "ChaCha20")
+    private val cipher = try {
+        Cipher.getInstance("ChaCha20/Poly1305/NoPadding") // Android's name for it
+    } catch (_: java.security.GeneralSecurityException) {
+        Cipher.getInstance("ChaCha20-Poly1305") // the JDK's
+    }
+
+    @Synchronized
     private fun aead(mode: Int, header: ByteArray, kind: StreamKind, seq: Long, input: ByteArray): ByteArray {
-        val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-        cipher.init(mode, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce(kind, Direction.Send, seq)))
+        cipher.init(mode, keySpec, IvParameterSpec(nonce(kind, Direction.Send, seq)))
         cipher.updateAAD(header)
         return cipher.doFinal(input)
     }

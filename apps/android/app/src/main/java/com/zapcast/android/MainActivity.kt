@@ -7,14 +7,16 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,14 +26,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -50,12 +54,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -63,12 +69,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import com.zapcast.android.discovery.NsdHelper
-import com.zapcast.android.media.AudioPlayer
-import com.zapcast.android.media.Nal
-import com.zapcast.android.media.VideoDecoder
+import com.zapcast.android.media.Playback
 import com.zapcast.android.receiver.ReceiveBus
 import com.zapcast.android.receiver.ReceiveForegroundService
 import com.zapcast.android.sender.CastBus
@@ -77,8 +79,8 @@ import com.zapcast.protocol.FoundViewer
 import com.zapcast.protocol.IncomingStart
 import com.zapcast.protocol.PinMode
 import com.zapcast.protocol.PublisherEvent
-import com.zapcast.protocol.VideoCodec
 import com.zapcast.protocol.Zapcast
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
@@ -118,7 +120,7 @@ class MainActivity : ComponentActivity() {
             enterImmersive()
         }
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF5B67D8), background = Color(0xFF0E1116))) {
+            MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF5B67D8), onPrimary = Color.White, background = Color(0xFF0E1116))) {
                 ZapCastRoot(isTv = isTv, prefs = prefs, activity = this)
             }
         }
@@ -127,6 +129,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         nsd?.stopBrowse()
         multicast?.release()
+        // With no screen to show it on, a cast must not be accepted.
+        if (isFinishing) stopService(Intent(this, ReceiveForegroundService::class.java))
         super.onDestroy()
     }
 
@@ -136,6 +140,14 @@ class MainActivity : ComponentActivity() {
 
     fun stopReceive() {
         startService(Intent(this, ReceiveForegroundService::class.java).setAction(ReceiveForegroundService.ACTION_STOP))
+    }
+
+    fun restartReceive() {
+        ContextCompat.startForegroundService(this, Intent(this, ReceiveForegroundService::class.java).setAction(ReceiveForegroundService.ACTION_RESTART))
+    }
+
+    fun endIncomingCast() {
+        startService(Intent(this, ReceiveForegroundService::class.java).setAction(ReceiveForegroundService.ACTION_END_CAST))
     }
 
     fun requestCast(host: String, port: Int, viewerId: String, viewerName: String) {
@@ -163,6 +175,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestNeededPermissions() {
+        // A TV only receives: it records nothing and has no notification shade.
+        if (isTv) return
         val need = mutableListOf<String>()
         if (prefs.shareAudio && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             need += Manifest.permission.RECORD_AUDIO
@@ -181,13 +195,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (ReceiveBus.busyBy != null) {
-            enterImmersive()
-            return
+    /** OK / Info on the remote, while a cast is showing. */
+    var showStats by mutableStateOf(false)
+        private set
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (ReceiveBus.current != null && keyCode in STATS_KEYS) {
+            showStats = !showStats
+            return true
         }
-        super.onBackPressed()
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private companion object {
+        val STATS_KEYS = setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_INFO)
     }
 }
 
@@ -211,14 +232,13 @@ private fun ZapCastRoot(isTv: Boolean, prefs: Prefs, activity: MainActivity) {
 }
 
 @Composable
-private fun RoleChip(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun RoleChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Box(
-        Modifier
+        modifier
             .border(if (focused) 2.dp else 0.dp, Color.White, RoundedCornerShape(20.dp))
             .background(if (selected) Color(0xFF5B67D8) else Color(0xFF1B2430), RoundedCornerShape(20.dp))
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 10.dp),
     ) { Text(label, color = Color.White) }
@@ -323,111 +343,138 @@ private fun SenderScreen(prefs: Prefs, activity: MainActivity) {
 @Composable
 private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) {
     var pin by remember { mutableStateOf<String?>(null) }
-    var casting by remember { mutableStateOf<IncomingStart?>(null) }
+    var casting by remember { mutableStateOf(ReceiveBus.current) }
     var confirmName by remember { mutableStateOf<String?>(null) }
     var confirmCb by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
-    val ip = remember { NetUtil.primaryIpv4() }
-    var surfaceReady by remember { mutableStateOf<SurfaceView?>(null) }
-    var decoder by remember { mutableStateOf<VideoDecoder?>(null) }
-    var player by remember { mutableStateOf<AudioPlayer?>(null) }
-    var configured by remember { mutableStateOf(false) }
+    var address by remember { mutableStateOf("") }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var unplayable by remember { mutableStateOf<IncomingStart?>(null) }
+    var stats by remember { mutableStateOf("") }
+    val playback = remember { Playback { info -> activity.runOnUiThread { unplayable = info } } }
 
     DisposableEffect(Unit) {
-        ReceiveBus.onStandby = { p -> activity.runOnUiThread { pin = p; if (casting != null && p != null) { /* keep */ } } }
-        ReceiveBus.onCasting = { info ->
-            activity.runOnUiThread {
-                casting = info
-                configured = false
+        fun show(info: IncomingStart?) {
+            casting = info
+            unplayable = null
+            stats = ""
+            // Turns off the TV's own picture smoothing, which adds a noticeable delay.
+            if (Build.VERSION.SDK_INT >= 30) activity.window.setPreferMinimalPostProcessing(info != null)
+            if (info != null) {
                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 activity.enterImmersive()
             }
         }
+        ReceiveBus.onStandby = { p -> activity.runOnUiThread { pin = p } }
+        ReceiveBus.onCasting = { info ->
+            playback.begin(info)
+            activity.runOnUiThread { show(info) }
+        }
         ReceiveBus.onEnded = {
-            activity.runOnUiThread {
-                casting = null
-                decoder?.stop(); decoder = null
-                player?.stop(); player = null
-                configured = false
-            }
+            playback.end()
+            activity.runOnUiThread { show(null) }
         }
         ReceiveBus.confirmHandler = { name, cb ->
             activity.runOnUiThread { confirmName = name; confirmCb = cb }
         }
-        ReceiveBus.onVideo = video@{ frame, codec ->
-            val view = surfaceReady ?: return@video
-            val info = casting ?: return@video
-            if (!configured) {
-                val (csd0, csd1) = Nal.extractCsd(frame.data, codec == VideoCodec.Hevc)
-                val dec = VideoDecoder(view.holder.surface, codec, info.width, info.height)
-                try {
-                    dec.start(csd0, csd1)
-                    decoder = dec
-                    configured = true
-                } catch (_: Exception) {
-                    return@video
-                }
-            }
-            decoder?.queue(frame.data, frame.ptsUs, frame.keyframe)
+        ReceiveBus.onVideo = playback::video
+        ReceiveBus.onAudio = playback::audio
+        ReceiveBus.onStats = { loss, kbps, fps ->
+            val text = activity.getString(R.string.stats, fps, kbps / 1000f, loss) + "\n" + playback.describe()
+            activity.runOnUiThread { stats = text }
         }
-        ReceiveBus.onAudio = { frame ->
-            if (player == null) {
-                val p = AudioPlayer()
-                try { p.start(); player = p } catch (_: Exception) {}
-            }
-            player?.queue(frame.data, frame.ptsUs)
-        }
+        ReceiveBus.current?.let(playback::begin)
         onDispose {
+            ReceiveBus.onStandby = null
+            ReceiveBus.onCasting = null
+            ReceiveBus.onEnded = null
+            ReceiveBus.confirmHandler = null
             ReceiveBus.onVideo = null
             ReceiveBus.onAudio = null
-            decoder?.stop(); player?.stop()
+            ReceiveBus.onStats = null
+            playback.end()
         }
     }
+    // A TV is often on before its network is, and the address can change later.
+    LaunchedEffect(Unit) {
+        while (true) {
+            address = NetUtil.ipv4Addresses().firstOrNull()?.let { "$it:${ReceiveBus.port}" } ?: ""
+            delay(3_000)
+        }
+    }
+    BackHandler(settingsOpen) { settingsOpen = false }
+    BackHandler(casting != null) { activity.endIncomingCast() }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = this@apply }
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-                        override fun surfaceDestroyed(holder: SurfaceHolder) { surfaceReady = null }
-                    })
-                    visibility = View.VISIBLE
-                }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+        casting?.let { info ->
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) { playback.setSurface(holder.surface) }
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+                            override fun surfaceDestroyed(holder: SurfaceHolder) { playback.setSurface(null) }
+                        })
+                    }
+                },
+                modifier = Modifier.align(Alignment.Center).aspectRatio(info.width.toFloat() / info.height.coerceAtLeast(1)),
+            )
+            var labelShown by remember(info.publisherId) { mutableStateOf(true) }
+            LaunchedEffect(info.publisherId) { delay(5_000); labelShown = false }
+            val overlay = Modifier.padding(16.dp).background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp)
+            if (labelShown) {
+                Text(
+                    stringResource(R.string.casting_from, info.publisherName) + "\n" + stringResource(R.string.back_stop),
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.TopStart).then(overlay),
+                )
+            }
+            if (activity.showStats) {
+                Text(
+                    "${info.width}×${info.height} ${info.codec.wire}\n$stats",
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.TopEnd).then(overlay),
+                )
+            }
+            unplayable?.let {
+                Text(
+                    stringResource(R.string.unplayable, "${it.width}×${it.height}"),
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    modifier = Modifier.align(Alignment.Center).then(overlay),
+                )
+            }
+        }
         if (casting == null) {
             Column(
-                Modifier.fillMaxSize().background(Color(0xFF0E1116)).padding(if (isTv) 48.dp else 24.dp),
+                Modifier.fillMaxSize().background(Color(0xFF0E1116)).verticalScroll(rememberScrollState()).padding(if (isTv) 48.dp else 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Text(stringResource(R.string.standby_title), color = Color.White, fontSize = if (isTv) 40.sp else 28.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(12.dp))
-                Text(prefs.deviceName, color = Color(0xFF5B67D8), fontSize = if (isTv) 32.sp else 22.sp)
-                Text("${stringResource(R.string.local_ip)}  $ip:${ReceiveBus.port}", color = Color(0xFFB8C0D0), fontSize = if (isTv) 22.sp else 16.sp)
-                Text(stringResource(R.string.waiting_cast), color = Color(0xFF9AA3B5))
-                pin?.let {
-                    Spacer(Modifier.height(16.dp))
-                    Text("${stringResource(R.string.pin_label)}  $it", color = Color.White, fontSize = if (isTv) 48.sp else 32.sp, fontWeight = FontWeight.Bold)
+                if (settingsOpen) {
+                    SettingsBlock(prefs) { settingsOpen = false; activity.restartReceive() }
+                } else {
+                    Text(stringResource(R.string.standby_title), color = Color.White, fontSize = if (isTv) 40.sp else 28.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+                    Text(prefs.deviceName, color = Color(0xFF8E98F0), fontSize = if (isTv) 32.sp else 22.sp)
+                    Text(
+                        if (address.isEmpty()) stringResource(R.string.no_network) else "${stringResource(R.string.local_ip)}  $address",
+                        color = Color(0xFFB8C0D0),
+                        fontSize = if (isTv) 22.sp else 16.sp,
+                    )
+                    pin?.let {
+                        Spacer(Modifier.height(16.dp))
+                        Text("${stringResource(R.string.pin_label)}  $it", color = Color.White, fontSize = if (isTv) 48.sp else 32.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(24.dp))
+                    Text(stringResource(R.string.scan_hint), color = Color(0xFF9AA3B5), fontSize = if (isTv) 18.sp else 14.sp)
+                    Spacer(Modifier.height(32.dp))
+                    FocusButton(stringResource(R.string.settings)) { settingsOpen = true }
                 }
-                Spacer(Modifier.height(20.dp))
-                val qr = remember(ip, ReceiveBus.port) { qrBitmap("zapcast://$ip:${ReceiveBus.port}") }
-                if (qr != null) Image(qr.asImageBitmap(), contentDescription = "QR", modifier = Modifier.size(if (isTv) 220.dp else 160.dp))
-                Spacer(Modifier.height(12.dp))
-                Text(stringResource(R.string.scan_hint), color = Color(0xFF9AA3B5), fontSize = 14.sp)
-                Spacer(Modifier.height(20.dp))
-                SettingsBlock(prefs)
             }
-        } else {
-            Text(
-                stringResource(R.string.casting_from, casting!!.publisherName),
-                color = Color.White,
-                modifier = Modifier.align(Alignment.TopStart).padding(16.dp).background(Color(0x88000000), RoundedCornerShape(8.dp)).padding(8.dp),
-            )
         }
         confirmName?.let { name ->
+            val accept = remember { FocusRequester() }
+            LaunchedEffect(name) { accept.requestFocus() }
             Column(
                 Modifier.align(Alignment.Center).background(Color(0xFF1B2430), RoundedCornerShape(16.dp)).padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -435,42 +482,69 @@ private fun ReceiverScreen(isTv: Boolean, prefs: Prefs, activity: MainActivity) 
                 Text(stringResource(R.string.incoming, name), color = Color.White, fontSize = 20.sp)
                 Spacer(Modifier.height(16.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(onClick = { confirmCb?.invoke(true); confirmName = null }, modifier = Modifier.focusable()) { Text(stringResource(R.string.accept)) }
-                    Button(onClick = { confirmCb?.invoke(false); confirmName = null }, modifier = Modifier.focusable()) { Text(stringResource(R.string.reject)) }
+                    FocusButton(stringResource(R.string.accept), Modifier.focusRequester(accept)) { confirmCb?.invoke(true); confirmName = null }
+                    FocusButton(stringResource(R.string.reject)) { confirmCb?.invoke(false); confirmName = null }
                 }
             }
         }
     }
 }
 
+/** A button whose focus can be made out from the sofa. */
 @Composable
-private fun SettingsBlock(prefs: Prefs) {
+private fun FocusButton(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Button(
+        onClick,
+        modifier.onFocusChanged { focused = it.isFocused },
+        border = if (focused) BorderStroke(3.dp, Color.White) else null,
+    ) { Text(label) }
+}
+
+@Composable
+private fun SettingsBlock(prefs: Prefs, onSaved: () -> Unit) {
     var name by remember { mutableStateOf(prefs.deviceName) }
     var pinMode by remember { mutableStateOf(prefs.pinMode) }
     var pin by remember { mutableStateOf(prefs.fixedPin) }
     var confirm by remember { mutableStateOf(prefs.confirmRequired) }
+    // Not the name field: on a TV, focusing that opens the keyboard over the page.
+    val first = remember { FocusRequester() }
+    LaunchedEffect(Unit) { first.requestFocus() }
     Column(Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.settings), color = Color.White, fontWeight = FontWeight.SemiBold)
-        OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.device_name)) }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.device_name)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
         Text(stringResource(R.string.pin_mode), color = Color.White)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(pinMode == PinMode.Off, { pinMode = PinMode.Off }, { Text(stringResource(R.string.pin_off)) })
-            FilterChip(pinMode == PinMode.Fixed, { pinMode = PinMode.Fixed }, { Text(stringResource(R.string.pin_fixed)) })
-            FilterChip(pinMode == PinMode.Random, { pinMode = PinMode.Random }, { Text(stringResource(R.string.pin_random)) })
+            RoleChip(stringResource(R.string.pin_off), pinMode == PinMode.Off, Modifier.focusRequester(first)) { pinMode = PinMode.Off }
+            RoleChip(stringResource(R.string.pin_fixed), pinMode == PinMode.Fixed) { pinMode = PinMode.Fixed }
+            RoleChip(stringResource(R.string.pin_random), pinMode == PinMode.Random) { pinMode = PinMode.Random }
         }
         if (pinMode == PinMode.Fixed) {
-            OutlinedTextField(pin, { if (it.length <= 4) pin = it.filter { ch -> ch.isDigit() } }, label = { Text(stringResource(R.string.pin_label)) })
+            OutlinedTextField(pin, { if (it.length <= 4) pin = it.filter { ch -> ch.isDigit() } }, label = { Text(stringResource(R.string.pin_label)) }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.confirm_cast), color = Color.White, modifier = Modifier.weight(1f))
-            Switch(confirm, { confirm = it })
+        // Kept short and to the left: "down" on a remote goes by the distance between centres,
+        // and would skip a switch at the far edge or a full-width row.
+        var confirmFocused by remember { mutableStateOf(false) }
+        Row(
+            Modifier
+                .padding(vertical = 8.dp)
+                .border(if (confirmFocused) 2.dp else 0.dp, if (confirmFocused) Color.White else Color.Transparent, RoundedCornerShape(12.dp))
+                .onFocusChanged { confirmFocused = it.isFocused }
+                .toggleable(confirm) { confirm = it }
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.confirm_cast), color = Color.White)
+            Switch(confirm, null)
         }
-        Button(onClick = {
+        FocusButton(stringResource(R.string.save)) {
             prefs.deviceName = name
             prefs.pinMode = pinMode
             prefs.fixedPin = pin
             prefs.confirmRequired = confirm
-        }) { Text(stringResource(R.string.save)) }
+            onSaved()
+        }
     }
 }
 
@@ -498,12 +572,3 @@ private fun parseHostPort(text: String): Pair<String, Int> {
         t.substring(0, idx) to t.substring(idx + 1).toInt()
     } else t to Zapcast.DEFAULT_SIGNAL_PORT
 }
-
-private fun qrBitmap(text: String): android.graphics.Bitmap? = try {
-    val bits = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 512, 512)
-    val bmp = android.graphics.Bitmap.createBitmap(bits.width, bits.height, android.graphics.Bitmap.Config.RGB_565)
-    for (x in 0 until bits.width) for (y in 0 until bits.height) {
-        bmp.setPixel(x, y, if (bits[x, y]) 0xFF0E1116.toInt() else 0xFFFFFFFF.toInt())
-    }
-    bmp
-} catch (_: Exception) { null }
