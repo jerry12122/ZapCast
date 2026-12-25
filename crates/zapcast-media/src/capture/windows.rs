@@ -6,6 +6,7 @@
 use super::*;
 use crate::cursor_shape::blend_cursor;
 use crate::dxgi::{DxgiCapture, DxgiError};
+use std::time::Instant;
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -202,6 +203,28 @@ fn offer_captured(tx: &Sender<CaptureEvent>, f: CapturedFrame) -> bool {
     }
 }
 
+/// When the next frame may be taken, so that a 170 Hz screen does not send 170 a second.
+struct Pace {
+    interval: Duration,
+    due: Instant,
+}
+
+impl Pace {
+    fn new(fps: u32, now: Instant) -> Self {
+        Pace { interval: Duration::from_secs(1) / fps, due: now }
+    }
+
+    /// Call after each frame. One may follow early, so a screen no faster than the limit
+    /// never waits, even when its frames are not quite even.
+    fn took(&mut self, now: Instant) {
+        self.due = (self.due + self.interval).max(now);
+    }
+
+    fn wait(&self, now: Instant) -> Duration {
+        self.due.saturating_duration_since(now)
+    }
+}
+
 fn dxgi_loop(
     index: usize,
     mut cap: DxgiCapture,
@@ -223,10 +246,14 @@ fn dxgi_loop(
     }
     let mut lost = 0u32;
     let mut pending_cursor: Option<CursorUpdate> = None;
+    let mut pace = Pace::new(fps, Instant::now());
     while !stop.load(Ordering::Relaxed) {
+        // Nothing is missed meanwhile: Windows then hands over the screen as it is by now.
+        std::thread::sleep(pace.wait(Instant::now()));
         match cap.acquire_captured_frame(timeout_ms, want_pointer, want_gpu) {
             Ok((mut frame, cursor)) => {
                 lost = 0;
+                pace.took(Instant::now());
                 if let Some(cur) = cursor {
                     if overlay {
                         let update = CursorUpdate {
@@ -424,5 +451,46 @@ impl GraphicsCaptureApiHandler for Handler {
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         let _ = self.tx.send(CaptureEvent::Ended);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frames taken in ten seconds from a screen refreshing `hz` times a second, and the
+    /// longest one was kept waiting.
+    fn taken(hz: f64, fps: u32) -> (u32, Duration) {
+        let t0 = Instant::now();
+        let mut pace = Pace::new(fps, t0);
+        let (mut now, mut seen, mut n, mut late) = (0.0f64, -1.0f64, 0, 0.0f64);
+        while now < 10.0 {
+            now += pace.wait(t0 + Duration::from_secs_f64(now)).as_secs_f64();
+            // The newest refresh not taken yet, or else the next one.
+            let tick = (now * hz + 1e-6).floor().max(seen + 1.0);
+            now = now.max(tick / hz);
+            late = late.max(now - tick / hz);
+            seen = tick;
+            pace.took(t0 + Duration::from_secs_f64(now));
+            n += 1;
+        }
+        (n, Duration::from_secs_f64(late))
+    }
+
+    #[test]
+    fn a_fast_screen_is_held_to_the_limit() {
+        for hz in [75.0, 120.0, 144.0, 170.0, 240.0] {
+            let (n, _) = taken(hz, 60);
+            assert!((598..=603).contains(&n), "{hz} Hz gave {n} in 10 s");
+        }
+    }
+
+    #[test]
+    fn a_screen_within_the_limit_neither_loses_frames_nor_waits() {
+        for hz in [30.0, 59.0, 59.94] {
+            let (n, late) = taken(hz, 60);
+            assert!((n as f64 - hz * 10.0).abs() <= 2.0, "{hz} Hz gave {n} in 10 s");
+            assert!(late < Duration::from_millis(1), "{hz} Hz waited {late:?}");
+        }
     }
 }

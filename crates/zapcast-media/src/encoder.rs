@@ -86,6 +86,9 @@ fn options(c: &EncoderCandidate, cfg: &EncoderConfig, browser: bool) -> ff::Dict
             set("delay", "0");
             set("forced-idr", "1");
             set("intra-refresh", "1");
+            // Left to itself it announces four reference frames for HEVC. Amlogic TV chips can
+            // hang with more than one (known from Moonlight), and others hold pictures back.
+            set("dpb_size", "1");
         }
         Vendor::Amd => {
             set("usage", "ultralowlatency");
