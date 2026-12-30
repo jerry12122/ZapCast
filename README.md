@@ -221,7 +221,7 @@ Android / Android TV 應用在 [`apps/android/`](apps/android/)，是獨立的 G
 
 ## 📄 授權
 
-ZapCast 以 MIT 或 Apache-2.0 授權，由你擇一（見 `Cargo.toml`）。
+ZapCast 以 MIT 或 Apache-2.0 授權，由你擇一（見 [LICENSE-MIT](LICENSE-MIT) 與 [LICENSE-APACHE](LICENSE-APACHE)）。
 
 隨附的 FFmpeg 程式庫是 LGPL 版本；UxPlay 是 GPL-3.0，不隨附。
 
