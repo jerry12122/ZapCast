@@ -23,7 +23,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+    DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA,
@@ -128,6 +131,11 @@ impl DxgiCapture {
                     "desktop duplication reported an empty mode".into(),
                 ));
             }
+            // Duplication hands out the panel's own unrotated picture, so a portrait
+            // screen would arrive lying on its side. WGC delivers it upright.
+            if !matches!(desc.Rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED) {
+                return Err(DxgiError::InitFailed("the screen is rotated".into()));
+            }
             Ok(DxgiCapture {
                 device,
                 context,
@@ -172,12 +180,20 @@ impl DxgiCapture {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            if let Err(e) = self.duplication.AcquireNextFrame(
-                timeout_ms,
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            // Poll instead of passing the timeout on: AcquireNextFrame holds the device
+            // lock while it waits, and every GPU call of the encoder then queues behind
+            // it. On a still screen that made one encode take 300 ms instead of 3.
+            while let Err(e) = self.duplication.AcquireNextFrame(
+                0,
                 &mut frame_info as *mut _,
                 &mut resource as *mut _,
             ) {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    if Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
                     return Err(DxgiError::Timeout);
                 }
                 if e.code() == DXGI_ERROR_ACCESS_LOST {

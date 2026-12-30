@@ -1,6 +1,9 @@
 //! uxplay-windows 2.0 reads UxPlay options from `arguments.txt` instead of argv.
-//! ZapCast writes the device name, PIN and its usual quality flags into the
-//! per-user file, and leaves any extra options the person already put there.
+//!
+//! The released build (2.0.0.1736) splits that file on every space and does not know
+//! quotes: a device name with a space makes it exit at once. So ZapCast's options go
+//! into UxPlay's own startup file, which does support quotes (`UXPLAYRC`), and
+//! `arguments.txt` only keeps the extra options the person put there.
 
 use crate::UxPlayConfig;
 use std::path::{Path, PathBuf};
@@ -110,21 +113,42 @@ pub fn machine_arguments_override() -> bool {
     StandalonePaths::from_env().is_some_and(|p| p.machine_overrides_user())
 }
 
-/// Merge ZapCast's options into an existing arguments.txt body.
-pub fn merge_arguments(existing: &str, cfg: &UxPlayConfig) -> String {
-    let kept = strip_managed(&split_command(existing));
-    let mut args = cfg.args();
-    args.extend(kept);
+/// The arguments.txt body with ZapCast's options taken out: UxPlay reads this file
+/// after the startup file, so an old name or PIN left here would win.
+pub fn merge_arguments(existing: &str) -> String {
+    let mut args = vec!["-nh".to_string()];
+    args.extend(strip_managed(&split_command(existing)));
     join_command(&args)
 }
 
-/// Write the merged user arguments file. Creates the folder if needed.
+/// UxPlay startup file: one option per line without its dash, values in quotes.
+pub fn startup_file(args: &[String]) -> String {
+    let mut out = String::new();
+    let mut args = args.iter().peekable();
+    while let Some(option) = args.next() {
+        out.push_str(option.strip_prefix('-').unwrap_or(option));
+        while let Some(value) = args.next_if(|a| !a.starts_with('-')) {
+            let clean: String = value.chars().filter(|c| !c.is_control()).map(|c| if c == '"' { '\'' } else { c }).collect();
+            out.push_str(&format!(" \"{clean}\""));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// ZapCast's UxPlay startup file, next to `arguments.txt`.
+pub fn startup_path(user_arguments: &Path) -> PathBuf {
+    user_arguments.with_file_name("zapcast.uxplayrc")
+}
+
+/// Write the startup file and the merged user arguments file. Creates the folder if needed.
 pub fn write_user_arguments(path: &Path, cfg: &UxPlayConfig) -> std::io::Result<WriteOutcome> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
-    let merged = merge_arguments(&existing, cfg);
+    let merged = merge_arguments(&existing);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    std::fs::write(startup_path(path), startup_file(&cfg.args()))?;
     std::fs::write(path, format!("{merged}\n"))?;
     Ok(WriteOutcome {
         path: path.to_path_buf(),
@@ -342,53 +366,20 @@ mod tests {
     }
 
     #[test]
-    fn quotes_device_names_that_contain_spaces() {
-        let merged = merge_arguments("", &cfg("客廳電視 ZapCast", None));
-        assert!(merged.contains(r#"-n "客廳電視 ZapCast""#), "{merged}");
-        assert!(merged.contains("-nh"), "{merged}");
-        assert!(!merged.contains("-pin"), "{merged}");
-        let parsed = split_command(&merged);
-        let n = parsed.iter().position(|a| a == "-n").unwrap();
-        assert_eq!(parsed[n + 1], "客廳電視 ZapCast");
+    fn startup_file_quotes_names_and_paths() {
+        let body = startup_file(&cfg("客廳 \"大\" 電視", Some("1234")).args());
+        assert!(body.starts_with("n \"客廳 '大' 電視\"\nnh\n"), "{body}");
+        assert!(body.contains("pin \"1234\"\n"), "{body}");
+        assert!(body.contains("reg \"C:\\Users\\Ada\\AppData\\Roaming\\ZapCast\\uxplay-register.txt\"\n"), "{body}");
+        assert!(body.contains("h265\ns \"3840x2160\"\n"), "{body}");
     }
 
+    /// What earlier ZapCast versions wrote there makes the released uxplay-windows exit.
     #[test]
-    fn pin_on_writes_pin_and_register_file_pin_off_removes_them() {
-        let on = merge_arguments(
-            "-n old -nh -pin 0000 -reg old.txt -p 7000",
-            &cfg("Desk", Some("1234")),
-        );
-        assert!(on.contains("-pin 1234"), "{on}");
-        assert!(on.contains("uxplay-register.txt"), "{on}");
-        assert!(!on.contains("-pin 0000"), "{on}");
-        assert!(on.contains("-p 7000"), "{on}");
-
-        let off = merge_arguments(&on, &cfg("Desk", None));
-        assert!(!off.contains("-pin"), "{off}");
-        assert!(!off.contains("-reg"), "{off}");
-        assert!(off.contains("-p 7000"), "{off}");
-    }
-
-    #[test]
-    fn keeps_custom_arguments_and_replaces_managed_ones() {
-        let existing = r#"-n uxplay-windows -nh -vs d3d11videosink -fps 30 -p 7100"#;
-        let merged = merge_arguments(existing, &cfg("Studio PC", Some("9876")));
-        let parsed = split_command(&merged);
-        assert_eq!(parsed.iter().filter(|a| *a == "-n").count(), 1);
-        let fps = parsed.iter().position(|a| a == "-fps").unwrap();
-        assert_eq!(parsed[fps + 1], "60");
-        assert!(
-            parsed
-                .windows(2)
-                .any(|w| w[0] == "-vs" && w[1] == "d3d11videosink"),
-            "{merged}"
-        );
-        assert!(
-            parsed.windows(2).any(|w| w[0] == "-p" && w[1] == "7100"),
-            "{merged}"
-        );
-        assert!(!parsed.iter().any(|a| a == "uxplay-windows"), "{merged}");
-        assert!(!parsed.iter().any(|a| a == "30"), "{merged}");
+    fn arguments_file_keeps_only_the_persons_options() {
+        let old = r#"-n "JERRY-FXG ZapCast" -nh -pin 0000 -reg old.txt -fps 60 -h265 -s 3840x2160 -vsync no -vs d3d11videosink -p 7100"#;
+        assert_eq!(merge_arguments(old), "-nh -vs d3d11videosink -p 7100");
+        assert_eq!(merge_arguments(""), "-nh");
     }
 
     #[test]
@@ -427,9 +418,10 @@ mod tests {
         let result =
             apply_config_at(&cfg("Office ZapCast", Some("2468")), Some(paths.clone())).unwrap();
         assert!(!result.machine_override);
-        let body = std::fs::read_to_string(&paths.user_arguments).unwrap();
-        assert!(body.contains(r#"-n "Office ZapCast""#), "{body}");
-        assert!(body.contains("-pin 2468"), "{body}");
+        assert_eq!(std::fs::read_to_string(&paths.user_arguments).unwrap(), "-nh\n");
+        let body = std::fs::read_to_string(startup_path(&paths.user_arguments)).unwrap();
+        assert!(body.contains(r#"n "Office ZapCast""#), "{body}");
+        assert!(body.contains(r#"pin "2468""#), "{body}");
 
         std::fs::create_dir_all(paths.machine_arguments.parent().unwrap()).unwrap();
         std::fs::write(&paths.machine_arguments, "-n machine -nh\n").unwrap();

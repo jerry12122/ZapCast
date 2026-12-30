@@ -238,7 +238,9 @@ impl MediaReceiver {
         let require = Arc::new(AtomicBool::new(require_crypto));
         let stop = Arc::new(AtomicBool::new(false));
         let packets = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (vtx, vrx): (Sender<Frame>, Receiver<Frame>) = bounded(8);
+        // Dropping one video frame damages the picture until the next keyframe, so leave
+        // room for a hiccup. The decoder catches up by not showing what is already old.
+        let (vtx, vrx): (Sender<Frame>, Receiver<Frame>) = bounded(32);
         let (atx, arx) = bounded(64);
         let (ctx, crx) = bounded(32);
         let (s2, st2, cr2, req2, pk2, vtx2, atx2, ctx2) = (

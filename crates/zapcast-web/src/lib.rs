@@ -29,10 +29,14 @@ pub const MAX_WATCHERS: usize = 4;
 /// Bind `port` on every address, or any free port when it is taken.
 pub(crate) fn bind_tcp(port: u16) -> anyhow::Result<std::net::TcpListener> {
     use std::net::{Ipv4Addr, TcpListener};
-    match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
-        Ok(l) => Ok(l),
-        Err(_) => Ok(TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?),
+    // A receiver that restarts for a new setting races its own old listener.
+    for _ in 0..10 {
+        if let Ok(l) = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+            return Ok(l);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    Ok(TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?)
 }
 
 /// QR code modules for `text`, row by row; `width` modules per side.

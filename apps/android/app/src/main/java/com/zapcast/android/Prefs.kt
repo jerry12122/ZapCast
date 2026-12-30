@@ -2,6 +2,7 @@ package com.zapcast.android
 
 import android.content.Context
 import android.os.Build
+import com.zapcast.android.media.VideoDecoder
 import com.zapcast.protocol.PinMode
 import com.zapcast.protocol.TrustStore
 import java.util.UUID
@@ -34,6 +35,21 @@ class Prefs(ctx: Context) {
     var confirmRequired: Boolean
         get() = sp.getBoolean("confirm", false)
         set(value) { sp.edit().putBoolean("confirm", value).apply() }
+
+    /** Show a QR code that lets a phone or browser cast without the app. */
+    var webReceive: Boolean
+        get() = sp.getBoolean("web_receive", true)
+        set(value) { sp.edit().putBoolean("web_receive", value).apply() }
+
+    /** Finding the bars reads the picture back, which TV chips are not made for: opt in there. */
+    var hideBlackBars: Boolean
+        get() = sp.getBoolean("hide_black_bars", !VideoDecoder.onAmlogic)
+        set(value) { sp.edit().putBoolean("hide_black_bars", value).apply() }
+
+    /** Set while reading the picture back for the first time; still set after a start, it crashed the app. */
+    var readingBack: Boolean
+        get() = sp.getBoolean("reading_back", false)
+        set(value) { sp.edit().putBoolean("reading_back", value).commit() }
 
     var fps: Int
         get() = sp.getInt("fps", 30)

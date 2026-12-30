@@ -1,13 +1,13 @@
 //! Viewer engine (§2.3, §5): advertises itself, accepts native casts, AirPlay and
 //! Miracast, and lets the session manager decide who is on screen.
 use crate::i18n::{t, tf};
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender, RecvTimeoutError};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use zapcast_airplay::{AirPlayEvent, Supervisor, UxPlayConfig};
+use zapcast_airplay::{AirPlayCodec, AirPlayEvent, AirPlayVideo, Supervisor, UxPlayConfig};
 use zapcast_miracast::{
     DisconnectReason, MiracastConfig, MiracastEvent, PairingMode, Supervisor as MiracastSupervisor,
 };
@@ -112,6 +112,8 @@ pub struct ViewerShared {
     pub airplay_pin: Option<String>,
     pub airplay_status: String,
     pub airplay_meta: (Option<String>, Option<String>),
+    /// True when UxPlay draws the mirror in a window of its own instead of ZapCast.
+    pub airplay_external: bool,
     /// System-generated Miracast PIN, shown while a sender is pairing.
     pub miracast_pin: Option<String>,
     pub miracast_status: String,
@@ -124,6 +126,12 @@ pub struct ViewerShared {
     pub web: Option<WebReceiveInfo>,
     /// TCP StartOk went out but no UDP media arrived within a short window.
     pub udp_blocked: bool,
+}
+
+/// Newer packets are already waiting, so showing this one would only add delay.
+/// A viewer that never catches up still gets ten pictures a second.
+fn skip_stale(backlog: usize, shown_at: Instant) -> bool {
+    backlog > 0 && shown_at.elapsed() < Duration::from_millis(100)
 }
 
 /// Store the newest picture after cropping odd edges and capping a huge screen frame.
@@ -163,6 +171,8 @@ struct Inner {
     next_id: AtomicU64,
     airplay: Mutex<Option<Supervisor>>,
     airplay_source: Mutex<Option<u64>>,
+    /// UxPlay did not start; the event loop tries again.
+    airplay_down: AtomicBool,
     miracast: Mutex<Option<MiracastSupervisor>>,
     miracast_source: Mutex<Option<u64>>,
     /// AirPlay restarts (`taskkill`, wait, spawn) are queued here so the UI
@@ -196,6 +206,7 @@ impl Viewer {
             next_id: AtomicU64::new(1),
             airplay: Mutex::new(None),
             airplay_source: Mutex::new(None),
+            airplay_down: AtomicBool::new(false),
             miracast: Mutex::new(None),
             miracast_source: Mutex::new(None),
             airplay_kick,
@@ -1230,12 +1241,21 @@ impl Inner {
         };
         let sup = Supervisor::new(ux);
         let events = sup.events();
+        self.shared.lock().unwrap().airplay_external = !sup.shows_video_in_zapcast();
+        if sup.shows_video_in_zapcast() {
+            let (me, video) = (self.clone(), sup.video());
+            std::thread::Builder::new()
+                .name("airplay-decode".into())
+                .spawn(move || me.airplay_video_loop(video))
+                .ok();
+        }
         match sup.start() {
             Ok(()) => self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into(),
             Err(e) => {
+                log::warn!("AirPlay start failed: {e}");
                 self.shared.lock().unwrap().airplay_status =
                     tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
-                return;
+                self.airplay_down.store(true, Ordering::Relaxed);
             }
         }
         *self.airplay.lock().unwrap() = Some(sup);
@@ -1244,6 +1264,96 @@ impl Inner {
             .name("airplay-events".into())
             .spawn(move || me.airplay_loop(events))
             .ok();
+    }
+
+    /// Decode AirPlay mirror pictures and show them while AirPlay is the active source.
+    /// An iPhone sends a keyframe only when a mirror starts or turns, so decoding goes on
+    /// even while the cast waits for the "accept?" answer.
+    fn airplay_video_loop(self: Arc<Self>, video: Receiver<AirPlayVideo>) {
+        let mut dec: Option<(AirPlayCodec, VideoDecoder)> = None;
+        let mut ended_at: Option<Instant> = None;
+        // The newest picture while the cast is not on screen yet. A phone showing a still
+        // page sends nothing more, so this is what the user sees after "accept".
+        let mut held: Option<VideoFrame> = None;
+        let mut shown_at = Instant::now();
+        let (mut frames, mut bytes) = (0u32, 0usize);
+        let mut tick = Instant::now();
+        while !self.stop.load(Ordering::Relaxed) {
+            let showing = {
+                let id = *self.airplay_source.lock().unwrap();
+                id.is_some() && self.manager.lock().unwrap().active().map(|s| s.id) == id
+            };
+            if let Some(p) = held.take_if(|_| showing) {
+                publish_picture(&self.shared, p, None);
+            }
+            match video.recv_timeout(Duration::from_millis(200)) {
+                Ok(AirPlayVideo::Unit { codec, data }) => {
+                    ended_at = None;
+                    if dec.is_none() {
+                        self.airplay_started(MediaKind::Mirror, &None);
+                    }
+                    if dec.as_ref().is_none_or(|(c, _)| *c != codec) {
+                        let (vc, name) = match codec {
+                            AirPlayCodec::H264 => (VideoCodec::H264, "H264 (AirPlay)"),
+                            AirPlayCodec::H265 => (VideoCodec::Hevc, "H265 (AirPlay)"),
+                        };
+                        let cfg = DecoderConfig {
+                            allow_hardware: self.cfg.lock().unwrap().allow_hardware_decoding,
+                            allow_reorder: false,
+                        };
+                        match VideoDecoder::with_config(vc, &cfg) {
+                            Ok(d) => dec = Some((codec, d)),
+                            Err(e) => {
+                                log::warn!("AirPlay decoder: {e}");
+                                continue;
+                            }
+                        }
+                        self.shared.lock().unwrap().stats.codec = name.into();
+                    }
+                    let Some((_, d)) = dec.as_mut() else { continue };
+                    bytes += data.len();
+                    d.skip_output = skip_stale(video.len(), shown_at);
+                    let pics = d.decode(&data, now_us()).unwrap_or_else(|e| {
+                        log::debug!("AirPlay decode: {e}");
+                        vec![]
+                    });
+                    if let Some(p) = pics.into_iter().last() {
+                        frames += 1;
+                        shown_at = Instant::now();
+                        if showing {
+                            publish_picture(&self.shared, p, None);
+                        } else {
+                            held = Some(p);
+                        }
+                    }
+                }
+                Ok(AirPlayVideo::End) => {
+                    dec = None;
+                    held = None;
+                    ended_at = Some(Instant::now());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            // Normally the closed connection already said so; this covers a UxPlay whose
+            // output ZapCast cannot read.
+            if ended_at.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+                ended_at = None;
+                self.airplay_ended();
+            }
+            let dt = tick.elapsed();
+            if showing && dt >= Duration::from_secs(1) {
+                let mut s = self.shared.lock().unwrap();
+                if let Some((c, d)) = &dec {
+                    s.stats.codec = if *c == AirPlayCodec::H264 { "H264 (AirPlay)" } else { "H265 (AirPlay)" }.into();
+                    s.stats.decoder_mode = d.mode.short_name().to_string();
+                    s.stats.decoder_hw_skip = d.hw_skip_reason.clone();
+                }
+                s.stats.fps = frames as f32 / dt.as_secs_f32();
+                s.stats.kbps = (bytes as f32 * 8.0 / 1000.0 / dt.as_secs_f32()) as u32;
+                (frames, bytes, tick) = (0, 0, Instant::now());
+            }
+        }
     }
 
     fn kick_airplay(&self) {
@@ -1265,6 +1375,7 @@ impl Inner {
                     log::warn!("AirPlay restart failed: {e}");
                     self.shared.lock().unwrap().airplay_status =
                         tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
+                    self.airplay_down.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -1272,36 +1383,22 @@ impl Inner {
 
     fn airplay_loop(self: Arc<Self>, events: Receiver<AirPlayEvent>) {
         let mut client_name: Option<String> = None;
+        let mut started = Instant::now();
+        let mut quick_exits = 0u32;
         while !self.stop.load(Ordering::Relaxed) {
             let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) else {
+                // It never came up, so no exit event will bring it back.
+                if self.airplay_down.swap(false, Ordering::Relaxed) {
+                    quick_exits += 1;
+                    self.airplay_restart(quick_exits);
+                    started = Instant::now();
+                }
                 continue;
             };
-            let current = *self.airplay_source.lock().unwrap();
             match ev {
                 AirPlayEvent::ClientConnected { name } => client_name = name.or(client_name),
-                AirPlayEvent::MirrorStarted | AirPlayEvent::AudioOnlyStarted => {
-                    let kind = if matches!(ev, AirPlayEvent::MirrorStarted) {
-                        MediaKind::Mirror
-                    } else {
-                        MediaKind::AudioOnly
-                    };
-                    let id =
-                        current.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
-                    *self.airplay_source.lock().unwrap() = Some(id);
-                    let src = Source {
-                        id,
-                        protocol: Protocol::AirPlay,
-                        kind,
-                        name: client_name.clone().unwrap_or_else(|| "iPhone".into()),
-                    };
-                    self.shared.lock().unwrap().airplay_status = if kind == MediaKind::Mirror {
-                        t("AirPlay 鏡像中").into()
-                    } else {
-                        t("AirPlay 音樂播放中").into()
-                    };
-                    let acts = self.manager.lock().unwrap().request(src);
-                    self.apply(acts);
-                }
+                AirPlayEvent::MirrorStarted => self.airplay_started(MediaKind::Mirror, &client_name),
+                AirPlayEvent::AudioOnlyStarted => self.airplay_started(MediaKind::AudioOnly, &client_name),
                 AirPlayEvent::Metadata { title, artist } => {
                     let mut s = self.shared.lock().unwrap();
                     if title.is_some() {
@@ -1311,29 +1408,83 @@ impl Inner {
                         s.airplay_meta.1 = artist;
                     }
                 }
-                AirPlayEvent::ClientDisconnected | AirPlayEvent::ProcessExited { .. } => {
-                    if let Some(id) = self.airplay_source.lock().unwrap().take() {
-                        let acts = self.manager.lock().unwrap().ended(id);
-                        self.apply(acts);
-                    }
+                AirPlayEvent::ClientDisconnected => {
+                    self.airplay_ended();
                     client_name = None;
-                    self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into();
-                    if matches!(ev, AirPlayEvent::ProcessExited { .. })
-                        && !self.stop.load(Ordering::Relaxed)
-                    {
-                        std::thread::sleep(Duration::from_secs(2));
-                        if let Some(a) = self.airplay.lock().unwrap().as_ref() {
-                            if !a.is_running() {
-                                if let Err(e) = a.start() {
-                                    log::warn!("AirPlay restart failed: {e}");
-                                    self.shared.lock().unwrap().airplay_status =
-                                        tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
-                                }
-                            }
-                        }
-                    }
+                }
+                AirPlayEvent::ProcessExited { code } => {
+                    self.airplay_ended();
+                    client_name = None;
+                    quick_exits = if started.elapsed() < Duration::from_secs(15) { quick_exits + 1 } else { 0 };
+                    // UxPlay can crash when a phone drops off the network: come back at once,
+                    // but slow down and say so when it cannot stay up.
+                    let last = self.airplay.lock().unwrap().as_ref().map(|a| a.last_line()).unwrap_or_default();
+                    log::warn!("UxPlay exited ({code:?}) after {:.1} s, quick exits in a row: {quick_exits}; last line: {last}", started.elapsed().as_secs_f32());
+                    self.airplay_restart(quick_exits);
+                    started = Instant::now();
                 }
                 AirPlayEvent::Log(_) => {}
+            }
+        }
+    }
+
+    /// AirPlay started sending. Called for every sign of it, so it only acts on news.
+    fn airplay_started(&self, kind: MediaKind, name: &Option<String>) {
+        let mut source = self.airplay_source.lock().unwrap();
+        if let Some(id) = *source {
+            // Mirroring sets up its sound as a second stream; that is not "music only".
+            if kind == MediaKind::Mirror {
+                drop(source);
+                self.manager.lock().unwrap().set_kind(id, kind);
+                self.shared.lock().unwrap().airplay_status = t("AirPlay 鏡像中").into();
+                self.apply(vec![]);
+            }
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        *source = Some(id);
+        drop(source);
+        self.shared.lock().unwrap().airplay_status = match kind {
+            MediaKind::Mirror => t("AirPlay 鏡像中"),
+            MediaKind::AudioOnly => t("AirPlay 音樂播放中"),
+        }
+        .into();
+        let name = name.clone().unwrap_or_else(|| "iPhone".into());
+        let acts = self.manager.lock().unwrap().request(Source { id, protocol: Protocol::AirPlay, kind, name });
+        self.apply(acts);
+    }
+
+    fn airplay_ended(&self) {
+        let id = self.airplay_source.lock().unwrap().take();
+        if let Some(id) = id {
+            let acts = self.manager.lock().unwrap().ended(id);
+            self.apply(acts);
+        }
+        self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into();
+    }
+
+    /// Start UxPlay again after a pause that grows with each quick failure.
+    fn airplay_restart(&self, quick_exits: u32) {
+        if quick_exits >= 2 {
+            let why = self.airplay.lock().unwrap().as_ref().map(|a| a.last_line()).unwrap_or_default();
+            self.shared.lock().unwrap().airplay_status = tf("AirPlay 無法啟動：{e}", &[("e", &why)]);
+        }
+        let wait = Instant::now() + Duration::from_millis(300u64 << quick_exits.min(6));
+        while Instant::now() < wait {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(a) = self.airplay.lock().unwrap().as_ref() {
+            if !a.is_running() {
+                if let Err(e) = a.start() {
+                    log::warn!("AirPlay restart failed: {e}");
+                    self.shared.lock().unwrap().airplay_status = tf("AirPlay 無法啟動：{e}", &[("e", &e)]);
+                    self.airplay_down.store(true, Ordering::Relaxed);
+                    return;
+                }
+                self.shared.lock().unwrap().airplay_status = t("AirPlay 等待連線").into();
             }
         }
     }
@@ -1346,6 +1497,7 @@ impl Inner {
         }
         let probe = zapcast_miracast::probe();
         if !probe.can_receive() {
+            log::warn!("Miracast cannot receive here: {:?}", probe.reason);
             let reason = if cfg!(windows) {
                 probe.reason.unwrap_or_else(|| t("這台電腦無法接收 Miracast").into())
             } else {
@@ -1384,6 +1536,12 @@ impl Inner {
             let Ok(ev) = events.recv_timeout(Duration::from_millis(500)) else {
                 continue;
             };
+            match &ev {
+                MiracastEvent::Frame(_) | MiracastEvent::Log(_) => {}
+                // Not the whole event: it carries the PIN.
+                MiracastEvent::ClientConnecting { name, .. } => log::debug!("miracast: {name:?} is connecting"),
+                other => log::debug!("miracast: {other:?}"),
+            }
             match ev {
                 MiracastEvent::Listening => {
                     self.shared.lock().unwrap().miracast_status = t("Miracast 等待連線").into();
@@ -1562,6 +1720,7 @@ fn spawn_media_threads(
                 let mut dec = VideoDecoder::with_config(cur, &dec_cfg).ok();
                 let mut last_pts = None;
                 let mut waiting_key = true;
+                let mut shown_at = Instant::now();
                 // Report initial decoder mode.
                 if let Some(d) = &dec {
                     let mut s = shared.lock().unwrap();
@@ -1594,6 +1753,7 @@ fn spawn_media_threads(
                     }
                     waiting_key = false;
                     let Some(d) = dec.as_mut() else { continue };
+                    d.skip_output = !f.keyframe && skip_stale(vrx.len(), shown_at);
                     match d.decode(&f.data, f.pts_us) {
                         Ok(pics) => {
                             if d.take_need_keyframe() {
@@ -1621,6 +1781,7 @@ fn spawn_media_threads(
                                     pl.video_shown(p.pts_us);
                                 }
                                 decoded.fetch_add(1, Ordering::Relaxed);
+                                shown_at = Instant::now();
                                 publish_picture(&shared, p, lat);
                             }
                         }

@@ -66,7 +66,7 @@ ZapCast 是一個用 Rust 寫的桌面程式，同一個程式可以「投影」
     </td>
     <td width="50%" valign="top">
       <img src="assets/screenshots/settings.png" alt="設定頁的「接收」分頁：先問我、PIN 配對和接收 AirPlay。">
-      <br><b>設定</b>：一般、接收、投影、網路、信任的裝置五個分頁。介面有繁體中文、簡體中文和英文，也有深色模式。
+      <br><b>設定</b>：一般、接收、信任的裝置、網路、進階五個分頁。介面有繁體中文、簡體中文和英文，也有深色模式。
     </td>
   </tr>
 </table>
@@ -81,6 +81,7 @@ ZapCast 是一個用 Rust 寫的桌面程式，同一個程式可以「投影」
 - **跟著網路調畫質**：自家 UDP 協定，依丟包調整碼率，碼率降到最低還在丟包就降解析度；丟包時重新要關鍵幀。
 - **AirPlay**：接收端可以同時收 iPhone、iPad、Mac 的螢幕鏡像（透過另外安裝的 UxPlay）。
 - **Miracast**（Windows，預設關）：接收端可用系統 Miracast 收 Windows 筆電或 Android 手機的投影，走同一套搶佔規則。
+- **自動去黑邊**：手機的畫面比例和螢幕不同時，把黑邊放大到畫面外；整個畫面變暗時不會亂放大。接收端按 B 開關，Android TV 按上／下鍵（Amlogic 晶片預設關）。
 - **深色模式**：可以跟著系統切換，也可以固定淺色或深色。
 
 ## 📦 下載
@@ -180,6 +181,7 @@ Android / Android TV 應用在 [`apps/android/`](apps/android/)，是獨立的 G
 | [docs/plan/web-receiver.md](docs/plan/web-receiver.md) | 瀏覽器觀看與手機投影的設計 |
 | [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) | 第三方元件與授權 |
 | [apps/android/README.md](apps/android/README.md) | Android / Android TV 應用建置與安裝 |
+| [docs/TV_TESTING.md](docs/TV_TESTING.md) | Android TV 實機測試的現況、步驟與 log 對照 |
 
 ## 🧹 記錄檔與解除安裝
 
@@ -190,7 +192,7 @@ Android / Android TV 應用在 [`apps/android/`](apps/android/)，是獨立的 G
 ## 🔒 隱私與安全
 
 - ZapCast 不會把任何資料傳到網際網路，只在區網內和你選的裝置溝通。沒有帳號、沒有雲端、沒有使用統計。
-- 分享到瀏覽器和接收手機投影都預設關閉。開啟後只接受私有網段的連線，網址帶每次隨機產生的代碼，沒有代碼要輸入 PIN，錯 5 次鎖 60 秒。
+- 分享到瀏覽器和接收手機投影都預設關閉；Android TV 版是接收專用，預設開啟接收，可在設定關掉。開啟後只接受私有網段的連線，網址帶每次隨機產生的代碼，沒有代碼要輸入 PIN，錯 5 次鎖 60 秒。
 - 電腦之間的 ZapCast 協定目前還沒有加密；瀏覽器那條路的媒體用 WebRTC 的 DTLS-SRTP 加密。
 
 ## 🧭 路線圖
@@ -219,7 +221,7 @@ Android / Android TV 應用在 [`apps/android/`](apps/android/)，是獨立的 G
 
 ## 📄 授權
 
-ZapCast 以 MIT 或 Apache-2.0 授權，由你擇一（見 `Cargo.toml`）。
+ZapCast 以 MIT 或 Apache-2.0 授權，由你擇一（見 [LICENSE-MIT](LICENSE-MIT) 與 [LICENSE-APACHE](LICENSE-APACHE)）。
 
 隨附的 FFmpeg 程式庫是 LGPL 版本；UxPlay 是 GPL-3.0，不隨附。
 

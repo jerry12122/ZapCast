@@ -30,6 +30,8 @@ pub struct Settings {
     /// Keep the screen on while the viewer waits (default on).
     pub keep_awake_standby: bool,
     pub show_stats: bool,
+    /// Enlarge a phone's picture until the black bars it brought along are off the screen (default on).
+    pub hide_black_bars: bool,
     /// "zh-TW", "en" or "zh-CN"; None follows the system language.
     pub language: Option<String>,
     pub allow_hardware_encoding: bool,
@@ -87,6 +89,7 @@ impl Default for Settings {
             allow_tearing: false,
             keep_awake_standby: true,
             show_stats: false,
+            hide_black_bars: true,
             language: None,
             allow_hardware_encoding: true,
             allow_hardware_decoding: true,
@@ -141,7 +144,38 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut s = std::fs::read_to_string(Self::path()).map(|s| Self::parse(&s)).unwrap_or_default();
+        s.tidy();
+        s
+    }
+
+    /// Repair fields left half typed. A bad fixed PIN gets a new one: turning
+    /// PIN off instead would let anyone in while the settings say otherwise.
+    pub fn tidy(&mut self) {
+        self.device_name = self.device_name.trim().to_string();
+        if self.device_name.is_empty() {
+            self.device_name = Self::default().device_name;
+        }
+        if !zapcast_core::pairing::is_valid_pin(&self.fixed_pin) {
+            self.fixed_pin = zapcast_core::pairing::random_pin();
+        }
+    }
+
+    /// A field this version cannot read (another version wrote it, or it was
+    /// edited by hand) falls back to its default. The others must survive:
+    /// losing `device_id` and the trust lists would force every pairing again.
+    fn parse(text: &str) -> Self {
+        if let Ok(s) = serde_json::from_str(text) {
+            return s;
+        }
+        let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(text) else {
+            return Self::default();
+        };
+        fields.retain(|k, v| {
+            let one = serde_json::Value::Object([(k.clone(), v.clone())].into_iter().collect());
+            serde_json::from_value::<Self>(one).is_ok()
+        });
+        serde_json::from_value(serde_json::Value::Object(fields)).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -150,7 +184,11 @@ impl Settings {
             let _ = std::fs::create_dir_all(d);
         }
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(p, s);
+            // Replace in one step, so a crash or power cut cannot leave half a file.
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
         }
     }
 
@@ -192,6 +230,16 @@ mod tests {
         assert!(partial.idle_auto_install);
         assert_eq!(partial.update_channel, default_update_channel());
         assert!(partial.last_update_check.is_none());
+    }
+
+    #[test]
+    fn one_unreadable_field_does_not_reset_the_others() {
+        let s = Settings { device_name: "客廳".into(), pin_mode: PinMode::Fixed, setup_seen: true, ..Settings::default() };
+        let mut v = serde_json::to_value(&s).unwrap();
+        v["pin_mode"] = "from-a-newer-version".into();
+        v["window"] = 3.into();
+        assert_eq!(Settings::parse(&v.to_string()), Settings { pin_mode: PinMode::Off, window: None, ..s });
+        assert_eq!(Settings::parse("{\"device_na").device_name, Settings::default().device_name);
     }
 
     #[test]
@@ -249,5 +297,16 @@ mod tests {
         assert!(s.start_receiver_minimized());
         s.mode = Mode::Publisher;
         assert!(!s.start_receiver_minimized());
+    }
+
+    #[test]
+    fn tidy_repairs_a_blank_name_and_a_bad_pin_only() {
+        let mut s = Settings { device_name: "  ".into(), pin_mode: PinMode::Fixed, fixed_pin: "12".into(), ..Settings::default() };
+        s.tidy();
+        assert_eq!(s.device_name, Settings::default().device_name);
+        assert!(s.effective_fixed_pin().is_some(), "PIN must not silently turn off");
+        let mut s = Settings { device_name: " 客廳 ".into(), fixed_pin: "0420".into(), ..Settings::default() };
+        s.tidy();
+        assert_eq!((s.device_name.as_str(), s.fixed_pin.as_str()), ("客廳", "0420"));
     }
 }

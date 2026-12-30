@@ -14,11 +14,10 @@ use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, WAVEFORMATEXTENSIBLE,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, WAVEFORMATEX,
 };
-use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, BLOB, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, BLOB, COINIT_MULTITHREADED};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -29,7 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, G
 const VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK: &str = "VAD\\Process_Loopback";
 const REFTIMES_PER_SEC: i64 = 10_000_000;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const SAMPLE_RATE: u32 = 48_000;
+const CHANNELS: usize = 2;
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -182,7 +182,9 @@ fn activate_client(pid: u32) -> anyhow::Result<IAudioClient> {
     activation_params.Anonymous.ProcessLoopbackParams.TargetProcessId = pid;
     activation_params.Anonymous.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
 
-    let mut prop = PROPVARIANT::default();
+    // Dropping it would free pBlobData, which is on our stack: that corrupts the heap and
+    // took the whole app down whenever a window was cast with sound.
+    let mut prop = std::mem::ManuallyDrop::new(PROPVARIANT::default());
     unsafe {
         let inner = &mut *prop.Anonymous.Anonymous;
         inner.vt = VT_BLOB;
@@ -196,7 +198,7 @@ fn activate_client(pid: u32) -> anyhow::Result<IAudioClient> {
     let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler { done: Mutex::new(Some(done_tx)) }.into();
     let device_id = HSTRING::from(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK);
     unsafe {
-        ActivateAudioInterfaceAsync(PCWSTR(device_id.as_ptr()), &IAudioClient::IID, Some(&prop), &handler)?;
+        ActivateAudioInterfaceAsync(PCWSTR(device_id.as_ptr()), &IAudioClient::IID, Some(&*prop), &handler)?;
     }
     match done_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(client)) => Ok(client),
@@ -208,31 +210,24 @@ fn activate_client(pid: u32) -> anyhow::Result<IAudioClient> {
 fn activate_and_capture(tx: Sender<AudioChunk>, pid: u32, stop: Arc<AtomicBool>, ready: &Sender<anyhow::Result<()>>) -> anyhow::Result<()> {
     let audio_client = activate_client(pid)?;
     unsafe {
-        let mix_format = audio_client.GetMixFormat()?;
-        anyhow::ensure!(!mix_format.is_null(), "process loopback returned a null mix format");
-        let format = &*mix_format;
-        let sample_rate = format.nSamplesPerSec;
-        let channels = format.nChannels as usize;
-        let bits_per_sample = format.wBitsPerSample;
-        let block_align = format.nBlockAlign as usize;
-        let is_float = if format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-            true
-        } else if format.wFormatTag == WAVE_FORMAT_EXTENSIBLE && format.cbSize >= 22 {
-            let sub = std::ptr::addr_of!((*(mix_format as *const WAVEFORMATEXTENSIBLE)).SubFormat).read_unaligned();
-            sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-        } else {
-            false
+        // This virtual device has no mix format to ask for (GetMixFormat is E_NOTIMPL);
+        // it converts to whatever we name.
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+            nChannels: CHANNELS as u16,
+            nSamplesPerSec: SAMPLE_RATE,
+            nAvgBytesPerSec: SAMPLE_RATE * CHANNELS as u32 * 4,
+            nBlockAlign: CHANNELS as u16 * 4,
+            wBitsPerSample: 32,
+            cbSize: 0,
         };
-        log::debug!("process loopback format: {sample_rate} Hz, {channels} ch, {bits_per_sample} bits, float={is_float}");
-
-        audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, REFTIMES_PER_SEC / 10, 0, mix_format, None)?;
-        CoTaskMemFree(Some(mix_format as *const _));
+        audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, REFTIMES_PER_SEC / 10, 0, &format, None)?;
 
         let capture_client: IAudioCaptureClient = audio_client.GetService()?;
         audio_client.Start()?;
         let _ = ready.send(Ok(()));
 
-        let mut feed = Feed::new(sample_rate, channels, tx);
+        let mut feed = Feed::new(SAMPLE_RATE, CHANNELS, tx);
         let mut sample_buf = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(5));
@@ -246,25 +241,11 @@ fn activate_and_capture(tx: Sender<AudioChunk>, pid: u32, stop: Arc<AtomicBool>,
                             break;
                         }
                         sample_buf.clear();
-                        let frames = frames_available as usize;
+                        let samples = frames_available as usize * CHANNELS;
                         if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || buffer.is_null() {
-                            sample_buf.resize(frames * channels, 0.0);
+                            sample_buf.resize(samples, 0.0);
                         } else {
-                            let bytes = frames * block_align;
-                            let data = std::slice::from_raw_parts(buffer, bytes);
-                            if is_float && bits_per_sample == 32 {
-                                let samples = std::slice::from_raw_parts(data.as_ptr() as *const f32, frames * channels);
-                                sample_buf.extend_from_slice(samples);
-                            } else if bits_per_sample == 16 {
-                                let samples = std::slice::from_raw_parts(data.as_ptr() as *const i16, frames * channels);
-                                sample_buf.extend(samples.iter().map(|s| *s as f32 / 32768.0));
-                            } else if bits_per_sample == 32 {
-                                let samples = std::slice::from_raw_parts(data.as_ptr() as *const i32, frames * channels);
-                                sample_buf.extend(samples.iter().map(|s| *s as f32 / 2_147_483_648.0));
-                            } else {
-                                log::warn!("unsupported process loopback format: {bits_per_sample} bits, float={is_float}");
-                                sample_buf.resize(frames * channels, 0.0);
-                            }
+                            sample_buf.extend_from_slice(std::slice::from_raw_parts(buffer as *const f32, samples));
                         }
                         capture_client.ReleaseBuffer(frames_available)?;
                         feed.push(&sample_buf);
@@ -276,4 +257,26 @@ fn activate_and_capture(tx: Sender<AudioChunk>, pid: u32, stop: Arc<AtomicBool>,
         audio_client.Stop()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs a sound device. ZAPCAST_TEST_TONE_PID, when given, is a process that is playing sound.
+    #[test]
+    #[ignore]
+    fn hears_only_the_process_asked_for() {
+        let peak = |pid| {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let stop = try_start(tx, pid).unwrap();
+            std::thread::sleep(Duration::from_millis(800));
+            stop.store(true, Ordering::Relaxed);
+            rx.try_iter().flat_map(|c| c.samples).fold(0f32, |a, s| a.max(s.abs()))
+        };
+        if let Ok(pid) = std::env::var("ZAPCAST_TEST_TONE_PID") {
+            assert!(peak(pid.parse().unwrap()) > 0.001);
+        }
+        assert_eq!(peak(std::process::id()), 0.0);
+    }
 }

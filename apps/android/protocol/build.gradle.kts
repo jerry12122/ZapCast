@@ -12,6 +12,8 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
 }
 
 dependencies {
+    // Android only has X25519 of its own from 13 on; most TVs are older.
+    implementation("com.google.crypto.tink:tink-android:1.24.0")
     testImplementation(kotlin("test"))
 }
 

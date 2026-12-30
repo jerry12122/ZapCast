@@ -123,6 +123,20 @@ impl SessionManager {
         out
     }
 
+    /// The same connection changed what it sends, e.g. music on an iPhone turned into
+    /// screen mirroring. Not a new request, so nobody is asked again.
+    pub fn set_kind(&mut self, id: u64, kind: MediaKind) {
+        let src = match &mut self.state {
+            State::Active(s) => s,
+            State::Pending { request, .. } if request.id == id => request,
+            State::Pending { current: Some(c), .. } => c,
+            _ => return,
+        };
+        if src.id == id {
+            src.kind = kind;
+        }
+    }
+
     /// The local user answered the confirm prompt for `id`.
     pub fn answer(&mut self, id: u64, accept: bool) -> Vec<Action> {
         match std::mem::replace(&mut self.state, State::Idle) {
@@ -178,6 +192,17 @@ mod tests {
 
     fn src(id: u64, p: Protocol, k: MediaKind) -> Source {
         Source { id, protocol: p, kind: k, name: format!("dev{id}") }
+    }
+
+    #[test]
+    fn music_that_turns_into_mirroring_keeps_its_session() {
+        let mut m = SessionManager::new(true);
+        m.request(src(1, Protocol::AirPlay, MediaKind::AudioOnly));
+        m.set_kind(1, MediaKind::Mirror);
+        m.answer(1, true);
+        assert_eq!(m.display_state(), DisplayState::Casting);
+        m.set_kind(9, MediaKind::AudioOnly);
+        assert_eq!(m.display_state(), DisplayState::Casting, "another id changes nothing");
     }
 
     #[test]

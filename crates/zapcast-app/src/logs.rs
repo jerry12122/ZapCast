@@ -2,6 +2,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub const LOG_NAME: &str = "zapcast.log";
 pub const PREV_LOG_NAME: &str = "zapcast.prev.log";
@@ -30,6 +32,59 @@ pub fn rotate_and_open(dir: &Path) -> io::Result<File> {
         }
     }
     OpenOptions::new().create(true).write(true).truncate(true).open(&current)
+}
+
+/// Send panics to the log: a windowed program has no console to print them to.
+pub fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("{info}\n{}", std::backtrace::Backtrace::force_capture());
+        default(info);
+    }));
+}
+
+/// When the frame being drawn began, in ms since `clock_ms` started; 0 between frames.
+static FRAME_SINCE: AtomicU64 = AtomicU64::new(0);
+const SLOW_FRAME: Duration = Duration::from_millis(250);
+
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// How long the current frame has been running, if one is.
+fn frame_age() -> Option<Duration> {
+    let since = FRAME_SINCE.load(Ordering::Relaxed);
+    (since != 0).then(|| Duration::from_millis(clock_ms().saturating_sub(since)))
+}
+
+/// Held while a frame is drawn, so the log shows what "the window froze" was.
+pub struct FrameWatch;
+
+impl FrameWatch {
+    pub fn begin() -> Self {
+        FRAME_SINCE.store(clock_ms(), Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for FrameWatch {
+    fn drop(&mut self) {
+        if let Some(age) = frame_age().filter(|a| *a >= SLOW_FRAME) {
+            log::warn!("the window did not respond for {} ms", age.as_millis());
+        }
+        FRAME_SINCE.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Reports a frame that never ends, which `FrameWatch` alone cannot.
+pub fn watch_for_hangs() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(5));
+        if let Some(age) = frame_age().filter(|a| a.as_secs() >= 5) {
+            log::error!("the window has been stuck for {} s", age.as_secs());
+        }
+    });
 }
 
 /// Open the folder that holds the logs in the system file manager.
@@ -68,6 +123,16 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn frame_age_runs_only_while_a_frame_is_drawn() {
+        assert_eq!(frame_age(), None);
+        let frame = FrameWatch::begin();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(frame_age().unwrap() >= Duration::from_millis(15));
+        drop(frame);
+        assert_eq!(frame_age(), None);
     }
 
     #[test]

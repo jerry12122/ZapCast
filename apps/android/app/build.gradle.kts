@@ -10,7 +10,7 @@ android {
 
     defaultConfig {
         applicationId = "com.zapcast.android"
-        minSdk = 29
+        minSdk = 28
         targetSdk = 35
         versionCode = 20
         versionName = "0.2.0"
@@ -53,6 +53,5 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
-    implementation("com.google.zxing:core:3.5.3")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

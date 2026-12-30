@@ -2,8 +2,7 @@
 //!
 //! The OS owns Wi-Fi Direct, RTSP, and decode. We apply the friendly name and PIN
 //! mode, start a session, and forward connection events. When a `MediaSource`
-//! arrives we try to read frames through Media Foundation; if that fails the
-//! viewer shows that Windows is hosting the picture.
+//! arrives we play it and copy its pictures (see `windows_frames`).
 
 use crate::config::{MiracastConfig, PairingMode};
 use crate::diagnose::{parse_netsh_wlan_drivers, Probe};
@@ -30,6 +29,8 @@ struct SessionHold {
     session: MiracastReceiverSession,
     connection: Option<MiracastReceiverConnection>,
     pending_deferral: Option<windows::Foundation::Deferral>,
+    /// Shows the current cast; dropping it ends playback.
+    player: Option<windows_frames::Player>,
 }
 
 // WinRT Miracast objects are agile.
@@ -223,11 +224,12 @@ fn start_session(
 
     let tx_media = tx.clone();
     let snap_media = snapshot.clone();
+    let hold_media = hold.clone();
     session
         .MediaSourceCreated(&TypedEventHandler::new(
             move |_, args: windows::core::Ref<MiracastReceiverMediaSourceCreatedEventArgs>| {
                 if let Some(args) = args.as_ref() {
-                    on_media_source(args, &tx_media, &snap_media);
+                    on_media_source(args, &tx_media, &snap_media, &hold_media);
                 }
                 Ok(())
             },
@@ -244,6 +246,7 @@ fn start_session(
                 if let Ok(mut g) = hold_disc.lock() {
                     if let Some(h) = g.as_mut() {
                         h.connection = None;
+                        h.player = None;
                     }
                 }
                 emit(
@@ -277,7 +280,7 @@ fn start_session(
         }
     }
 
-    *hold.lock().unwrap() = Some(SessionHold { receiver, session, connection: None, pending_deferral: None });
+    *hold.lock().unwrap() = Some(SessionHold { receiver, session, connection: None, pending_deferral: None, player: None });
     emit(&tx, &snapshot, MiracastEvent::Listening);
     Ok(())
 }
@@ -318,20 +321,18 @@ fn on_media_source(
     args: &MiracastReceiverMediaSourceCreatedEventArgs,
     tx: &Sender<MiracastEvent>,
     snapshot: &Arc<Mutex<Snapshot>>,
+    hold: &Arc<Mutex<Option<SessionHold>>>,
 ) {
-    let source = match args.MediaSource() {
-        Ok(s) => s,
-        Err(e) => {
-            emit(tx, snapshot, MiracastEvent::Log(format!("MediaSource missing: {e}")));
-            emit(tx, snapshot, MiracastEvent::MirrorStarted { hosted: true });
-            return;
+    match args.MediaSource().and_then(|source| windows_frames::play(&source, tx.clone(), snapshot.clone())) {
+        Ok(player) => {
+            if let Some(h) = hold.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                h.player = Some(player);
+            }
+            emit(tx, snapshot, MiracastEvent::MirrorStarted { hosted: false });
         }
-    };
-    match windows_frames::start_reader(source, tx.clone(), snapshot.clone()) {
-        Ok(()) => emit(tx, snapshot, MiracastEvent::MirrorStarted { hosted: false }),
         Err(e) => {
-            emit(tx, snapshot, MiracastEvent::Log(format!("Miracast frame reader unavailable: {e}")));
-            emit(tx, snapshot, MiracastEvent::MirrorStarted { hosted: true });
+            disconnect_current(hold);
+            emit(tx, snapshot, MiracastEvent::Stopped { error: Some(e.to_string()) });
         }
     }
 }
@@ -355,6 +356,7 @@ fn answer_pending(hold: &Arc<Mutex<Option<SessionHold>>>, accept: bool) {
 fn disconnect_current(hold: &Arc<Mutex<Option<SessionHold>>>) {
     if let Ok(mut g) = hold.lock() {
         if let Some(h) = g.as_mut() {
+            h.player = None;
             if let Some(c) = h.connection.take() {
                 let _ = c.Disconnect(windows::Media::Miracast::MiracastReceiverDisconnectReason::Finished);
             }
@@ -414,7 +416,10 @@ fn wifi_label(s: MiracastReceiverWiFiStatus) -> &'static str {
 }
 
 fn netsh_drivers() -> Option<crate::diagnose::DriverReport> {
-    let output = std::process::Command::new("netsh").args(["wlan", "show", "drivers"]).output().ok()?;
+    use std::os::windows::process::CommandExt;
+    // Without this a GUI app flashes a console window for every run.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("netsh").args(["wlan", "show", "drivers"]).creation_flags(CREATE_NO_WINDOW).output().ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     Some(parse_netsh_wlan_drivers(&text))
 }

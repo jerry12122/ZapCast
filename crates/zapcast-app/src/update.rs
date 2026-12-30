@@ -421,8 +421,11 @@ pub fn open_release_page(url: &str) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(target_os = "macos")]
@@ -435,16 +438,15 @@ pub fn open_release_page(url: &str) {
     }
 }
 
-/// Format last-check time for the settings page.
-pub fn format_last_check(unix: Option<u64>) -> String {
-    let Some(ts) = unix else {
-        return String::new();
-    };
-    // Local-looking UTC stamp is enough; the settings row only needs a clock time.
-    let secs = ts % 86400;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    format!("{h:02}:{m:02} UTC")
+/// How long ago the last check was, for the settings page.
+pub fn time_ago(secs: u64) -> String {
+    use crate::i18n::{t, tf};
+    match secs {
+        0..60 => t("剛剛").to_string(),
+        60..3600 => tf("{n} 分鐘前", &[("n", &(secs / 60))]),
+        3600..86400 => tf("{n} 小時前", &[("n", &(secs / 3600))]),
+        _ => tf("{n} 天前", &[("n", &(secs / 86400))]),
+    }
 }
 
 #[cfg(test)]
@@ -479,8 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn format_last_check_empty_when_never() {
-        assert!(format_last_check(None).is_empty());
-        assert!(format_last_check(Some(0)).contains("UTC"));
+    fn time_ago_picks_the_unit() {
+        assert!(time_ago(59) != time_ago(60) && time_ago(3599).contains("59") && time_ago(3600).contains('1') && time_ago(200_000).contains('2'));
     }
 }

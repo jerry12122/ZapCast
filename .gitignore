@@ -8,3 +8,4 @@
 /apps/android/.idea/
 /apps/android/*.iml
 /apps/android/captures/
+/apps/android/app/src/main/jniLibs/

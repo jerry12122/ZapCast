@@ -1,0 +1,19 @@
+[package]
+name = "zapcast-android"
+description = "ZapCast browser receiving for the Android app, over JNI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zapcast-web.workspace = true
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+jni = { version = "0.21", default-features = false }
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = { version = "0.15", default-features = false }

@@ -3,10 +3,11 @@
 原生 Android 應用，協議與桌面版 `zapcast-core` / `zapcast-net` 對齊，可與 Windows、macOS、Linux 上的 ZapCast **雙向互通**。
 
 - **手機／平板**：投影端。用 `MediaProjection` 擷取螢幕、`MediaCodec` 硬編 H.264 / HEVC，並可用 `AudioPlaybackCapture` 分享系統聲音。
-- **Android TV / Google TV**：偵測 `FEATURE_LEANBACK` 後進入接收端。待機畫面顯示裝置名稱、本機 IP、PIN 與掃碼提示；`MediaCodec` 硬解到 `SurfaceView`，`AudioTrack` 播放 Opus。
+- **Android TV / Google TV**：偵測 `FEATURE_LEANBACK` 後進入接收端。待機畫面顯示裝置名稱、本機 IP、PIN 與設定；投影中按返回鍵結束、按 OK 鍵顯示解析度、流量、掉包與解碼延遲；投影來源是手機時，左右鍵旋轉、上下鍵開關自動去黑邊（Amlogic 晶片預設關閉，因為要讀回畫面）；`MediaCodec` 硬解到 `SurfaceView`，`AudioTrack` 播放 Opus。
+- **不裝 App 也能投**：待機畫面的 QR 碼讓手機或電腦用瀏覽器投過來（需要先編原生程式庫，見下）。
 - 手機也可以切到「接收」。找不到 mDNS 時可手動輸入 IP（跨子網 / ZeroTier）。
 
-本目錄是獨立 Gradle 專案，**不會**加入根目錄 Cargo workspace。
+本目錄是獨立 Gradle 專案；只有瀏覽器投影用到根目錄 Cargo workspace 的 `crates/zapcast-android`。
 
 ## 協議對齊
 
@@ -39,6 +40,13 @@
 cd apps/android
 ./gradlew test                 # 協議層單元測試（不需實機）
 ./gradlew :app:assembleDebug   # 產生 app/build/outputs/apk/debug/app-debug.apk
+```
+
+瀏覽器投影沿用桌面版的 Rust 程式（`crates/zapcast-android`）。要有這個功能，組 APK 之前先編一次；沒編的 APK 只是少了 QR 碼：
+
+```bash
+rustup target add armv7-linux-androideabi aarch64-linux-android x86_64-linux-android i686-linux-android
+ANDROID_NDK_HOME=<NDK 路徑> ./build-native.sh   # 產生 app/src/main/jniLibs/*/libzapcast_android.so
 ```
 
 安裝：

@@ -12,6 +12,7 @@ use crate::views::{self, CastPhase, Chrome, DeviceRow, DeviceStatus, SourceArt, 
 use eframe::egui;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
+use zapcast_core::black_bars::{Bars, BlackBars};
 use zapcast_core::cursor::cursor_overlay_rect;
 use zapcast_core::layout::letterbox;
 use zapcast_core::pairing::PinMode;
@@ -77,8 +78,17 @@ pub struct ZapApp {
     fullscreen: bool,
     /// When we last asked the OS to change fullscreen. The viewport flag can lag.
     fullscreen_requested_at: Option<Instant>,
+    /// Maximize again when full screen ends.
+    maximize_after: bool,
     /// Video is filling the window; the glow clear colour should stay black.
     video_fill: bool,
+    /// Quarter turns to the left the person gave this cast. A phone browser always sends
+    /// its screen upright and says nothing about how the phone is held.
+    turns: u8,
+    black_bars: BlackBars,
+    /// What `black_bars` last said to hide, and when it looked.
+    bars: Bars,
+    bars_checked: Instant,
     // Shared
     show_settings: bool,
     settings_tab: usize,
@@ -87,6 +97,14 @@ pub struct ZapApp {
     notice: Option<String>,
     // First-run checklist
     show_setup: bool,
+    /// What the person picked on the welcome page; applied when they leave it.
+    setup_role: Mode,
+    /// Whether this computer can receive Miracast. Asked once each time the
+    /// settings open, on a worker: it runs `netsh`.
+    miracast_probe: Option<zapcast_miracast::Probe>,
+    miracast_rx: Option<crossbeam_channel::Receiver<zapcast_miracast::Probe>>,
+    /// Since when the device search has found nothing.
+    none_since: Option<Instant>,
     /// UxPlay on this computer, rechecked every few seconds.
     uxplay_found: Option<zapcast_airplay::UxPlayInstall>,
     /// macOS screen recording permission, rechecked with UxPlay.
@@ -146,6 +164,10 @@ fn lang_of(s: &Settings) -> crate::i18n::Lang {
     s.language.as_deref().and_then(crate::i18n::Lang::from_code).unwrap_or_else(crate::i18n::Lang::system)
 }
 
+fn apply_later() -> &'static str {
+    t("新設定會在這次投影結束後套用")
+}
+
 impl ZapApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -168,6 +190,7 @@ impl ZapApp {
         let update_channel = settings.update_channel;
         let last_update_check = settings.last_update_check;
         let auto_check_updates = settings.auto_check_updates;
+        let setup_role = settings.mode;
         let mut app = ZapApp {
             logo: load_png(ctx, "logo", include_bytes!("../../../assets/zapcast-logo-64.png"), false),
             logo_big: load_png(ctx, "logo-big", include_bytes!("../../../assets/zapcast-256.png"), true),
@@ -213,12 +236,21 @@ impl ZapApp {
             shown_cursor_seq: 0,
             fullscreen: false,
             fullscreen_requested_at: None,
+            maximize_after: false,
             video_fill: false,
+            turns: 0,
+            black_bars: BlackBars::default(),
+            bars: Bars::default(),
+            bars_checked: Instant::now(),
             show_settings: false,
             settings_tab: 0,
             pending_restart: false,
             notice: None,
             show_setup: false,
+            setup_role,
+            none_since: None,
+            miracast_probe: None,
+            miracast_rx: None,
             uxplay_found: None,
             screen_access: None,
             checked_at: Instant::now(),
@@ -398,6 +430,9 @@ impl ZapApp {
     }
 
     fn start_viewer(&mut self) {
+        self.pending_restart = false;
+        // Also here, so a half-typed PIN can never open the receiver to everyone.
+        self.settings.tidy();
         if let Some(viewer) = self.viewer.take() {
             self.runtime.retire(crate::runtime::Retired::Viewer(viewer));
         }
@@ -405,12 +440,14 @@ impl ZapApp {
         let s = &self.settings;
         let uxplay = if s.airplay_enabled { self.uxplay_bin() } else { None };
         self.viewer_uxplay = uxplay.clone();
-        let pin_mode = if s.pin_mode == PinMode::Fixed && s.effective_fixed_pin().is_none() { PinMode::Off } else { s.pin_mode };
+        if s.airplay_enabled && uxplay.is_none() {
+            log::warn!("AirPlay is on but UxPlay was not found (chosen path: {:?})", s.uxplay_path);
+        }
         let cfg = ViewerConfig {
             device_id: s.device_id.clone(),
             name: s.device_name.clone(),
             confirm_required: s.confirm_required,
-            pin_mode,
+            pin_mode: s.pin_mode,
             fixed_pin: s.fixed_pin.clone(),
             nic: s.nic.clone(),
             trusted: s.trusted_publishers.clone(),
@@ -434,7 +471,11 @@ impl ZapApp {
         let keep = self.sources.get(self.selected_source).map(|s| s.kind.clone());
         self.sources = list_sources();
         self.sources_at = Instant::now();
-        self.selected_source = keep.and_then(|k| self.sources.iter().position(|s| s.kind == k)).unwrap_or(0);
+        if let Some(k) = keep {
+            // The chosen window closed: select nothing. Falling back to the first source
+            // would put the whole desktop on the TV with the next click.
+            self.selected_source = self.sources.iter().position(|s| s.kind == k).unwrap_or(usize::MAX);
+        }
     }
 
     fn cast_phase(&self) -> Option<CastPhase> {
@@ -453,8 +494,16 @@ impl ZapApp {
         if self.viewers_at.elapsed() > Duration::from_secs(1) {
             self.viewers_at = Instant::now();
             if let Some(b) = &self.browser {
+                // Follow the device, not its place in the list: a TV that turns up later
+                // must not become the target.
+                let keep = self.selected_viewer.and_then(|i| self.viewers.get(i)).map(|v| v.advert.device_id.clone());
                 self.viewers = b.snapshot();
-                self.viewers.sort_by(|a, b| a.advert.name.cmp(&b.advert.name));
+                self.selected_viewer = self.viewers.iter().position(|v| Some(&v.advert.device_id) == keep.as_ref());
+                if let (None, [only]) = (self.selected_viewer, &self.viewers[..]) {
+                    if only.proto_major == zapcast_core::proto::PROTO_MAJOR {
+                        self.selected_viewer = Some(0);
+                    }
+                }
             }
         }
         self.poll_vdd();
@@ -526,7 +575,8 @@ impl ZapApp {
             .sources
             .iter()
             .map(|s| SourceCard {
-                label: s.label.clone(),
+                // The card already says it is a window; the title needs the room.
+                label: s.label.strip_prefix("視窗：").unwrap_or(&s.label).to_string(),
                 sub: match s.kind {
                     SourceKind::Monitor { .. } => tf("整個螢幕 · {hz} Hz", &[("hz", &s.refresh_hz)]),
                     SourceKind::Window { .. } => t("單一視窗").to_string(),
@@ -544,6 +594,7 @@ impl ZapApp {
         let cta = match &target {
             Some((_, name, _)) if extend && !self.vdd_creating => (tf("延伸到 {name}", &[("name", name)]), true),
             Some(_) if extend && self.vdd_creating => (t("正在建立第二螢幕…").to_string(), false),
+            Some(_) if self.selected_source == usize::MAX => (t("先選要投影的畫面").to_string(), false),
             Some((_, name, _)) if !self.sources.is_empty() => (tf("投影到 {name}", &[("name", name)]), true),
             Some(_) => (t("沒有可以投影的畫面").to_string(), false),
             None if peer_newer_name.is_some() && !self.sources.is_empty() => {
@@ -552,6 +603,10 @@ impl ZapApp {
             None => (t("先選一台接收裝置").to_string(), false),
         };
         let ended = self.ended.as_ref().map(|e| (if e.warn { p.warn } else { p.faint }, e.text.clone()));
+        let none_found = if self.viewers.is_empty() { self.none_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(8) } else { false };
+        if !self.viewers.is_empty() {
+            self.none_since = None;
+        }
         let mut out = views::PickerOut::default();
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             out = views::picker(
@@ -568,6 +623,7 @@ impl ZapApp {
                     cast_mode: &mut self.cast_mode,
                     extend_available: cfg!(windows),
                     cta,
+                    none_found,
                     ended,
                 },
             );
@@ -581,7 +637,11 @@ impl ZapApp {
         if self.web_share.as_ref().is_some_and(|w| crate::web_ui::share_window(ctx, w)) {
             self.web_share = None;
         }
+        if out.firewall {
+            crate::setup_page::open_firewall_settings();
+        }
         if out.refresh {
+            self.none_since = None;
             self.start_browser();
             self.refresh_sources();
         }
@@ -660,10 +720,12 @@ impl ZapApp {
             }
             PubState::Ended(reason) => {
                 let viewer = c.viewer_name.clone();
-                self.ended = Some(match preempted {
-                    Some(by) => Ended { warn: true, text: tf("「{by}」投影到 {viewer} 了，你的投影已結束", &[("by", &by), ("viewer", &viewer)]) },
-                    None => Ended { warn: false, text: tf("投影結束：{reason}", &[("reason", &reason)]) },
-                });
+                self.ended = match preempted {
+                    Some(by) => Some(Ended { warn: true, text: tf("「{by}」投影到 {viewer} 了，你的投影已結束", &[("by", &by), ("viewer", &viewer)]) }),
+                    // The user pressed stop and needs no notice about it.
+                    None if reason == t("已停止") => None,
+                    None => Some(Ended { warn: false, text: tf("投影結束：{reason}", &[("reason", &reason)]) }),
+                };
                 self.cast = None;
                 self.cast_started = None;
             }
@@ -898,6 +960,7 @@ impl ZapApp {
                         miracast_on: false,
                         miracast: (p.faint, String::new(), None),
                         fullscreen: self.fullscreen,
+                        reserve_bottom: 0.0,
                         error: if starting { None } else { self.viewer_err.as_deref() },
                     },
                 );
@@ -937,6 +1000,8 @@ impl ZapApp {
                             }
                         }
                         TextureAction::Rebuild => {
+                            self.black_bars = BlackBars::default();
+                            self.bars = Bars::default();
                             self.texture = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR));
                         }
                     }
@@ -951,6 +1016,23 @@ impl ZapApp {
         if !casting {
             self.texture = None;
             self.cursor_tex = None;
+            self.turns = 0;
+            self.black_bars = BlackBars::default();
+            self.bars = Bars::default();
+        }
+        // By the clock, not by new pictures: a paused video sends none.
+        if let Some(f) = g.frame.as_ref().filter(|f| has_video && self.bars_checked.elapsed() >= Duration::from_millis(200) && f.data.len() == (f.width as usize) * (f.height as usize) * 4) {
+            self.bars_checked = Instant::now();
+            let w = f.width as usize;
+            let before = self.bars;
+            self.bars = self.black_bars.observe(zapcast_core::now_us() / 1000, w, f.height as usize, |x, y| {
+                let i = (y * w + x) * 4;
+                let [r, g, b] = [f.data[i] as u32, f.data[i + 1] as u32, f.data[i + 2] as u32];
+                ((r * 77 + g * 150 + b * 29) >> 8) as u8
+            });
+            if self.bars != before {
+                log::debug!("black bars: {:?} of {}x{}", self.bars, f.width, f.height);
+            }
         }
         if g.cursor_seq != self.shown_cursor_seq {
             self.shown_cursor_seq = g.cursor_seq;
@@ -976,6 +1058,7 @@ impl ZapApp {
         let miracast_status = g.miracast_status.clone();
         let miracast_hosted = g.miracast_hosted;
         let meta = g.airplay_meta.clone();
+        let airplay_external = g.airplay_external && g.active.as_ref().is_some_and(|a| a.protocol == zapcast_core::session::Protocol::AirPlay);
         let active_name = g.active.as_ref().map(|a| a.name.clone()).unwrap_or_default();
         let ips: Vec<String> = g.listen.iter().map(|a| a.ip().to_string()).collect();
         let web = g.web.clone();
@@ -988,7 +1071,7 @@ impl ZapApp {
         } else if !self.settings.airplay_enabled || airplay_status == t("AirPlay 未啟用") {
             (p.faint, t("AirPlay 未開啟").to_string(), None)
         } else if airplay_status.starts_with(&failed_prefix) {
-            (p.danger, t("AirPlay 無法啟動").to_string(), Some(airplay_status.clone()))
+            (p.danger, t("AirPlay 無法啟動").to_string(), Some(format!("{airplay_status}\n{}", t("會自動再試"))))
         } else if airplay_status == t("AirPlay 等待連線") || airplay_status.is_empty() {
             (p.ok, t("AirPlay 可接收").to_string(), None)
         } else {
@@ -1017,10 +1100,21 @@ impl ZapApp {
                 standby_out.fullscreen = true;
             }
             if let (true, Some(tex)) = (has_video, &self.texture) {
-                let [w, h] = tex.size();
+                let size = tex.size_vec2();
+                let sideways = self.turns % 2 == 1;
+                let [w, h] = if sideways { [tex.size()[1], tex.size()[0]] } else { tex.size() };
                 let r = letterbox(w as u32, h as u32, rect.width(), rect.height());
+                // A computer's picture is never sideways, and its pointer is drawn separately.
+                let can_turn = overlay_cursor.is_none();
+                let bars = if sideways { Bars { x: self.bars.y, y: self.bars.x } } else { self.bars };
+                let zoom = if can_turn && self.settings.hide_black_bars { bars.zoom(w as f32, h as f32, rect.width(), rect.height()) } else { 1.0 };
+                let zoom = ctx.animate_value_with_time(ui.id().with("bars"), zoom, 0.25);
                 let dst = egui::Rect::from_min_size(rect.min + egui::vec2(r.x, r.y), egui::vec2(r.w, r.h));
-                ui.painter().image(tex.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                // What this pushes off the screen is the bars.
+                let dst = egui::Rect::from_center_size(dst.center(), dst.size() * zoom);
+                // Turned about its centre, so it is placed at the size it has before the turn.
+                let before = egui::Rect::from_center_size(dst.center(), if sideways { egui::vec2(dst.height(), dst.width()) } else { dst.size() });
+                egui::Image::new((tex.id(), size)).rotate(-std::f32::consts::FRAC_PI_2 * self.turns as f32, egui::Vec2::splat(0.5)).paint_at(ui, before);
                 if let (Some(cur), Some(ctex)) = (overlay_cursor.as_ref().filter(|c| c.visible), &self.cursor_tex) {
                     let cr = cursor_overlay_rect(cur.x, cur.y, cur.hotspot_x, cur.hotspot_y, cur.width, cur.height, w as u32, h as u32, &r);
                     let cdst = egui::Rect::from_min_size(rect.min + egui::vec2(cr.x, cr.y), egui::vec2(cr.w, cr.h));
@@ -1049,13 +1143,16 @@ impl ZapApp {
                 play_out = views::playing_overlay(
                     ui,
                     rect,
-                    views::Playing { from: &active_name, height: stats.height, fps: stats.fps, show_controls: moved || just_started, fullscreen: self.fullscreen, stats: stats_text },
+                    views::Playing { from: &active_name, height: stats.height, fps: stats.fps, show_controls: moved || just_started, fullscreen: self.fullscreen, can_turn, hide_bars: can_turn.then_some(self.settings.hide_black_bars), stats: stats_text },
                 );
+                play_out.turn |= can_turn && fresh_key(ctx, egui::Key::R);
+                play_out.toggle_bars |= can_turn && fresh_key(ctx, egui::Key::B);
             } else {
                 let phase = match display {
                     DisplayState::Idle => StandbyPhase::Idle,
                     DisplayState::AudioPlaying => StandbyPhase::Audio { from: active_name.clone(), title: meta.0.clone(), artist: meta.1.clone() },
                     DisplayState::Casting if miracast_hosted => StandbyPhase::MiracastHosted(active_name.clone()),
+                    DisplayState::Casting if airplay_external => StandbyPhase::AirPlayHosted(active_name.clone()),
                     DisplayState::Casting => StandbyPhase::Starting(active_name.clone()),
                 };
                 standby_out = views::standby(
@@ -1072,6 +1169,8 @@ impl ZapApp {
                         miracast_on: self.settings.miracast_enabled,
                         miracast: miracast.clone(),
                         fullscreen: self.fullscreen,
+                        // Kept while a cast starts too, so the text does not jump.
+                        reserve_bottom: if web.is_some() { crate::web_ui::standby_panel_height(rect) } else { 0.0 },
                         error: None,
                     },
                 );
@@ -1080,6 +1179,13 @@ impl ZapApp {
                 }
             }
         });
+        if play_out.turn {
+            self.turns = (self.turns + 1) % 4;
+        }
+        if play_out.toggle_bars {
+            self.settings.hide_black_bars = !self.settings.hide_black_bars;
+            self.settings.save();
+        }
         if standby_out.fullscreen || play_out.fullscreen {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
@@ -1126,7 +1232,18 @@ impl ZapApp {
         };
         self.fullscreen = on;
         self.fullscreen_requested_at = Some(Instant::now());
+        // winit keeps a maximized borderless window above the taskbar even in full
+        // screen, which leaves a strip at the bottom undrawn. Restore it first.
+        if cfg!(windows) && on {
+            self.maximize_after = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+            if self.maximize_after {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            }
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        if !on && std::mem::take(&mut self.maximize_after) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
     }
 
     /// If the OS left fullscreen on its own, put the title bar back. Do not
@@ -1143,6 +1260,10 @@ impl ZapApp {
     // ---------- Settings ----------
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
+        let rx = self.miracast_rx.get_or_insert_with(|| crate::runtime::spawn_detached(zapcast_miracast::probe));
+        if let Ok(probe) = rx.try_recv() {
+            self.miracast_probe = Some(probe);
+        }
         let p = pal(ctx);
         let env = crate::settings_page::Env {
             nics: {
@@ -1156,8 +1277,8 @@ impl ZapApp {
             uxplay_install: self.uxplay_install.clone(),
             last_update_check: self.settings.last_update_check,
             update_checking: self.update_snap.checking,
-            miracast_probe: miracast_probe_text(),
-            miracast_ready: zapcast_miracast::probe().can_receive(),
+            miracast_probe: miracast_probe_text(self.miracast_probe.as_ref()),
+            miracast_ready: self.miracast_probe.as_ref().is_some_and(|p| p.can_receive()),
         };
         let mut out = crate::settings_page::Out::default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 8 });
@@ -1178,9 +1299,6 @@ impl ZapApp {
             self.settings.save();
             if let Some(v) = &self.viewer {
                 v.update(self.settings.confirm_required, self.settings.trusted_publishers.clone());
-            }
-            if out.restart {
-                self.sync_uxplay_windows_arguments();
             }
         }
         if out.autostart {
@@ -1212,8 +1330,8 @@ impl ZapApp {
                 self.notice = Some(tf("無法開啟記錄檔資料夾：{e}", &[("e", &e)]));
             }
         }
-        if out.recheck_uxplay {
-            self.recheck();
+        if out.open_firewall {
+            crate::setup_page::open_firewall_settings();
         }
         if out.update_channel {
             self.updates.set_channel(self.settings.update_channel);
@@ -1371,22 +1489,21 @@ impl ZapApp {
 
     fn setup_ui(&mut self, ctx: &egui::Context) {
         let p = pal(ctx);
+        let (uxplay_standalone, uxplay_machine_override) = (self.uxplay_standalone(), self.uxplay_machine_override());
         let env = crate::setup_page::Env {
             uxplay: self.uxplay_found.as_ref().map(|p| p.path.display().to_string()),
-            uxplay_standalone: self.uxplay_standalone(),
-            uxplay_machine_override: self.uxplay_machine_override(),
+            uxplay_standalone,
+            uxplay_machine_override,
             airplay_enabled: self.settings.airplay_enabled,
             uxplay_install: &self.uxplay_install,
             screen_access: self.screen_access,
+            welcome: (!self.settings.setup_seen).then_some((&mut self.setup_role, &mut self.settings.device_name)),
         };
         let mut out = crate::setup_page::Out::default();
         let frame = egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 20 });
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            out = crate::setup_page::page(ui, &env);
+            out = crate::setup_page::page(ui, env);
         });
-        if out.recheck {
-            self.recheck();
-        }
         if out.open_screen_settings {
             crate::setup_page::open_screen_settings();
         }
@@ -1397,17 +1514,42 @@ impl ZapApp {
                 self.start_viewer();
             }
         }
+        if out.open_firewall {
+            crate::setup_page::open_firewall_settings();
+        }
         if out.done {
-            self.settings.setup_seen = true;
-            self.settings.save();
+            let first = !std::mem::replace(&mut self.settings.setup_seen, true);
             self.show_setup = false;
+            self.settings.tidy();
+            if first && self.settings.mode != self.setup_role {
+                self.settings.mode = self.setup_role;
+                self.enter_mode();
+            } else if first {
+                self.pending_restart = true;
+            }
+            self.settings.save();
         }
     }
 
-    /// Leave the settings page, restarting the receiver if a setting needs it.
     fn close_settings(&mut self) {
         self.show_settings = false;
-        if std::mem::take(&mut self.pending_restart) && self.settings.mode == Mode::Viewer {
+        self.miracast_rx = None;
+        self.settings.tidy();
+        self.settings.save();
+        if self.pending_restart {
+            self.sync_uxplay_windows_arguments();
+            if self.settings.mode == Mode::Viewer && self.session_activity().busy() {
+                self.notice = Some(apply_later().to_string());
+            }
+        }
+    }
+
+    /// Restart the receiver for a changed setting, but never under a running cast.
+    fn apply_pending_restart(&mut self) {
+        if self.pending_restart && !self.show_settings && self.settings.mode == Mode::Viewer && !self.session_activity().busy() {
+            if self.notice.as_deref() == Some(apply_later()) {
+                self.notice = None;
+            }
             self.start_viewer();
         }
     }
@@ -1551,14 +1693,18 @@ impl eframe::App for ZapApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _watch = crate::logs::FrameWatch::begin();
         self.apply_startup_window(ctx);
         self.handle_close(ctx);
         self.persist_geom(ctx, false);
         self.sync_fullscreen(ctx);
         if !self.fullscreen {
+            // On the welcome page the switch follows the cards, and nothing starts yet.
+            let welcome = !self.settings.setup_seen;
+            let mode = if welcome { self.setup_role } else { self.settings.mode };
             let bar = views::TitleBar {
                 logo: &self.logo,
-                mode: (!self.show_settings && !self.setup_visible()).then_some(if self.settings.mode == Mode::Publisher { 0 } else { 1 }),
+                mode: (!self.show_settings && !self.show_setup).then_some(if mode == Mode::Publisher { 0 } else { 1 }),
                 status: self.title_status(ctx),
                 settings_open: self.show_settings,
                 chrome: self.chrome,
@@ -1576,7 +1722,10 @@ impl eframe::App for ZapApp {
                 if self.show_settings {
                     self.close_settings();
                 }
-                if mode != self.settings.mode {
+                self.show_setup = false;
+                if welcome {
+                    self.setup_role = mode;
+                } else if mode != self.settings.mode {
                     self.settings.mode = mode;
                     self.settings.save();
                     self.enter_mode();
@@ -1593,6 +1742,7 @@ impl eframe::App for ZapApp {
         }
         self.poll_runtime();
         self.poll_prerequisites();
+        self.apply_pending_restart();
         self.poll_updates(ctx);
         self.update_banner(ctx);
         self.rollback_dialog(ctx);
@@ -1620,15 +1770,10 @@ impl eframe::App for ZapApp {
     }
 }
 
-fn miracast_probe_text() -> String {
-    let probe = zapcast_miracast::probe();
-    if probe.can_receive() {
-        t("這台電腦可以接收 Miracast").into()
-    } else if !cfg!(windows) {
-        t("這台電腦目前無法接收 Miracast").into()
-    } else if let Some(reason) = probe.reason {
-        reason
-    } else {
-        t("這台電腦目前無法接收 Miracast").into()
+fn miracast_probe_text(probe: Option<&zapcast_miracast::Probe>) -> &'static str {
+    match probe {
+        None => t("正在檢查…"),
+        Some(p) if p.can_receive() => t("這台電腦可以接收 Miracast"),
+        Some(_) => t("這台電腦目前無法接收 Miracast"),
     }
 }

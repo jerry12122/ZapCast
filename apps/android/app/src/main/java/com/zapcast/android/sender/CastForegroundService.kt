@@ -116,7 +116,7 @@ class CastForegroundService : Service() {
                 }
                 encoder = enc
                 enc.start()
-                if (prefs.shareAudio) {
+                if (prefs.shareAudio && Build.VERSION.SDK_INT >= 29) {
                     val cap = AudioCapture(proj) { data, pts ->
                         try { sess.sender?.send(StreamKind.Audio, pts, false, data) } catch (_: Exception) {}
                     }

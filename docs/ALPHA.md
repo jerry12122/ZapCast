@@ -18,6 +18,8 @@
 - AirPlay：接收端啟動 UxPlay 子程序（預設帶 `-vsync no`，畫面不等音訊），進同一個搶佔邏輯；iPhone 純音樂時待機畫面顯示曲名。
 - Miracast（Windows，預設關）：接收端用系統 `MiracastReceiver` 聽 Wi-Fi Display 連線，進同一個搶佔邏輯。網卡要支援 Wi-Fi Direct。PIN 由 Windows 產生。
 - **分享到瀏覽器**：投影端可開 WebRTC 觀看頁（預設埠 47810），同一區網最多 4 個瀏覽器；有人在看才擷取與編碼。接收端可選擇允許手機／瀏覽器投過來（WHIP，投屏與鏡頭走自簽 HTTPS）。細節見 `plan/web-receiver.md`。
+- **自動去黑邊**：手機或瀏覽器投過來的畫面有黑邊時自動放大，全黑畫面不會觸發。接收端按 B 開關。
+- **Android TV**：可收 ZapCast 投影，也能讓手機掃 QR 碼用瀏覽器投過來。實機測試的現況見 `TV_TESTING.md`。
 - 網卡自動選擇（有線優先，略過 VPN 和虛擬網卡）、網路變更自動重新綁定、待機時螢幕不睡。接收端可常駐、單一執行個體、還原視窗位置。
 - 設定 → 一般 →「匯出診斷資訊」會打包記錄、版本、網卡與編碼器，並拿掉 PIN、配對金鑰與網頁代碼。
 
@@ -35,11 +37,11 @@
 - 只有 NVENC 能不中斷地改碼率；AMF、Media Foundation 與軟體編碼改碼率時會重開一次。Windows 精簡 FFmpeg 建置不含 QSV。
 - GOP 是 10 秒加強制關鍵幀，不是無限 GOP。
 - Signaling（TCP JSON）仍是明文。媒體加密擋的是 UDP 被動竊聽；沒開 PIN 時，能改寫區網 TCP 的人仍可能做中間人。瀏覽器觀看頁是 HTTP，網址代碼在同區網可被側錄；瀏覽器媒體本身走 WebRTC DTLS-SRTP。
-- AirPlay 畫面由 UxPlay 自己的視窗顯示，不在 ZapCast 視窗裡；需要使用者自己裝 UxPlay。
+- AirPlay 需要使用者自己裝 UxPlay，畫面顯示在 ZapCast 視窗內。畫面卡住時，要轉向或重新鏡像才會恢復。
 - 投影來源卡片目前是示意圖，還沒有即時縮圖。
 - Wayland 會盡量用上次的 portal restore token；權杖失效時仍會跳出系統分享對話框。X11 視窗優先走 Composite pixmap。
 - 尚未簽章，Windows 可能會跳 SmartScreen 警告。
-- Windows 投影頁可選「延伸到這台（第二螢幕）」：需自行安裝 Virtual Display Driver（MIT，安裝要 UAC）。結束投影或程式退出後應移除 ZapCast 建立的虛擬螢幕。Miracast 接收已接上 Windows `MiracastReceiver`，實機與網卡相容性待測；畫面若讀不進 ZapCast 視窗，會改由 Windows 顯示。Android / Android TV 桌面互通已另做。macOS／Linux 原生投影已能建置，實機延遲與權限流程待測。
+- Windows 投影頁可選「當作第二螢幕」：需自行安裝 Virtual Display Driver（MIT，安裝要 UAC）。結束投影或程式退出後應移除 ZapCast 建立的虛擬螢幕。Miracast 接收已接上 Windows `MiracastReceiver`，實機與網卡相容性待測；畫面若讀不進 ZapCast 視窗，會改由 Windows 顯示。Android / Android TV 桌面互通已另做。macOS／Linux 原生投影已能建置，實機延遲與權限流程待測。
 
 ## 測試時請留意
 

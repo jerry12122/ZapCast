@@ -165,6 +165,14 @@ class ProtocolVectorsTest {
     }
 
     @Test
+    fun x25519MatchesRfc7748() {
+        val a = KeyPairX25519.fromPrivate(Hex.decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")!!)
+        val peer = Hex.decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")!!
+        assertEquals("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", Hex.encode(a.publicBytes))
+        assertEquals("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", Hex.encode(a.diffieHellman(peer)))
+    }
+
+    @Test
     fun x25519RoundtripAndWeakKeyRejected() {
         val a = KeyPairX25519.generate()
         val b = KeyPairX25519.generate()

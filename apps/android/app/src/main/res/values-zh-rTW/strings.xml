@@ -30,8 +30,7 @@
     <string name="device_name">裝置名稱</string>
     <string name="local_ip">本機</string>
     <string name="pin_label">PIN</string>
-    <string name="scan_hint">在手機打開 ZapCast 選這台接收端，或掃碼／輸入 IP。</string>
-    <string name="waiting_cast">等待投影進來…</string>
+    <string name="scan_hint">在電腦或手機打開 ZapCast，選這台裝置；找不到時，輸入上面的 IP。</string>
     <string name="casting_from">正在接收來自 %1$s 的投影</string>
     <string name="settings">設定</string>
     <string name="pin_mode">PIN 配對</string>
@@ -44,7 +43,19 @@
     <string name="incoming">%1$s 想要投影過來</string>
     <string name="notification_cast">ZapCast 正在投影螢幕</string>
     <string name="notification_receive">ZapCast 正在等待接收</string>
-    <string name="back_stop">按返回鍵離開全螢幕</string>
+    <string name="back_stop">按返回鍵結束投影</string>
     <string name="save">儲存</string>
     <string name="refresh">重新整理</string>
+    <string name="no_network">還沒連上網路</string>
+    <string name="unplayable">這台裝置播不了 %1$s 的畫面。請把投影端的螢幕解析度調低，再投一次。</string>
+    <string name="stats">%1$.0f fps  %2$.1f Mbps  掉包 %3$.1f%%</string>
+    <string name="browser">瀏覽器</string>
+    <string name="camera_of">%1$s 的鏡頭</string>
+    <string name="web_title">用手機或瀏覽器投過來</string>
+    <string name="web_hint">掃 QR 碼投螢幕或手機鏡頭，或用瀏覽器打開：</string>
+    <string name="web_code">代碼 %1$s</string>
+    <string name="web_receive">允許手機或瀏覽器掃 QR 碼投影</string>
+    <string name="keys_phone">左右鍵：旋轉畫面\n上下鍵：自動去黑邊（%1$s）</string>
+    <string name="on">開</string>
+    <string name="off">關</string>
 </resources>

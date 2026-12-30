@@ -9,10 +9,14 @@
 //! `-vsync no`; H.265 is requested with `-h265` plus a requested size above 1080 lines,
 //! and 60 fps with `-fps 60`.
 //!
-//! On Windows, uxplay-windows 2.0 is a tray app: ZapCast writes `arguments.txt`
-//! and starts that executable with no UxPlay command line. Classic `uxplay`
-//! binaries still get options on argv.
+//! On Windows, uxplay-windows 2.0 is a tray app: ZapCast writes a UxPlay startup file
+//! and starts that executable with no UxPlay command line, and takes the pictures from
+//! it through a named pipe so they show in ZapCast's own window. Classic `uxplay`
+//! binaries still get options on argv and open their own window.
+mod video_pipe;
 mod windows_args;
+
+pub use video_pipe::{AirPlayCodec, AirPlayVideo};
 
 pub use windows_args::{
     apply_config, machine_arguments_override, merge_arguments, session_log_dirs, tasklist_reports_image,
@@ -40,6 +44,8 @@ pub struct UxPlayConfig {
     /// Disable timestamp sync for mirroring: show video as soon as it's decoded.
     pub video_first: bool,
     pub extra_args: Vec<String>,
+    /// Name of the pipes that carry the pictures to ZapCast; None shows UxPlay's window.
+    pub video_pipe: Option<String>,
 }
 
 impl UxPlayConfig {
@@ -53,6 +59,7 @@ impl UxPlayConfig {
             h265: true,
             video_first: true,
             extra_args: Vec::new(),
+            video_pipe: None,
         }
     }
 
@@ -77,6 +84,11 @@ impl UxPlayConfig {
             a.push("-vsync".into());
             a.push("no".into());
         }
+        if let Some(base) = &self.video_pipe {
+            for v in ["-vp", &video_pipe::parser_option(base), "-vd", "identity", "-vs", "fakesink"] {
+                a.push(v.to_string());
+            }
+        }
         a.extend(self.extra_args.iter().cloned());
         a
     }
@@ -99,16 +111,22 @@ pub enum AirPlayEvent {
 /// matching is loose and anything unknown is passed through as `Log`.
 pub fn parse_line(line: &str) -> AirPlayEvent {
     let l = line.trim();
-    let low = l.to_lowercase();
+    // ASCII only: `to_lowercase` can change the length, and `after` indexes the original.
+    let low = l.to_ascii_lowercase();
     let after = |key: &str| -> Option<String> {
         let i = low.find(key)?;
         let v = l[i + key.len()..].trim().trim_matches(|c| c == '"' || c == '\'' || c == ':').trim().to_string();
         (!v.is_empty()).then_some(v)
     };
-    if low.contains("open connections: 0") || low.contains("connection closed") || low.contains("client disconnected") || low.contains("teardown") {
+    if low.contains("open connections: 0") || low.contains("connection closed") || low.contains("client disconnected") || low.contains("teardown") || low.contains("lost connection with client") {
         AirPlayEvent::ClientDisconnected
-    } else if low.contains("client identified as") || low.contains("connection request from") || low.contains("accepted ipv4 client") || low.contains("accepted ipv6 client") {
-        AirPlayEvent::ClientConnected { name: after("client identified as").or_else(|| after("connection request from")) }
+    } else if low.contains("client identified as user-agent") {
+        // The AirPlay version, not the device name.
+        AirPlayEvent::Log(l.to_string())
+    } else if low.contains("connection request from") {
+        AirPlayEvent::ClientConnected { name: after("connection request from").map(|v| request_name(&v)) }
+    } else if low.contains("client identified as") || low.contains("accepted ipv4 client") || low.contains("accepted ipv6 client") {
+        AirPlayEvent::ClientConnected { name: after("client identified as") }
     } else if low.contains("mirror") && (low.contains("start") || low.contains("begin")) {
         AirPlayEvent::MirrorStarted
     } else if (low.contains("audio") || low.contains("alac") || low.contains("aac")) && low.contains("start") && !low.contains("mirror") {
@@ -119,6 +137,37 @@ pub fn parse_line(line: &str) -> AirPlayEvent {
         AirPlayEvent::Metadata { title: None, artist: after("artist:") }
     } else {
         AirPlayEvent::Log(l.to_string())
+    }
+}
+
+/// "Ann's iPhone (iPhone15,2) with deviceID = AA:BB:…" → "Ann's iPhone".
+fn request_name(rest: &str) -> String {
+    let name = rest.split(" with deviceID").next().unwrap_or(rest).trim();
+    match name.rfind(" (") {
+        Some(i) if name.ends_with(')') && i > 0 => name[..i].trim().to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// An iPhone opens short extra connections while it mirrors. Only the last one
+/// closing means it left.
+#[derive(Default)]
+struct Connections(u32);
+
+impl Connections {
+    fn filter(&mut self, line: &str, ev: AirPlayEvent) -> AirPlayEvent {
+        let low = line.to_ascii_lowercase();
+        if low.contains("accepted ipv") {
+            self.0 += 1;
+        } else if low.contains("connection closed on socket") {
+            self.0 = self.0.saturating_sub(1);
+            if self.0 > 0 {
+                return AirPlayEvent::Log(line.trim().to_string());
+            }
+        } else if low.contains("lost connection with client") {
+            self.0 = 0;
+        }
+        ev
     }
 }
 
@@ -134,11 +183,35 @@ pub struct Supervisor {
     /// Start and stop both run `taskkill` and wait. Serialize them so a kick
     /// cannot overlap a mode-switch shutdown.
     start_lock: Mutex<()>,
+    video: Receiver<AirPlayVideo>,
+    #[cfg(windows)]
+    _pipes: Option<video_pipe::PipeServer>,
+    /// The last thing UxPlay printed, to explain why it quit.
+    last_line: Arc<Mutex<String>>,
 }
 
 impl Supervisor {
-    pub fn new(cfg: UxPlayConfig) -> Self {
+    pub fn new(#[allow(unused_mut)] mut cfg: UxPlayConfig) -> Self {
         let (tx, rx) = unbounded();
+        #[allow(unused_variables)]
+        let (video_tx, video) = unbounded();
+        #[cfg(windows)]
+        let pipes = (classify_binary(&cfg.binary) == UxPlayKind::WindowsStandalone)
+            .then(|| {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let base = format!("zapcast-airplay-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+                match video_pipe::PipeServer::start(&base, video_tx) {
+                    Ok(p) => {
+                        cfg.video_pipe = Some(base);
+                        Some(p)
+                    }
+                    Err(e) => {
+                        log::warn!("AirPlay pictures stay in UxPlay's window: {e}");
+                        None
+                    }
+                }
+            })
+            .flatten();
         Supervisor {
             cfg,
             child: Arc::new(Mutex::new(None)),
@@ -146,11 +219,30 @@ impl Supervisor {
             rx,
             log_gen: Arc::new(AtomicU64::new(0)),
             start_lock: Mutex::new(()),
+            video,
+            #[cfg(windows)]
+            _pipes: pipes,
+            last_line: Default::default(),
         }
     }
 
     pub fn events(&self) -> Receiver<AirPlayEvent> {
         self.rx.clone()
+    }
+
+    /// Mirror pictures, when [`Self::shows_video_in_zapcast`].
+    pub fn video(&self) -> Receiver<AirPlayVideo> {
+        self.video.clone()
+    }
+
+    /// False when UxPlay draws the mirror in a window of its own.
+    pub fn shows_video_in_zapcast(&self) -> bool {
+        self.cfg.video_pipe.is_some()
+    }
+
+    /// The last line UxPlay printed.
+    pub fn last_line(&self) -> String {
+        self.last_line.lock().unwrap().clone()
     }
 
     pub fn config(&self) -> &UxPlayConfig {
@@ -194,12 +286,18 @@ impl Supervisor {
             }
         }
         let pid = child.id();
-        if !standalone {
+        {
+            let connections = Arc::new(Mutex::new(Connections::default()));
             for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
-                let tx = self.tx.clone();
+                let (tx, connections, last) = (self.tx.clone(), connections.clone(), self.last_line.clone());
                 std::thread::spawn(move || {
-                    for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                        emit_line(&tx, &line);
+                    // Not `lines()`: Windows error texts are not always UTF-8.
+                    for line in BufReader::new(stream).split(b'\n').map_while(Result::ok) {
+                        let line = String::from_utf8_lossy(&line);
+                        if !line.trim().is_empty() {
+                            *last.lock().unwrap() = line.trim().to_string();
+                            emit_line(&tx, &line, &mut connections.lock().unwrap());
+                        }
                     }
                 });
             }
@@ -226,6 +324,8 @@ impl Supervisor {
 
     /// Drop the current iPhone (used for preemption) by restarting UxPlay.
     pub fn kick(&self) -> std::io::Result<()> {
+        // The killed process cannot report that its client is gone.
+        let _ = self.tx.send(AirPlayEvent::ClientDisconnected);
         self.start()
     }
 
@@ -252,10 +352,12 @@ impl Drop for Supervisor {
     }
 }
 
-fn emit_line(tx: &Sender<AirPlayEvent>, line: &str) {
-    let ev = parse_line(line);
+fn emit_line(tx: &Sender<AirPlayEvent>, line: &str, connections: &mut Connections) {
+    let ev = connections.filter(line, parse_line(line));
     if let AirPlayEvent::Log(l) = &ev {
         log::debug!("uxplay: {l}");
+    } else {
+        log::debug!("uxplay: {line} -> {ev:?}");
     }
     let _ = tx.send(ev);
 }
@@ -265,11 +367,12 @@ fn spawn_uxplay(cfg: &UxPlayConfig, standalone: bool) -> std::io::Result<Child> 
     if !standalone {
         cmd.args(cfg.args());
     }
+    // Newer uxplay-windows builds move their output to a session log, which is tailed too.
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     if standalone {
-        // uxplay-windows redirects stdout to a session log; ZapCast tails that file.
-        cmd.stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
-    } else {
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+        if let Some(paths) = StandalonePaths::from_env() {
+            cmd.env("UXPLAYRC", windows_args::startup_path(&paths.user_arguments));
+        }
     }
     if let Some(dir) = cfg.binary.parent() {
         cmd.current_dir(dir);
@@ -277,12 +380,50 @@ fn spawn_uxplay(cfg: &UxPlayConfig, standalone: bool) -> std::io::Result<Child> 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if !standalone {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
     }
-    cmd.spawn()
+    let child = cmd.spawn().map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", cfg.binary.display())))?;
+    log::info!("started UxPlay {:?} (uxplay-windows: {standalone}, pid {})", cfg.binary, child.id());
+    #[cfg(windows)]
+    end_with_zapcast(&child);
+    Ok(child)
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A console tool that must not flash a black window over the receiver.
+#[cfg(windows)]
+fn quiet(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new(program);
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+/// Windows ends UxPlay when ZapCast goes away, even in a crash. Left alone it would
+/// stay in the iPhone's list with nobody showing the picture.
+#[cfg(windows)]
+fn end_with_zapcast(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::*;
+    static JOB: OnceLock<Option<usize>> = OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32).ok()?;
+        Some(job.0 as usize)
+    });
+    if let Some(job) = job {
+        if let Err(e) = unsafe { AssignProcessToJobObject(HANDLE(*job as _), HANDLE(child.as_raw_handle())) } {
+            log::warn!("UxPlay is not tied to ZapCast: {e}");
+        }
+    }
 }
 
 fn wait_until_alive(child: &mut Child) -> std::io::Result<()> {
@@ -306,7 +447,7 @@ fn start_failure(err: std::io::Error, paths: Option<&StandalonePaths>) -> std::i
 fn kill_child(child: &mut Child, tree: bool) {
     #[cfg(windows)]
     if tree {
-        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = quiet("taskkill").args(["/F", "/T", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
     let _ = tree;
     let _ = child.kill();
@@ -318,7 +459,7 @@ fn kill_child(child: &mut Child, tree: bool) {
 fn stop_standalone_instances() -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill").args(["/F", "/T", "/IM", "uxplay-windows.exe"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = quiet("taskkill").args(["/F", "/T", "/IM", "uxplay-windows.exe"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if !standalone_running() {
@@ -340,7 +481,7 @@ fn stop_standalone_instances() -> std::io::Result<()> {
 fn standalone_running() -> bool {
     #[cfg(windows)]
     {
-        let Ok(output) = Command::new("tasklist")
+        let Ok(output) = quiet("tasklist")
             .args(["/FI", "IMAGENAME eq uxplay-windows.exe", "/NH"])
             .output()
         else {
@@ -360,6 +501,7 @@ fn spawn_log_tail(log_dirs: Vec<PathBuf>, pid: u32, tx: Sender<AirPlayEvent>, ge
     std::thread::spawn(move || {
         let mut file: Option<std::fs::File> = None;
         let mut pending = String::new();
+        let mut connections = Connections::default();
         while gen.load(Ordering::Relaxed) == expect {
             if file.is_none() {
                 if let Some(path) = windows_args::find_log_for_pid_in(&log_dirs, pid) {
@@ -376,7 +518,7 @@ fn spawn_log_tail(log_dirs: Vec<PathBuf>, pid: u32, tx: Sender<AirPlayEvent>, ge
                             let line = pending[..i].trim_end_matches('\r').to_string();
                             pending.replace_range(..=i, "");
                             if !line.is_empty() {
-                                emit_line(&tx, &line);
+                                emit_line(&tx, &line, &mut connections);
                             }
                         }
                     }
@@ -602,6 +744,25 @@ mod tests {
         assert!(matches!(parse_line("random noise"), AirPlayEvent::Log(_)));
     }
 
+    /// Lines captured from uxplay-windows 2.0.0.1736 (UxPlay 1.73.6).
+    #[test]
+    fn a_real_session_gives_the_device_name_and_one_disconnect() {
+        let mut c = Connections::default();
+        let mut run = |l: &str| c.filter(l, parse_line(l));
+        run("Accepted IPv4 client on socket 12868, port 7101");
+        assert_eq!(
+            run("connection request from Jerry 的 iPhone (iPhone15,2) with deviceID = AA:BB:CC:DD:EE:01"),
+            AirPlayEvent::ClientConnected { name: Some("Jerry 的 iPhone".into()) }
+        );
+        assert!(matches!(run("Client identified as User-Agent: AirPlay/775.3.1"), AirPlayEvent::Log(_)));
+        assert_eq!(run("raop_rtp_mirror starting mirroring"), AirPlayEvent::MirrorStarted);
+        run("Accepted IPv4 client on socket 12900, port 7101");
+        assert!(matches!(run("Connection closed on socket 12900"), AirPlayEvent::Log(_)));
+        assert_eq!(run("Connection closed on socket 12868"), AirPlayEvent::ClientDisconnected);
+        assert_eq!(run("*** ERROR lost connection with client (network problem?)"), AirPlayEvent::ClientDisconnected);
+        assert_eq!(parse_line("connection request from İpek’in iPad’i (iPad13,4) with deviceID = 1"), AirPlayEvent::ClientConnected { name: Some("İpek’in iPad’i".into()) });
+    }
+
     #[test]
     fn missing_binary_fails_to_start() {
         let s = Supervisor::new(UxPlayConfig::new("/nonexistent/uxplay", "x"));
@@ -729,9 +890,9 @@ mod tests {
         let s = Supervisor::new(cfg);
         s.start().expect("tray app should start");
         assert!(s.is_running());
-        let args = std::fs::read_to_string(appdata.join("leapbtw").join("uxplay-windows").join("arguments.txt")).unwrap();
-        assert!(args.contains(r#"-n "客廳電視 ZapCast""#), "{args}");
-        assert!(args.contains("-pin 1357"), "{args}");
+        let args = std::fs::read_to_string(appdata.join("leapbtw").join("uxplay-windows").join("zapcast.uxplayrc")).unwrap();
+        assert!(args.contains(r#"n "客廳電視 ZapCast""#), "{args}");
+        assert!(args.contains(r#"pin "1357""#), "{args}");
         s.stop();
         assert!(!s.is_running());
         let _ = std::fs::remove_dir_all(&root);

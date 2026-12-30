@@ -17,9 +17,10 @@ class HandshakeLoopbackTest {
             override fun onStandby(pin: String?) {}
             override fun onNeedConfirm(name: String) = true
             override fun onCasting(info: IncomingStart) { casting.countDown() }
-            override fun onVideo(frame: Frame, codec: VideoCodec) {
+            override fun onVideo(frame: Frame, codec: VideoCodec): Boolean {
                 video.set(frame.data)
                 got.countDown()
+                return true
             }
             override fun onAudio(frame: Frame) {}
             override fun onCursor(update: CursorUpdate) {}
@@ -72,7 +73,7 @@ class HandshakeLoopbackTest {
             override fun onStandby(pin: String?) {}
             override fun onNeedConfirm(name: String) = true
             override fun onCasting(info: IncomingStart) {}
-            override fun onVideo(frame: Frame, codec: VideoCodec) { got.countDown() }
+            override fun onVideo(frame: Frame, codec: VideoCodec): Boolean { got.countDown(); return true }
             override fun onAudio(frame: Frame) {}
             override fun onCursor(update: CursorUpdate) {}
             override fun onEnded() {}
@@ -112,5 +113,104 @@ class HandshakeLoopbackTest {
         pub.stop()
         viewer.stop()
         t.join(2000)
+    }
+
+    @Test
+    fun asksForKeyframesOnlyWhileTheyHelpAndCanEndTheCast() {
+        val usable = java.util.concurrent.atomic.AtomicBoolean(false)
+        val callbacks = object : ViewerCallbacks {
+            override fun onStandby(pin: String?) {}
+            override fun onNeedConfirm(name: String) = true
+            override fun onCasting(info: IncomingStart) {}
+            override fun onVideo(frame: Frame, codec: VideoCodec) = usable.get()
+            override fun onAudio(frame: Frame) {}
+            override fun onCursor(update: CursorUpdate) {}
+            override fun onEnded() {}
+            override fun onBusyBy(name: String?) {}
+            override fun currentPin(): String? = null
+        }
+        val viewer = ViewerServer(ViewerIdentity("view-3", "TV"), callbacks, preferredPort = 0)
+        viewer.start()
+        val casting = CountDownLatch(1)
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val ended = AtomicReference<String>()
+        val pub = PublisherSession(PublisherIdentity("pub-3", "Phone"), "127.0.0.1", viewer.port, "view-3", "TV", TrustStore()) { ev ->
+            when (ev) {
+                is PublisherEvent.Casting -> casting.countDown()
+                is PublisherEvent.KeyframeRequest -> requests.incrementAndGet()
+                is PublisherEvent.Ended -> ended.set(ev.reason)
+                else -> {}
+            }
+        }
+        val t = Thread { pub.run(CastParams(VideoCodec.H264, 640, 360, 30, 2000, false, "test")) }
+        t.start()
+        assertTrue(casting.await(8, TimeUnit.SECONDS))
+        val data = ByteArray(100)
+        pub.sender!!.send(StreamKind.Video, 1, true, data)
+        Thread.sleep(500)
+        assertTrue(requests.get() == 1, "an unusable picture must be reported at once, got ${requests.get()}")
+        usable.set(true)
+        pub.sender!!.send(StreamKind.Video, 2, true, data)
+        Thread.sleep(100)
+        val before = requests.get()
+        for (i in 3..22) { pub.sender!!.send(StreamKind.Video, i.toLong(), false, data); Thread.sleep(100) }
+        assertTrue(requests.get() == before, "a healthy stream must not ask for keyframes")
+        viewer.endCast()
+        t.join(3000)
+        assertTrue(ended.get()?.contains("結束了接收") == true, "sender was told: ${ended.get()}")
+        viewer.stop()
+    }
+
+    @Test
+    fun aBrowserCastAndANativeOneTakeTurns() {
+        val answer = java.util.concurrent.atomic.AtomicBoolean(true)
+        val standby = java.util.concurrent.atomic.AtomicInteger()
+        val callbacks = object : ViewerCallbacks {
+            override fun onStandby(pin: String?) {}
+            override fun onNeedConfirm(name: String) = answer.get()
+            override fun onCasting(info: IncomingStart) {}
+            override fun onVideo(frame: Frame, codec: VideoCodec) = true
+            override fun onAudio(frame: Frame) {}
+            override fun onCursor(update: CursorUpdate) {}
+            override fun onEnded() { standby.incrementAndGet() }
+            override fun onBusyBy(name: String?) {}
+            override fun currentPin(): String? = null
+        }
+        val viewer = ViewerServer(ViewerIdentity("view-4", "TV", confirmRequired = true), callbacks, preferredPort = 0)
+        viewer.start()
+        val casting = CountDownLatch(1)
+        val pubEnded = AtomicReference<String>()
+        val pub = PublisherSession(PublisherIdentity("pub-4", "Phone"), "127.0.0.1", viewer.port, "view-4", "TV", TrustStore()) { ev ->
+            when (ev) {
+                is PublisherEvent.Casting -> casting.countDown()
+                is PublisherEvent.Ended -> pubEnded.set(ev.reason)
+                else -> {}
+            }
+        }
+        val t = Thread { pub.run(CastParams(VideoCodec.H264, 640, 360, 30, 2000, false, "test")) }
+        t.start()
+        assertTrue(casting.await(8, TimeUnit.SECONDS))
+
+        val out = AtomicReference<String>()
+        answer.set(false)
+        val refused = viewer.Guest("Safari") { out.set(it) }
+        assertTrue(refused.enter() != null && !refused.onScreen)
+        refused.leave()
+        assertTrue(t.isAlive && viewer.busyBy == "Phone", "a refused cast must not disturb the running one")
+
+        answer.set(true)
+        val guest = viewer.Guest("Safari") { out.set(it) }
+        assertTrue(guest.enter() == null && guest.onScreen && viewer.busyBy == "Safari")
+        t.join(3000)
+        assertTrue(pubEnded.get()?.contains("Safari") == true, "sender was told: ${pubEnded.get()}")
+        Thread.sleep(300)
+        assertTrue(standby.get() == 0 && viewer.busyBy == "Safari", "the old cast must not clear the new one")
+
+        viewer.endCast()
+        Thread.sleep(200)
+        assertTrue(out.get()?.contains("結束了接收") == true)
+        guest.leave()
+        assertTrue(standby.get() == 1 && viewer.busyBy == null)
+        viewer.stop()
     }
 }

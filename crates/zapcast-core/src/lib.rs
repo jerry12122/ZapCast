@@ -4,6 +4,7 @@
 
 pub mod abr;
 pub mod audio_sync;
+pub mod black_bars;
 pub mod clock;
 pub mod codec;
 pub mod crypto;

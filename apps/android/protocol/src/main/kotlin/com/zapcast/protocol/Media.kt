@@ -60,8 +60,6 @@ class MediaSender(
 data class RecvStats(
     val videoLoss: LossWindow,
     val bytes: Long,
-    val framesDropped: Int,
-    val keyframeLost: Boolean,
     val decryptFailures: Long,
     val replayDrops: Long,
 )
@@ -123,13 +121,14 @@ class MediaReceiver private constructor(
     }
 
     fun takeStats(): RecvStats = synchronized(lock) {
-        val (dropped, kf) = video.takeDropped()
-        val st = RecvStats(video.takeLoss(), bytes, dropped, kf, decryptFailures, replayDrops)
+        val st = RecvStats(video.takeLoss(), bytes, decryptFailures, replayDrops)
         bytes = 0
         decryptFailures = 0
         replayDrops = 0
         st
     }
+
+    fun takeKeyframeLost(): Boolean = synchronized(lock) { video.takeDropped().second }
 
     fun close() {
         stop.set(true)
